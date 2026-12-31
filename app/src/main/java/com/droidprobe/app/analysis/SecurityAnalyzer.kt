@@ -1,5 +1,6 @@
 package com.droidprobe.app.analysis
 
+import com.droidprobe.app.analysis.dex.ComponentAccessAnalyzer
 import com.droidprobe.app.analysis.dex.SecurityPatternDetector
 import com.droidprobe.app.data.model.CrossAppAnalysisResult
 import com.droidprobe.app.data.model.CrossAppIpcLink
@@ -15,18 +16,20 @@ import com.droidprobe.app.data.model.SecurityWarning.Severity
 
 /**
  * Generates high-signal security warnings by cross-referencing CFG taint-verified DEX findings
- * with Android manifest exposure and permission boundaries.
+ * and inter-procedural bytecode access-control checks with Android manifest exposure and
+ * permission boundaries.
  *
  * Design principles:
  * - **Zero hypothetical pattern-matching alerts**: no warnings for ordinary exported Activities,
  *   plain `setJavaScriptEnabled(true)` without tainted URL flow, non-exported `FileProvider`
- *   cache/files paths, hardcoded public client API keys, or raw string matches.
+ *   cache/files paths, hardcoded public client API keys, runtime-guarded providers/services, or
+ *   raw string matches.
  * - **Exploitability & reachability gating**: `INTENT_REDIRECTION`, `WEBVIEW_URL_INJECTION`,
  *   `WEBVIEW_UNIVERSAL_FILE_ACCESS`, and `PATH_TRAVERSAL` require external reachability and
  *   respect manifest permission boundaries and sanitization kills.
  * - **True Cross-App Privilege-Boundary Analysis**: [analyzeCrossApp] separates real cross-app
- *   privilege-bypass / redirection chains (`warnings`) from bidirectional verified IPC graph
- *   edges (`ipcLinks`).
+ *   privilege-bypass / redirection chains (`warnings`) from symmetric bidirectional verified IPC
+ *   graph edges (`ipcLinks`), including `sharedUserId` and dynamic receivers.
  */
 class SecurityAnalyzer {
 
@@ -38,7 +41,10 @@ class SecurityAnalyzer {
         jsEnabledClasses: Set<String> = emptySet(),
         fileAccessClasses: Set<String> = emptySet(),
         universalFileAccessClasses: Set<String> = emptySet(),
-        classHierarchy: Map<String, String> = emptyMap()
+        classHierarchy: Map<String, String> = emptyMap(),
+        providerAccessProfiles: Map<String, ComponentAccessAnalyzer.ProviderAccessProfile> = emptyMap(),
+        serviceAccessProfiles: Map<String, ComponentAccessAnalyzer.ServiceAccessProfile> = emptyMap(),
+        dynamicReceiverImpacts: Map<String, ComponentAccessAnalyzer.DynamicReceiverImpact> = emptyMap()
     ): List<SecurityWarning> {
         val warnings = mutableListOf<SecurityWarning>()
 
@@ -69,15 +75,21 @@ class SecurityAnalyzer {
             .filter { rec ->
                 rec.isExported != false &&
                     rec.permission == null &&
-                    rec.actions.any { !isSystemOrOemBroadcast(it) }
+                    rec.actions.any { !isSystemOrOemBroadcast(it) } &&
+                    rec.receiverClass?.let { dynamicReceiverImpacts[it]?.hasRuntimeGuard } != true
             }
             .flatMap { listOfNotNull(it.receiverClass, it.registeringClass) }
             .toSet()
 
         val webViewBridgeHostClasses = dex.webViewBridges.map { it.hostClass }.toSet()
 
-        // 1. Unprotected exported ContentProviders & non-framework exported Services
-        checkUnprotectedProvidersAndServices(manifest, warnings)
+        // 1. Unprotected exported ContentProviders & non-framework exported Services (bytecode-verified)
+        checkUnprotectedProvidersAndServices(
+            manifest = manifest,
+            providerAccessProfiles = providerAccessProfiles,
+            serviceAccessProfiles = serviceAccessProfiles,
+            warnings = warnings
+        )
 
         // 2. Taint-verified DEX vulnerability findings gated by reachability & permission level
         checkTaintVerifiedPatterns(
@@ -99,31 +111,70 @@ class SecurityAnalyzer {
         // 3. Exported FileProvider or <root-path> blast-radius configuration
         checkHighRiskFileProvider(dex.fileProviderPaths, manifest, warnings)
 
-        // 4. Unprotected exported dynamic BroadcastReceivers on custom/app actions
-        checkDynamicReceivers(dex.dynamicReceivers, manifest, warnings)
+        // 4. Unprotected exported dynamic BroadcastReceivers on custom/app actions (graded by payload impact)
+        checkDynamicReceivers(dex.dynamicReceivers, manifest, dynamicReceiverImpacts, warnings)
 
         return warnings.sortedWith(compareBy({ it.severity.ordinal }, { it.category }))
     }
 
     /**
-     * Only flag unprotected exported **ContentProviders** (`HIGH`) and unprotected exported
-     * **Services** (`MEDIUM`) that do not implement standard Android framework binder contracts.
-     * Ordinary exported Activities and BroadcastReceivers are attack-surface inventory, not bugs.
+     * Flag exported **ContentProviders** (`HIGH`) and non-framework exported **Services** (`MEDIUM`)
+     * that lack BOTH a non-normal manifest permission AND DEX runtime caller/permission enforcement
+     * on their implemented IPC entry points.
      */
     private fun checkUnprotectedProvidersAndServices(
         manifest: ManifestAnalysis,
+        providerAccessProfiles: Map<String, ComponentAccessAnalyzer.ProviderAccessProfile>,
+        serviceAccessProfiles: Map<String, ComponentAccessAnalyzer.ServiceAccessProfile>,
         warnings: MutableList<SecurityWarning>
     ) {
         for (prov in manifest.providers) {
             if (!prov.isExported) continue
-            if (prov.readPermission == null && prov.writePermission == null && prov.permission == null) {
+            val profile = providerAccessProfiles[prov.name]
+            if (profile != null) {
+                if (profile.unguardedMethods.isEmpty()) continue
+                val methodsDesc = profile.unguardedMethods.sorted().joinToString()
+                val weakPerms = profile.weakPermissionMethods.values.distinct()
+                val weakNote = if (weakPerms.isNotEmpty()) {
+                    " Guarded only by normal-level permission ${weakPerms.joinToString()} (auto-granted to any app at install time)."
+                } else {
+                    " No manifest permission or runtime caller check guards: $methodsDesc."
+                }
                 warnings.add(
                     SecurityWarning(
                         severity = Severity.HIGH,
                         category = "UNPROTECTED_PROVIDER",
-                        title = "Exported ContentProvider without permission",
+                        title = if (weakPerms.isNotEmpty()) {
+                            "Exported ContentProvider guarded only by normal permission"
+                        } else {
+                            "Exported ContentProvider without permission"
+                        },
                         description = "${prov.name.substringAfterLast('.')} (${prov.authority ?: "unknown authority"}) " +
-                            "is exported with no read/write permission. Any app can query or modify its data.",
+                            "exposes unguarded IPC method(s) [$methodsDesc].$weakNote",
+                        componentName = prov.name,
+                        evidence = listOfNotNull(prov.authority, "unguarded=$methodsDesc").joinToString(" | ")
+                    )
+                )
+            } else {
+                val perms = listOfNotNull(prov.permission, prov.readPermission, prov.writePermission)
+                val allWeakOrMissing = perms.isEmpty() || perms.all { isNormalPermission(it, manifest) }
+                if (!allWeakOrMissing) continue
+                val weakNote = if (perms.isNotEmpty()) {
+                    " Guarded only by normal-level permission ${perms.distinct().joinToString()} (auto-granted to any app at install time)."
+                } else {
+                    " Any app can query or modify its data."
+                }
+                warnings.add(
+                    SecurityWarning(
+                        severity = Severity.HIGH,
+                        category = "UNPROTECTED_PROVIDER",
+                        title = if (perms.isNotEmpty()) {
+                            "Exported ContentProvider guarded only by normal permission"
+                        } else {
+                            "Exported ContentProvider without permission"
+                        },
+                        description = "${prov.name.substringAfterLast('.')} (${prov.authority ?: "unknown authority"}) " +
+                            "is exported without a non-normal read/write permission.$weakNote",
                         componentName = prov.name,
                         evidence = prov.authority
                     )
@@ -132,18 +183,31 @@ class SecurityAnalyzer {
         }
 
         for (svc in manifest.services) {
-            if (!svc.isExported || svc.permission != null) continue
+            if (!svc.isExported) continue
+            val svcPerm = svc.permission
+            if (svcPerm != null && !isNormalPermission(svcPerm, manifest)) continue
             val actions = svc.intentFilters.flatMap { it.actions }
             if (actions.isNotEmpty() && actions.all { isStandardFrameworkServiceAction(it) }) continue
+
+            val profile = serviceAccessProfiles[svc.name]
+            if (profile != null && profile.unguardedEntries.isEmpty()) continue
+
+            val entryNote = profile?.unguardedEntries?.takeIf { it.isNotEmpty() }?.let {
+                " Unguarded entry point(s): ${it.sorted().joinToString()}."
+            } ?: ""
+            val permNote = if (svcPerm != null) {
+                " Guarded only by normal-level permission $svcPerm (auto-granted at install time)."
+            } else ""
             warnings.add(
                 SecurityWarning(
                     severity = Severity.MEDIUM,
                     category = "UNPROTECTED_SERVICE",
                     title = "Exported Service without permission",
-                    description = "${svc.name.substringAfterLast('.')} is exported without an android:permission guard. " +
-                        "Any app can start or bind to this service.",
+                    description = "${svc.name.substringAfterLast('.')} is exported without a non-normal android:permission " +
+                        "or runtime caller check.$entryNote$permNote Any app can start or bind to this service.",
                     componentName = svc.name,
                     evidence = actions.takeIf { it.isNotEmpty() }?.joinToString()
+                        ?: profile?.unguardedEntries?.sorted()?.joinToString()
                 )
             )
         }
@@ -449,6 +513,7 @@ class SecurityAnalyzer {
     private fun checkDynamicReceivers(
         dynamicReceivers: List<DynamicReceiverInfo>,
         manifest: ManifestAnalysis,
+        dynamicReceiverImpacts: Map<String, ComponentAccessAnalyzer.DynamicReceiverImpact>,
         warnings: MutableList<SecurityWarning>
     ) {
         val seen = mutableSetOf<String>()
@@ -456,24 +521,38 @@ class SecurityAnalyzer {
             if (rec.isExported == false) continue
             // On targetSdk >= 34, Android rejects flagless dynamic registration for non-system actions
             if (rec.isExported == null && manifest.targetSdkVersion >= 34) continue
-            if (rec.permission != null) continue
+            if (rec.permission != null && !isNormalPermission(rec.permission, manifest)) continue
             val customActions = rec.actions.filter { !isSystemOrOemBroadcast(it) }
             if (customActions.isEmpty()) continue
 
-            val key = "${rec.registeringClass}|${rec.receiverClass.orEmpty()}|${customActions.joinToString(",")}"
+            val impact = ComponentAccessAnalyzer.dynamicReceiverKey(rec)?.let { dynamicReceiverImpacts[it] }
+            if (impact?.hasRuntimeGuard == true) continue
+
+            val key = "${rec.registeringClass}|${rec.receiverClass.orEmpty()}|${rec.receiverClassId?.toString().orEmpty()}|${customActions.joinToString(",")}"
             if (!seen.add(key)) continue
 
             val regJava = smaliToJava(rec.registeringClass)
-            val severity = if (rec.isExported == true) Severity.HIGH else Severity.MEDIUM
+            val severity = when {
+                impact != null -> if (impact.readsIncomingPayload) Severity.HIGH else Severity.MEDIUM
+                rec.isExported == true -> Severity.HIGH
+                else -> Severity.MEDIUM
+            }
             val flagDesc = if (rec.isExported == true) "with RECEIVER_EXPORTED" else "without RECEIVER_NOT_EXPORTED"
+            val impactNote = when {
+                impact?.readsIncomingPayload == true ->
+                    " onReceive() reads attacker-controlled Intent extras/data from forged broadcasts."
+                impact != null ->
+                    " Action-only handler (no Intent extras/data read); any app can send forged broadcasts to trigger it while active."
+                else ->
+                    " Any app can send forged broadcasts to trigger it while active."
+            }
             warnings.add(
                 SecurityWarning(
                     severity = severity,
                     category = "EXPORTED_DYNAMIC_RECEIVER",
                     title = "Unprotected dynamic BroadcastReceiver",
                     description = "${regJava.substringAfterLast('.')} dynamically registers a receiver $flagDesc " +
-                        "and no permission guard for custom action(s): ${customActions.joinToString()}. " +
-                        "Any app can send forged broadcasts to trigger it while active.",
+                        "and no non-normal permission guard for custom action(s): ${customActions.joinToString()}.$impactNote",
                     componentName = regJava,
                     sourceClass = rec.registeringClass,
                     evidence = customActions.joinToString()
@@ -495,8 +574,9 @@ class SecurityAnalyzer {
      *      permission required by a permission-guarded component or ContentProvider in this app AND
      *      exposes an unprotected exported entry point that explicitly invokes it.
      * 2. **Cross-App IPC Graph (`ipcLinks`)**:
-     *    - Verified bidirectional explicit Intent and ContentResolver edges between apps (never
-     *      matching incoming `get*Extra()` reads, raw URI strings, or generic `ACTION_VIEW`/`SEND`).
+     *    - Symmetric bidirectional explicit Intent, custom-action (manifest + dynamic receiver),
+     *      `sharedUserId`, and ContentResolver edges between apps (never matching incoming
+     *      `get*Extra()` reads, raw URI strings, or generic `ACTION_VIEW`/`SEND`).
      */
     fun analyzeCrossApp(
         manifest: ManifestAnalysis,
@@ -510,9 +590,11 @@ class SecurityAnalyzer {
         val seenWarnings = mutableSetOf<String>()
         val seenLinks = mutableSetOf<String>()
 
-        val thisExportedComponents = (manifest.activities + manifest.services + manifest.receivers)
-            .filter { it.isExported }
+        val allThisComponents = manifest.activities + manifest.services + manifest.receivers
+        val allThisComponentsByName = allThisComponents.associateBy { it.name }
+        val thisExportedComponents = allThisComponents.filter { it.isExported }
         val thisExportedComponentsByName = thisExportedComponents.associateBy { it.name }
+
         val customActionToComponents = mutableMapOf<String, MutableList<ExportedComponent>>()
         for (comp in thisExportedComponents) {
             for (filter in comp.intentFilters) {
@@ -520,6 +602,16 @@ class SecurityAnalyzer {
                     if (!isGenericStandardAction(act)) {
                         customActionToComponents.getOrPut(act) { mutableListOf() }.add(comp)
                     }
+                }
+            }
+        }
+        val customActionToDynReceivers = mutableMapOf<String, MutableList<DynamicReceiverInfo>>()
+        for (rec in dex.dynamicReceivers) {
+            if (rec.isExported == false) continue
+            if (rec.isExported == null && manifest.targetSdkVersion >= 34) continue
+            for (act in rec.actions) {
+                if (!isGenericStandardAction(act)) {
+                    customActionToDynReceivers.getOrPut(act) { mutableListOf() }.add(rec)
                 }
             }
         }
@@ -539,10 +631,16 @@ class SecurityAnalyzer {
 
         val otherByPackage = otherApps.associateBy { it.packageName }
         val otherByAuthority = mutableMapOf<String, MutableList<CrossAppSummary>>()
+        val otherByCustomAction = mutableMapOf<String, MutableList<CrossAppSummary>>()
         for (other in otherApps) {
             if (other.packageName == manifest.packageName) continue
             for (auth in other.exportedAuthorities) {
                 otherByAuthority.getOrPut(auth) { mutableListOf() }.add(other)
+            }
+            for (act in other.exportedCustomActions) {
+                if (!isGenericStandardAction(act)) {
+                    otherByCustomAction.getOrPut(act) { mutableListOf() }.add(other)
+                }
             }
         }
 
@@ -550,28 +648,55 @@ class SecurityAnalyzer {
         for (other in otherApps) {
             if (other.packageName == manifest.packageName) continue
             val otherPerms = other.requestedPermissions.toSet()
+            val sharesUid = manifest.sharedUserId != null && other.sharedUserId == manifest.sharedUserId
 
-            // A. Verified outgoing Intents from otherApp targeting this app's exported components
+            // A. Verified outgoing Intents from otherApp targeting this app's components or dynamic receivers
             for (out in other.outgoingIntents) {
-                // If explicitly targeted at a different package (including otherApp itself), it cannot hit this app
                 if (out.targetPackage != null && out.targetPackage != manifest.packageName) continue
 
                 val matchedTargets = linkedSetOf<ExportedComponent>()
                 out.targetComponent?.let { tc ->
-                    // Match explicit component when package explicitly matches this app, OR when
-                    // package was dynamic/unresolved and component belongs to this app's package namespace
                     val packageMatches = out.targetPackage == manifest.packageName ||
                         (out.targetPackage == null && tc.startsWith("${manifest.packageName}."))
                     if (packageMatches) {
-                        thisExportedComponentsByName[tc]?.let { matchedTargets.add(it) }
+                        val comp = if (sharesUid && out.targetPackage == manifest.packageName) {
+                            allThisComponentsByName[tc]
+                        } else {
+                            thisExportedComponentsByName[tc]
+                        }
+                        comp?.let { matchedTargets.add(it) }
                     }
                 }
                 if (matchedTargets.isEmpty() && out.action != null && !isGenericStandardAction(out.action)) {
                     customActionToComponents[out.action]?.let { matchedTargets.addAll(it) }
                 }
-                if (matchedTargets.isEmpty()) continue
+
+                // Match dynamically registered BroadcastReceivers on custom actions
+                val matchedDynReceivers = if (out.action != null && !isGenericStandardAction(out.action)) {
+                    customActionToDynReceivers[out.action].orEmpty()
+                } else emptyList()
+
+                if (matchedTargets.isEmpty() && matchedDynReceivers.isEmpty()) continue
+
+                for (rec in matchedDynReceivers) {
+                    val targetName = smaliToJava(rec.registeringClass)
+                    val linkKey = "IN_DYN|${other.packageName}|${out.sourceClass}|$targetName|${out.action.orEmpty()}"
+                    if (seenLinks.add(linkKey)) {
+                        ipcLinks.add(
+                            CrossAppIpcLink(
+                                otherPackage = other.packageName,
+                                otherAppName = other.appName,
+                                direction = "INBOUND_INTENT",
+                                summary = "${other.appName} → ${targetName.substringAfterLast('.')} (dynamic receiver)",
+                                detail = "${smaliToJava(out.sourceClass).substringAfterLast('.')} calls ${out.launchMethod}()" +
+                                    (out.action?.let { " [$it]" } ?: "")
+                            )
+                        )
+                    }
+                }
 
                 for (target in matchedTargets) {
+                    val uidNote = if (!target.isExported && sharesUid) " [sharedUserId]" else ""
                     val linkKey = "IN_INTENT|${other.packageName}|${out.sourceClass}|${target.name}|${out.action.orEmpty()}"
                     if (seenLinks.add(linkKey)) {
                         ipcLinks.add(
@@ -581,13 +706,14 @@ class SecurityAnalyzer {
                                 direction = "INBOUND_INTENT",
                                 summary = "${other.appName} → ${target.name.substringAfterLast('.')}",
                                 detail = "${smaliToJava(out.sourceClass).substringAfterLast('.')} calls ${out.launchMethod}()" +
-                                    (out.action?.let { " [$it]" } ?: "")
+                                    (out.action?.let { " [$it]" } ?: "") + uidNote
                             )
                         )
                     }
 
                     // Privilege-boundary check: target requires a non-normal permission that otherApp holds,
                     // AND otherApp invokes it from an unprotected exported entry point!
+                    if (!target.isExported) continue
                     val requiredPerm = target.permission ?: continue
                     if (isNormalPermission(requiredPerm, manifest)) continue
                     if (requiredPerm !in otherPerms) continue
@@ -666,22 +792,29 @@ class SecurityAnalyzer {
             }
         }
 
-        // --- Outbound IPC Graph edges from this app -> otherApps ---
+        // --- Outbound IPC Graph edges from this app -> otherApps (explicit package OR custom action) ---
         for (out in dex.outgoingIntents) {
-            val targetOther = out.targetPackage?.takeIf { it != manifest.packageName }?.let { otherByPackage[it] }
-                ?: continue
-            val targetLabel = out.targetComponent?.substringAfterLast('.') ?: out.action ?: targetOther.appName
-            val linkKey = "OUT_INTENT|${targetOther.packageName}|${out.sourceClass}|$targetLabel"
-            if (seenLinks.add(linkKey)) {
-                ipcLinks.add(
-                    CrossAppIpcLink(
-                        otherPackage = targetOther.packageName,
-                        otherAppName = targetOther.appName,
-                        direction = "OUTBOUND_INTENT",
-                        summary = "${smaliToJava(out.sourceClass).substringAfterLast('.')} → ${targetOther.appName} ($targetLabel)",
-                        detail = "${out.launchMethod}()" + (out.action?.let { " [$it]" } ?: "")
+            val matchedOthers = linkedSetOf<CrossAppSummary>()
+            val explicitTarget = out.targetPackage?.takeIf { it != manifest.packageName }?.let { otherByPackage[it] }
+            if (explicitTarget != null) {
+                matchedOthers.add(explicitTarget)
+            } else if (out.targetPackage == null && out.action != null && !isGenericStandardAction(out.action)) {
+                otherByCustomAction[out.action]?.let { matchedOthers.addAll(it) }
+            }
+            for (targetOther in matchedOthers) {
+                val targetLabel = out.targetComponent?.substringAfterLast('.') ?: out.action ?: targetOther.appName
+                val linkKey = "OUT_INTENT|${targetOther.packageName}|${out.sourceClass}|$targetLabel"
+                if (seenLinks.add(linkKey)) {
+                    ipcLinks.add(
+                        CrossAppIpcLink(
+                            otherPackage = targetOther.packageName,
+                            otherAppName = targetOther.appName,
+                            direction = "OUTBOUND_INTENT",
+                            summary = "${smaliToJava(out.sourceClass).substringAfterLast('.')} → ${targetOther.appName} ($targetLabel)",
+                            detail = "${out.launchMethod}()" + (out.action?.let { " [$it]" } ?: "")
+                        )
                     )
-                )
+                }
             }
         }
 
@@ -705,14 +838,14 @@ class SecurityAnalyzer {
         for (q in dex.contentResolverQueries) {
             val auth = q.uri?.let(::extractContentUriAuthority) ?: continue
             for (targetOther in otherByAuthority[auth].orEmpty()) {
-                val linkKey = "OUT_PROV|${targetOther.packageName}|$auth|query"
+                val linkKey = "OUT_PROV|${targetOther.packageName}|$auth|${q.operation}"
                 if (seenLinks.add(linkKey)) {
                     ipcLinks.add(
                         CrossAppIpcLink(
                             otherPackage = targetOther.packageName,
                             otherAppName = targetOther.appName,
                             direction = "OUTBOUND_PROVIDER",
-                            summary = "query() → ${targetOther.appName} ($auth)",
+                            summary = "${q.operation}() → ${targetOther.appName} ($auth)",
                             detail = "Called from ${smaliToJava(q.sourceClass).substringAfterLast('.')}"
                         )
                     )

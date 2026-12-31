@@ -59,8 +59,10 @@ data class CrossAppAnalysisResult(
 data class CrossAppSummary(
     val packageName: String,
     val appName: String,
+    val sharedUserId: String? = null,
     val requestedPermissions: List<String> = emptyList(),
     val exportedAuthorities: List<String> = emptyList(),
+    val exportedCustomActions: List<String> = emptyList(),
     val outgoingIntents: List<CrossAppOutgoingIntent> = emptyList(),
     val providerAccesses: List<CrossAppProviderAccess> = emptyList()
 ) {
@@ -99,6 +101,23 @@ data class CrossAppSummary(
                 .filter { it.isNotEmpty() }
                 .distinct()
 
+            val exportedCustomActions = linkedSetOf<String>()
+            for (comp in manifest.activities + manifest.services + manifest.receivers) {
+                if (!comp.isExported) continue
+                for (filter in comp.intentFilters) {
+                    for (act in filter.actions) {
+                        if (!isGenericStandardAction(act)) exportedCustomActions.add(act)
+                    }
+                }
+            }
+            for (rec in dex.dynamicReceivers) {
+                if (rec.isExported == false) continue
+                if (rec.isExported == null && manifest.targetSdkVersion >= 34) continue
+                for (act in rec.actions) {
+                    if (!isGenericStandardAction(act)) exportedCustomActions.add(act)
+                }
+            }
+
             val outgoing = dex.outgoingIntents
                 .filter { it.targetPackage != manifest.packageName }
                 .map { out ->
@@ -130,7 +149,7 @@ data class CrossAppSummary(
                     add(
                         CrossAppProviderAccess(
                             authority = auth,
-                            operation = "query",
+                            operation = q.operation,
                             sourceClass = q.sourceClass,
                             sourceExportedComponent = resolveUnprotectedExported(q.sourceClass)
                         )
@@ -141,12 +160,21 @@ data class CrossAppSummary(
             return CrossAppSummary(
                 packageName = manifest.packageName,
                 appName = appName,
+                sharedUserId = manifest.sharedUserId,
                 requestedPermissions = manifest.requestedPermissions.distinct(),
                 exportedAuthorities = exportedAuthorities,
+                exportedCustomActions = exportedCustomActions.toList(),
                 outgoingIntents = outgoing,
                 providerAccesses = providerAccesses
             )
         }
+
+        private fun isGenericStandardAction(action: String): Boolean =
+            action.startsWith("android.") ||
+                action.startsWith("com.android.") ||
+                action.startsWith("androidx.") ||
+                action.startsWith("com.google.android.") ||
+                action.startsWith("com.google.firebase.")
 
         private fun extractAuthority(uri: String): String? {
             if (!uri.startsWith("content://")) return null

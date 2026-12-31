@@ -82,7 +82,8 @@ class DexAnalyzer {
                 binaryManifest.targetSdkVersion
             },
             requestedPermissions = (manifestAnalysis.requestedPermissions + binaryManifest.requestedPermissions).distinct(),
-            customPermissionProtectionLevels = binaryManifest.permissionProtectionLevels + manifestAnalysis.customPermissionProtectionLevels
+            customPermissionProtectionLevels = binaryManifest.permissionProtectionLevels + manifestAnalysis.customPermissionProtectionLevels,
+            sharedUserId = manifestAnalysis.sharedUserId ?: binaryManifest.sharedUserId
         )
 
         // Ingest resource strings & manifest <meta-data> into StringConstantCollector
@@ -169,7 +170,7 @@ class DexAnalyzer {
         val urlExtractor = UrlExtractor(classIndex)
         val dynamicReceiverExtractor = DynamicReceiverExtractor(classHierarchy, classIndex)
         val webViewBridgeExtractor = WebViewBridgeExtractor(classHierarchy)
-        val securityDetector = SecurityPatternDetector(classHierarchy, effectiveManifest.packageName)
+        val securityDetector = SecurityPatternDetector(classHierarchy, effectiveManifest.packageName, classIndex)
 
         // --- Pass 1.4: Structural fingerprinting of R8-obfuscated HTTP libraries & registerReceiver wrappers ---
         coroutineContext.ensureActive()
@@ -499,6 +500,46 @@ class DexAnalyzer {
         val dynamicReceivers = dynamicReceiverExtractor.getResults()
         val webViewBridges = webViewBridgeExtractor.getResults()
 
+        // Propagate exported reachability across intra-app tainted Intent transitions
+        // (e.g. exported DeeplinkActivity launching non-exported WebViewActivity with tainted URL extra)
+        val exportedSmaliToName = mutableMapOf<String, String>()
+        for (comp in allExportedComponents) {
+            val smali = "L${comp.name.replace('.', '/')};"
+            exportedSmaliToName[smali] = comp.name
+            comp.targetActivity?.let { ta -> exportedSmaliToName.putIfAbsent("L${ta.replace('.', '/')};", comp.name) }
+        }
+        val enrichedHelperToExported = helperToExportedComponent.toMutableMap()
+        val transitionsBySource = securityDetector.getInternalTaintedTransitions()
+            .groupBy({ it.first }, { it.second })
+        if (transitionsBySource.isNotEmpty()) {
+            fun resolveReachableOrigin(cls: String): String? {
+                exportedSmaliToName[cls]?.let { return it }
+                enrichedHelperToExported[cls]?.let { return it }
+                var cur = cls
+                while (cur.contains('$')) {
+                    cur = cur.substring(0, cur.lastIndexOf('$')) + ";"
+                    exportedSmaliToName[cur]?.let { return it }
+                    enrichedHelperToExported[cur]?.let { return it }
+                }
+                return null
+            }
+            var changed = true
+            var hops = 0
+            while (changed && hops < 3) {
+                changed = false
+                hops++
+                for ((src, targets) in transitionsBySource) {
+                    val originExported = resolveReachableOrigin(src) ?: continue
+                    for (dst in targets) {
+                        if (dst !in exportedSmaliToName && dst !in enrichedHelperToExported) {
+                            enrichedHelperToExported[dst] = originExported
+                            changed = true
+                        }
+                    }
+                }
+            }
+        }
+
         // Resolve unprotected exported entry point for each verified outgoing IPC call
         val unprotectedExportedBySmali = mutableMapOf<String, String>()
         val unprotectedHelperToComp = mutableMapOf<String, String>()
@@ -553,15 +594,36 @@ class DexAnalyzer {
             webViewBridges = webViewBridges
         )
 
+        // Inter-procedural DEX runtime access-control & receiver-impact profiles
+        val accessAnalyzer = ComponentAccessAnalyzer(classIndex, classHierarchy)
+        val providerAccessProfiles = effectiveManifest.providers
+            .filter { it.isExported }
+            .mapNotNull { p -> accessAnalyzer.analyzeProvider(p, effectiveManifest)?.let { p.name to it } }
+            .toMap()
+        val serviceAccessProfiles = effectiveManifest.services
+            .filter { it.isExported }
+            .mapNotNull { s -> accessAnalyzer.analyzeService(s, effectiveManifest)?.let { s.name to it } }
+            .toMap()
+        val dynamicReceiverImpacts = dynamicReceivers
+            .mapNotNull { r ->
+                ComponentAccessAnalyzer.dynamicReceiverKey(r)?.let { key ->
+                    accessAnalyzer.analyzeDynamicReceiver(r, effectiveManifest)?.let { key to it }
+                }
+            }
+            .toMap()
+
         val securityWarnings = SecurityAnalyzer().analyze(
             manifest = effectiveManifest,
             dex = partialDex,
             dexPatterns = securityDetector.getResults(),
-            helperToExportedComponent = helperToExportedComponent,
+            helperToExportedComponent = enrichedHelperToExported,
             jsEnabledClasses = securityDetector.getJsEnabledClasses(),
             fileAccessClasses = securityDetector.getFileAccessClasses(),
             universalFileAccessClasses = securityDetector.getUniversalFileAccessClasses(),
-            classHierarchy = classHierarchy
+            classHierarchy = classHierarchy,
+            providerAccessProfiles = providerAccessProfiles,
+            serviceAccessProfiles = serviceAccessProfiles,
+            dynamicReceiverImpacts = dynamicReceiverImpacts
         )
         DexDebugLog.log("[DexAnalyzer] Security analysis: ${securityWarnings.size} warnings")
 

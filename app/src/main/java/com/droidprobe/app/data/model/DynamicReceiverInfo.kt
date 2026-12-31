@@ -13,5 +13,6 @@ data class DynamicReceiverInfo(
     val permission: String? = null,
     val isExported: Boolean? = null,
     val registeringClass: String,
-    val registeringMethod: String? = null
+    val registeringMethod: String? = null,
+    val receiverClassId: Int? = null
 )

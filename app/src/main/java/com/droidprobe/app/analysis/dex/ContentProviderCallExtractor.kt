@@ -37,11 +37,11 @@ class ContentProviderCallExtractor(
             val instructions = ctx?.instructions ?: impl.instructions.toList()
             if (instructions.isEmpty()) continue
 
-            // Fast pre-check: skip methods that don't invoke ContentResolver.call/query
+            // Fast pre-check: skip methods that don't invoke ContentResolver IPC operations
             var hasTarget = false
             for (instr in instructions) {
                 val ref = (instr as? ReferenceInstruction)?.reference as? MethodReference ?: continue
-                if (isContentResolverCall(ref) || isContentResolverQuery(ref)) {
+                if (isContentResolverCall(ref) || isContentResolverQuery(ref) || isContentResolverUriOp(ref)) {
                     hasTarget = true
                     break
                 }
@@ -70,9 +70,10 @@ class ContentProviderCallExtractor(
 
             if (isContentResolverCall(ref)) {
                 handleCall(ref, cfg, cfgStrings, idx, instr, instructions, classDef, method)
-            }
-            if (isContentResolverQuery(ref)) {
+            } else if (isContentResolverQuery(ref)) {
                 handleQuery(ref, cfg, cfgStrings, instr, instructions, idx, classDef, method)
+            } else if (isContentResolverUriOp(ref)) {
+                handleUriOp(ref, cfg, cfgStrings, instr, instructions, idx, classDef, method)
             }
         }
     }
@@ -84,6 +85,12 @@ class ContentProviderCallExtractor(
         ref.definingClass == "Landroid/content/ContentResolver;" &&
             ref.name == "query" &&
             ref.parameterTypes.size >= 4
+
+    private fun isContentResolverUriOp(ref: MethodReference): Boolean =
+        ref.definingClass == "Landroid/content/ContentResolver;" &&
+            ref.name in URI_OPERATIONS &&
+            ref.parameterTypes.isNotEmpty() &&
+            ref.parameterTypes[0].toString() == "Landroid/net/Uri;"
 
     private fun handleCall(
         ref: MethodReference,
@@ -148,7 +155,7 @@ class ContentProviderCallExtractor(
         val hasSelectionString = ref.parameterTypes.size >= 5 &&
             ref.parameterTypes[2].toString() == "Ljava/lang/String;"
 
-        val state = cfgStrings[instrIdx] ?: return
+        val state = cfgStrings[instrIdx] ?: emptyMap()
         val uri = state[uriReg]
             ?: DexUtils.resolveUriString(instructions, cfg, cfgStrings, instrIdx, uriReg, staticUriFields)
         val selection = if (hasSelectionString) DexUtils.getArgReg(instr, 3)?.let { state[it] } else null
@@ -156,9 +163,9 @@ class ContentProviderCallExtractor(
 
         val projection = DexUtils.extractStringArray(instructions, cfg, cfgStrings, instrIdx, projReg, staticStringArrays)
 
-        if (projection.isEmpty() && selection == null && sortOrder == null) return
+        if (uri == null && projection.isEmpty() && selection == null && sortOrder == null) return
 
-        val dedupKey = "${classDef.type}:${method.name}:$uri:${projection.joinToString(",")}:$selection"
+        val dedupKey = "${classDef.type}:${method.name}:query:$uri:${projection.joinToString(",")}:$selection"
         if (!seenQueries.add(dedupKey)) return
 
         queryResults.add(
@@ -168,8 +175,50 @@ class ContentProviderCallExtractor(
                 selection = selection,
                 sortOrder = sortOrder,
                 sourceClass = classDef.type,
-                sourceMethod = method.name
+                sourceMethod = method.name,
+                operation = "query"
             )
+        )
+    }
+
+    private fun handleUriOp(
+        ref: MethodReference,
+        cfg: MethodCFG,
+        cfgStrings: Array<Map<Int, String>?>,
+        instr: Instruction,
+        instructions: List<Instruction>,
+        instrIdx: Int,
+        classDef: DexBackedClassDef,
+        method: DexBackedMethod
+    ) {
+        val uriReg = DexUtils.getArgReg(instr, 1) ?: return
+        val state = cfgStrings[instrIdx] ?: emptyMap()
+        val uri = state[uriReg]
+            ?: DexUtils.resolveUriString(instructions, cfg, cfgStrings, instrIdx, uriReg, staticUriFields)
+            ?: return
+        if (!uri.startsWith("content://")) return
+
+        val dedupKey = "${classDef.type}:${method.name}:${ref.name}:$uri"
+        if (!seenQueries.add(dedupKey)) return
+
+        queryResults.add(
+            ContentResolverQueryInfo(
+                uri = uri,
+                projection = emptyList(),
+                selection = null,
+                sortOrder = null,
+                sourceClass = classDef.type,
+                sourceMethod = method.name,
+                operation = ref.name
+            )
+        )
+    }
+
+    companion object {
+        private val URI_OPERATIONS = setOf(
+            "openInputStream", "openOutputStream",
+            "openFileDescriptor", "openAssetFileDescriptor", "openTypedAssetFileDescriptor",
+            "insert", "bulkInsert", "update", "delete"
         )
     }
 }

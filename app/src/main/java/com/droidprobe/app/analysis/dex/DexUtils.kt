@@ -760,6 +760,9 @@ object DexUtils {
         }
 
         if (caseStarts.isEmpty()) return null
+        if (defaultStart >= 0) {
+            dispatchBranches.add(defaultStart)
+        }
 
         val distinctCaseTargets = caseStarts.values.toSet()
         fun bfsBranch(start: Int, blocked: Set<Int>): Set<Int> {
@@ -781,10 +784,19 @@ object DexUtils {
         for ((code, bStart) in caseStarts) {
             rawReachable[code] = bfsBranch(bStart, dispatchBranches - bStart)
         }
+        val rawDefault = if (defaultStart >= 0 && defaultStart !in distinctCaseTargets) {
+            bfsBranch(defaultStart, dispatchBranches - defaultStart)
+        } else {
+            emptySet()
+        }
 
-        // Remove post-switch convergence tail instructions reachable from ALL distinct case starts
-        val convergenceTail = if (distinctCaseTargets.size >= 2) {
-            rawReachable.values.reduce { acc, set -> acc.intersect(set) }
+        // Remove post-switch convergence tail instructions reachable from ALL distinct branches
+        val allBranchSets = buildList {
+            addAll(rawReachable.values)
+            if (rawDefault.isNotEmpty()) add(rawDefault)
+        }
+        val convergenceTail = if (allBranchSets.size >= 2) {
+            allBranchSets.reduce { acc, set -> acc.intersect(set) }
         } else {
             emptySet()
         }
@@ -793,12 +805,7 @@ object DexUtils {
         } else {
             rawReachable
         }
-
-        val defaultExclusive = if (defaultStart >= 0 && defaultStart !in distinctCaseTargets) {
-            bfsBranch(defaultStart, dispatchBranches - defaultStart) - convergenceTail
-        } else {
-            emptySet()
-        }
+        val defaultExclusive = if (rawDefault.isNotEmpty()) rawDefault - convergenceTail else emptySet()
 
         return UriMatcherDispatch(exclusive, defaultExclusive)
     }

@@ -18,5 +18,6 @@ data class ContentResolverQueryInfo(
     val selection: String?,
     val sortOrder: String?,
     val sourceClass: String,
-    val sourceMethod: String?
+    val sourceMethod: String?,
+    val operation: String = "query"
 )

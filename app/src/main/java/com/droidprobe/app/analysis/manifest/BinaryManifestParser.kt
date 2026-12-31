@@ -52,7 +52,8 @@ class BinaryManifestParser {
         val shortcutIntents: List<ShortcutIntentInfo> = emptyList(),
         val targetSdkVersion: Int = 0,
         val requestedPermissions: List<String> = emptyList(),
-        val permissionProtectionLevels: Map<String, String> = emptyMap()
+        val permissionProtectionLevels: Map<String, String> = emptyMap(),
+        val sharedUserId: String? = null
     )
 
     fun parseFromApk(apkPath: String, arscData: ArscParser.ArscData? = null): ParseResult {
@@ -72,6 +73,7 @@ class BinaryManifestParser {
         arscData: ArscParser.ArscData
     ): ParseResult {
         var packageName = ""
+        var sharedUserId: String? = null
         var targetSdkVersion = 0
         val requestedPermissions = linkedSetOf<String>()
         val permissionProtectionLevels = linkedMapOf<String, String>()
@@ -111,6 +113,7 @@ class BinaryManifestParser {
                     when (event.name) {
                         "manifest" -> {
                             packageName = event.attributes["package"] ?: ""
+                            sharedUserId = resolveAttr(event.attributes["sharedUserId"])?.takeIf { it.isNotEmpty() }
                         }
                         "uses-sdk" -> {
                             parseIntAttr(event.attributes["targetSdkVersion"])?.let { targetSdkVersion = it }
@@ -260,7 +263,8 @@ class BinaryManifestParser {
             shortcutXmlPaths = shortcutXmlPaths.toList(),
             targetSdkVersion = targetSdkVersion,
             requestedPermissions = requestedPermissions.toList(),
-            permissionProtectionLevels = permissionProtectionLevels
+            permissionProtectionLevels = permissionProtectionLevels,
+            sharedUserId = sharedUserId
         )
     }
 

@@ -10,6 +10,7 @@ import com.android.tools.smali.dexlib2.iface.instruction.TwoRegisterInstruction
 import com.android.tools.smali.dexlib2.iface.reference.FieldReference
 import com.android.tools.smali.dexlib2.iface.reference.MethodReference
 import com.android.tools.smali.dexlib2.iface.reference.StringReference
+import com.android.tools.smali.dexlib2.iface.reference.TypeReference
 import com.droidprobe.app.data.model.DynamicReceiverInfo
 
 /**
@@ -39,9 +40,16 @@ class DynamicReceiverExtractor(
     private val wrappers = mutableMapOf<String, RegisterWrapperSummary>()
     private val wrapperMethodKeys = mutableSetOf<String>()
 
-    // Caches for 1-hop IntentFilter helper methods and field initializers
+    private data class ResolvedReceiver(
+        val receiverClass: String,
+        val classId: Int? = null
+    )
+
+    // Caches for 1-hop IntentFilter helper methods, field initializers, and BroadcastReceiver field instances
     private val filterMethodActionsCache = mutableMapOf<String, List<String>>()
     private val filterFieldActionsCache = mutableMapOf<String, List<String>>()
+    private val receiverFieldInstanceCache = mutableMapOf<String, ResolvedReceiver?>()
+    private val discriminatorParamCache = mutableMapOf<String, Int?>()
 
     // Collected registrations keyed by dedup identity so SDK_INT branches merge cleanly
     private val registrations = linkedMapOf<String, DynamicReceiverInfo>()
@@ -249,17 +257,19 @@ class DynamicReceiverExtractor(
                     actions.addAll(resolveExternalFilterActions(instructions, cfg, i, filterReg))
                 }
 
-                // Resolve concrete BroadcastReceiver subclass type
-                val receiverClass = DexUtils.resolveConcreteType(
+                // Resolve concrete BroadcastReceiver subclass and R8 horizontal-merge discriminator ID
+                val resolvedReceiver = resolveReceiverInstance(
                     instructions = instructions,
                     cfg = cfg,
+                    cfgInts = cfgInts,
                     useIdx = i,
-                    reg = recvReg,
+                    recvReg = recvReg,
                     definingClass = classDef.type,
                     method = method,
-                    impl = impl,
-                    excludedBaseTypes = RECEIVER_BASE_TYPES
+                    impl = impl
                 )
+                val receiverClass = resolvedReceiver?.receiverClass
+                val receiverClassId = resolvedReceiver?.classId
 
                 if (actions.isEmpty() && receiverClass == null) continue
 
@@ -280,7 +290,7 @@ class DynamicReceiverExtractor(
                 } else null
 
                 val sortedActions = actions.sorted()
-                val dedupKey = "${classDef.type}|${method.name}|${receiverClass.orEmpty()}|${sortedActions.joinToString(",")}|${permission.orEmpty()}"
+                val dedupKey = "${classDef.type}|${method.name}|${receiverClass.orEmpty()}|${receiverClassId?.toString().orEmpty()}|${sortedActions.joinToString(",")}|${permission.orEmpty()}"
                 val existing = registrations[dedupKey]
                 if (existing == null) {
                     registrations[dedupKey] = DynamicReceiverInfo(
@@ -289,7 +299,8 @@ class DynamicReceiverExtractor(
                         permission = permission,
                         isExported = isExported,
                         registeringClass = classDef.type,
-                        registeringMethod = method.name
+                        registeringMethod = method.name,
+                        receiverClassId = receiverClassId
                     )
                 } else if (existing.isExported == null && isExported != null) {
                     // Explicit SDK_INT >= 33 RECEIVER_EXPORTED / RECEIVER_NOT_EXPORTED supersedes legacy branch
@@ -468,6 +479,278 @@ class DynamicReceiverExtractor(
         return actions.toList().also { filterFieldActionsCache[key] = it }
     }
 
+    /**
+     * Resolve both the concrete `BroadcastReceiver` subclass and (for R8 horizontally merged
+     * receiver classes such as `Lg0/h;` or `MainActivity$3;`) the constructor discriminator ID
+     * passed into its `I`/`B`/`S` class-ID field.
+     */
+    private fun resolveReceiverInstance(
+        instructions: List<Instruction>,
+        cfg: MethodCFG,
+        cfgInts: Array<Map<Int, Int>?>,
+        useIdx: Int,
+        recvReg: Int,
+        definingClass: String,
+        method: DexBackedMethod,
+        impl: com.android.tools.smali.dexlib2.iface.MethodImplementation
+    ): ResolvedReceiver? {
+        var fieldFallbackType: String? = null
+        for (defIdx in cfg.findReachingDefs(useIdx, recvReg)) {
+            val def = instructions[defIdx]
+            when {
+                def.opcode == Opcode.NEW_INSTANCE &&
+                    def is OneRegisterInstruction && def is ReferenceInstruction -> {
+                    val type = (def.reference as? TypeReference)?.type
+                    if (type != null && type !in RECEIVER_BASE_TYPES) {
+                        val classId = resolveClassIdForNewInstance(instructions, cfg, cfgInts, defIdx, def.registerA, type)
+                        return ResolvedReceiver(type, classId)
+                    }
+                }
+                (def.opcode == Opcode.IGET_OBJECT || def.opcode == Opcode.SGET_OBJECT) &&
+                    def is ReferenceInstruction -> {
+                    val fRef = def.reference as? FieldReference ?: continue
+                    resolveReceiverFieldInstance(fRef)?.let { return it }
+                    if (fieldFallbackType == null && fRef.type.startsWith("L") && fRef.type !in RECEIVER_BASE_TYPES) {
+                        fieldFallbackType = fRef.type
+                    }
+                }
+            }
+        }
+        if (fieldFallbackType != null) {
+            return ResolvedReceiver(fieldFallbackType, null)
+        }
+        val concrete = DexUtils.resolveConcreteType(
+            instructions = instructions,
+            cfg = cfg,
+            useIdx = useIdx,
+            reg = recvReg,
+            definingClass = definingClass,
+            method = method,
+            impl = impl,
+            excludedBaseTypes = RECEIVER_BASE_TYPES
+        )
+        return concrete?.let { ResolvedReceiver(it, null) }
+    }
+
+    /**
+     * Resolve the concrete `BroadcastReceiver` subclass (and R8 discriminator ID if applicable)
+     * written to a field via `iput-object` / `sput-object` in its declaring class.
+     */
+    private fun resolveReceiverFieldInstance(fRef: FieldReference): ResolvedReceiver? {
+        val key = "${fRef.definingClass}->${fRef.name}"
+        if (key in receiverFieldInstanceCache) return receiverFieldInstanceCache[key]
+
+        val owner = classIndex[fRef.definingClass]
+        if (owner == null) {
+            receiverFieldInstanceCache[key] = null
+            return null
+        }
+
+        var found: ResolvedReceiver? = null
+        for (m in owner.methods) {
+            val mImpl = m.implementation ?: continue
+            val mInstrs = mImpl.instructions.toList()
+            val writesField = mInstrs.any { ins ->
+                (ins.opcode == Opcode.IPUT_OBJECT || ins.opcode == Opcode.SPUT_OBJECT) &&
+                    ins is ReferenceInstruction &&
+                    (ins.reference as? FieldReference)?.let { "${it.definingClass}->${it.name}" == key } == true
+            }
+            if (!writesField) continue
+
+            val mCfg = MethodCFG(mInstrs, mImpl.tryBlocks)
+            val mCfgInts by lazy(LazyThreadSafetyMode.NONE) { mCfg.computeIntRegisters() }
+            for ((idx, ins) in mInstrs.withIndex()) {
+                if ((ins.opcode == Opcode.IPUT_OBJECT || ins.opcode == Opcode.SPUT_OBJECT) &&
+                    ins is OneRegisterInstruction && ins is ReferenceInstruction
+                ) {
+                    val ref = ins.reference as? FieldReference ?: continue
+                    if ("${ref.definingClass}->${ref.name}" != key) continue
+                    for (wDef in mCfg.findReachingDefs(idx, ins.registerA)) {
+                        val wd = mInstrs[wDef]
+                        if (wd.opcode == Opcode.NEW_INSTANCE &&
+                            wd is OneRegisterInstruction && wd is ReferenceInstruction
+                        ) {
+                            val type = (wd.reference as? TypeReference)?.type
+                            if (type != null && type !in RECEIVER_BASE_TYPES) {
+                                val classId = resolveClassIdForNewInstance(mInstrs, mCfg, mCfgInts, wDef, wd.registerA, type)
+                                found = ResolvedReceiver(type, classId)
+                                break
+                            }
+                        }
+                    }
+                    if (found != null) break
+                }
+            }
+            if (found != null) break
+        }
+        receiverFieldInstanceCache[key] = found
+        return found
+    }
+
+    /**
+     * Trace from a `new-instance` instruction to its matching `invoke-direct <init>` call on
+     * [receiverType] and extract the constant R8 discriminator argument if `<init>` stores an
+     * `I`/`B`/`S` parameter into a field read by `onReceive`.
+     */
+    private fun resolveClassIdForNewInstance(
+        instructions: List<Instruction>,
+        cfg: MethodCFG,
+        cfgInts: Array<Map<Int, Int>?>,
+        newIdx: Int,
+        newReg: Int,
+        receiverType: String
+    ): Int? {
+        val visited = HashSet<Long>()
+        val queue = ArrayDeque<Long>()
+        fun pack(idx: Int, r: Int): Long = (idx.toLong() shl 32) or (r.toLong() and 0xFFFFFFFFL)
+        for (s in cfg.successors[newIdx]) {
+            val st = pack(s, newReg)
+            if (visited.add(st)) queue.add(st)
+        }
+
+        var steps = 0
+        while (queue.isNotEmpty() && steps < 64) {
+            steps++
+            val st = queue.removeFirst()
+            val idx = (st ushr 32).toInt()
+            val reg = st.toInt()
+            val ins = instructions[idx]
+
+            if ((ins.opcode == Opcode.INVOKE_DIRECT || ins.opcode == Opcode.INVOKE_DIRECT_RANGE) &&
+                ins is ReferenceInstruction
+            ) {
+                val ref = ins.reference as? MethodReference
+                if (ref != null && ref.definingClass == receiverType && ref.name == "<init>" &&
+                    DexUtils.getArgReg(ins, 0) == reg
+                ) {
+                    val paramIdx = findDiscriminatorParamIndex(receiverType, ref) ?: return null
+                    val word = DexUtils.paramIndexToWordPos(ref.parameterTypes, isStatic = false, paramIndex = paramIdx)
+                    val argReg = DexUtils.getArgReg(ins, word) ?: return null
+                    return cfgInts[idx]?.get(argReg)
+                }
+            }
+
+            if (DexUtils.isMoveObject(ins.opcode) && ins is TwoRegisterInstruction) {
+                when {
+                    ins.registerB == reg -> {
+                        for (s in cfg.successors[idx]) {
+                            val a = pack(s, ins.registerA)
+                            if (visited.add(a)) queue.add(a)
+                            if (ins.registerA != reg) {
+                                val b = pack(s, reg)
+                                if (visited.add(b)) queue.add(b)
+                            }
+                        }
+                        continue
+                    }
+                    ins.registerA == reg -> continue
+                }
+            } else if (DexUtils.overwritesRegister(ins, reg)) {
+                continue
+            }
+
+            for (s in cfg.successors[idx]) {
+                val next = pack(s, reg)
+                if (visited.add(next)) queue.add(next)
+            }
+        }
+        return null
+    }
+
+    /**
+     * Find the explicit constructor parameter index (`I`/`B`/`S`) that `<init>` stores into an
+     * instance field of [receiverType] which `onReceive` reads to dispatch merged receiver cases.
+     */
+    private fun findDiscriminatorParamIndex(receiverType: String, initRef: MethodReference): Int? {
+        val sig = methodSignatureKey(receiverType, "<init>", initRef.parameterTypes)
+        if (sig in discriminatorParamCache) return discriminatorParamCache[sig]
+
+        if (initRef.parameterTypes.none { it.toString() in DISCRIMINATOR_TYPES }) {
+            discriminatorParamCache[sig] = null
+            return null
+        }
+
+        val cls = classIndex[receiverType]
+        if (cls == null) {
+            discriminatorParamCache[sig] = null
+            return null
+        }
+        val onReceive = cls.methods.firstOrNull { it.name == "onReceive" && it.implementation != null }
+        val initMethod = cls.methods.firstOrNull { m ->
+            m.name == "<init>" && m.implementation != null &&
+                m.parameterTypes.size == initRef.parameterTypes.size &&
+                m.parameterTypes.zip(initRef.parameterTypes).all { (a, b) -> a.toString() == b.toString() }
+        }
+        if (onReceive == null || initMethod == null) {
+            discriminatorParamCache[sig] = null
+            return null
+        }
+
+        // Collect I/B/S fields of receiverType read in onReceive
+        val readDiscFields = mutableSetOf<String>()
+        for (ins in onReceive.implementation!!.instructions) {
+            if ((ins.opcode == Opcode.IGET || ins.opcode == Opcode.IGET_BYTE || ins.opcode == Opcode.IGET_SHORT) &&
+                ins is ReferenceInstruction
+            ) {
+                val fRef = ins.reference as? FieldReference ?: continue
+                if (fRef.definingClass == receiverType && fRef.type in DISCRIMINATOR_TYPES) {
+                    readDiscFields.add(fRef.name)
+                }
+            }
+        }
+        if (readDiscFields.isEmpty()) {
+            discriminatorParamCache[sig] = null
+            return null
+        }
+
+        // Map explicit I/B/S parameter registers in <init> and locate IPUT into a readDiscField
+        val impl = initMethod.implementation!!
+        val instrs = impl.instructions.toList()
+        var totalWords = 1 // `this`
+        for (pt in initMethod.parameterTypes) {
+            val s = pt.toString()
+            totalWords += if (s == "J" || s == "D") 2 else 1
+        }
+        val firstParamReg = impl.registerCount - totalWords
+        if (firstParamReg < 0) {
+            discriminatorParamCache[sig] = null
+            return null
+        }
+        val initialParams = mutableMapOf<Int, Int>() // reg -> explicit param index
+        var wordOff = 1
+        for ((pIdx, pt) in initMethod.parameterTypes.withIndex()) {
+            val s = pt.toString()
+            if (s in DISCRIMINATOR_TYPES) {
+                initialParams[firstParamReg + wordOff] = pIdx
+            }
+            wordOff += if (s == "J" || s == "D") 2 else 1
+        }
+        if (initialParams.isEmpty()) {
+            discriminatorParamCache[sig] = null
+            return null
+        }
+
+        val cfg = MethodCFG(instrs, impl.tryBlocks)
+        val cfgParams = cfg.computeParamRegisters(initialParams)
+        var result: Int? = null
+        for ((i, ins) in instrs.withIndex()) {
+            if ((ins.opcode == Opcode.IPUT || ins.opcode == Opcode.IPUT_BYTE || ins.opcode == Opcode.IPUT_SHORT) &&
+                ins is OneRegisterInstruction && ins is ReferenceInstruction
+            ) {
+                val fRef = ins.reference as? FieldReference ?: continue
+                if (fRef.definingClass == receiverType && fRef.name in readDiscFields) {
+                    val pIdx = cfgParams[i]?.get(ins.registerA)
+                    if (pIdx != null) {
+                        result = pIdx
+                        break
+                    }
+                }
+            }
+        }
+        discriminatorParamCache[sig] = result
+        return result
+    }
+
     private fun resolveStringsAt(
         instructions: List<Instruction>,
         cfg: MethodCFG,
@@ -531,6 +814,8 @@ class DynamicReceiverExtractor(
         private const val INTENT_FILTER_TYPE = "Landroid/content/IntentFilter;"
         private const val RECEIVER_EXPORTED = 0x2
         private const val RECEIVER_NOT_EXPORTED = 0x4
+
+        private val DISCRIMINATOR_TYPES = setOf("I", "B", "S")
 
         private val RECEIVER_BASE_TYPES = setOf(
             "Landroid/content/BroadcastReceiver;",

@@ -56,7 +56,8 @@ class ManifestAnalyzer(private val packageManager: PackageManager) {
             customPermissions = packageInfo.permissions?.map { it.name } ?: emptyList(),
             targetSdkVersion = packageInfo.applicationInfo?.targetSdkVersion ?: 0,
             requestedPermissions = packageInfo.requestedPermissions?.toList() ?: emptyList(),
-            customPermissionProtectionLevels = protectionLevels
+            customPermissionProtectionLevels = protectionLevels,
+            sharedUserId = packageInfo.sharedUserId?.takeIf { it.isNotEmpty() }
         )
 
         // Enrich with binary manifest XML for complete intent filters, targetSdk, and permissions
@@ -67,7 +68,8 @@ class ManifestAnalyzer(private val packageManager: PackageManager) {
                     parseResult.aliasTargets.isNotEmpty() ||
                     parseResult.targetSdkVersion > 0 ||
                     parseResult.requestedPermissions.isNotEmpty() ||
-                    parseResult.permissionProtectionLevels.isNotEmpty()
+                    parseResult.permissionProtectionLevels.isNotEmpty() ||
+                    parseResult.sharedUserId != null
                 ) {
                     return enrichWithBinaryFilters(base, parseResult)
                 }
@@ -128,7 +130,8 @@ class ManifestAnalyzer(private val packageManager: PackageManager) {
             receivers = enrichComponents(base.receivers),
             targetSdkVersion = if (base.targetSdkVersion > 0) base.targetSdkVersion else parseResult.targetSdkVersion,
             requestedPermissions = mergedRequested,
-            customPermissionProtectionLevels = mergedProtectionLevels
+            customPermissionProtectionLevels = mergedProtectionLevels,
+            sharedUserId = base.sharedUserId ?: parseResult.sharedUserId
         )
     }
 

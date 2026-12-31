@@ -12,7 +12,8 @@ data class ManifestAnalysis(
     val customPermissions: List<String>,
     val targetSdkVersion: Int = 0,
     val requestedPermissions: List<String> = emptyList(),
-    val customPermissionProtectionLevels: Map<String, String> = emptyMap()
+    val customPermissionProtectionLevels: Map<String, String> = emptyMap(),
+    val sharedUserId: String? = null
 )
 
 @Serializable
