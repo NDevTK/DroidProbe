@@ -20,11 +20,14 @@ import com.droidprobe.app.analysis.dex.DexUtils.hasAnyRegIn
 import com.droidprobe.app.analysis.dex.DexUtils.isAgetOpcode
 import com.droidprobe.app.analysis.dex.DexUtils.isAputOpcode
 import com.droidprobe.app.analysis.dex.DexUtils.isIgetOpcode
+import com.droidprobe.app.analysis.dex.DexUtils.isIntArithAccumulatorOpcode
 import com.droidprobe.app.analysis.dex.DexUtils.isIputOpcode
 import com.droidprobe.app.analysis.dex.DexUtils.isMoveWide
+import com.droidprobe.app.analysis.dex.DexUtils.isNumericArithOpcode
 import com.droidprobe.app.analysis.dex.DexUtils.isNumericCastOpcode
 import com.droidprobe.app.analysis.dex.DexUtils.isSgetOpcode
 import com.droidprobe.app.analysis.dex.DexUtils.isSputOpcode
+import com.droidprobe.app.analysis.dex.DexUtils.isTwoAddrArithOpcode
 
 /**
  * Flow-, object-, field-, index-, and key-sensitive intraprocedural heap taint engine with
@@ -255,6 +258,17 @@ class LocalHeapTaintEngine(private val engine: InterproceduralTaintEngine) {
             }
             dirtyKeys.clear()
             return out
+        }
+
+        fun markAllDirty(): Boolean {
+            if (collapsed) {
+                if (summary == null) return false
+                summaryDirty = true
+                return true
+            }
+            if (partitions.isEmpty()) return false
+            dirtyKeys.addAll(partitions.keys)
+            return true
         }
 
         fun merge(incoming: HeapState): Boolean {
@@ -547,6 +561,9 @@ class LocalHeapTaintEngine(private val engine: InterproceduralTaintEngine) {
 
         val processedPerIdx = IntArray(n)
         var earlyStop = false
+        var cdMap: Array<IntArray?>? = null
+        var cdTaintedArithInstrs: BooleanArray? = null
+        var cdExpandedBranches: BooleanArray? = null
 
         while (heapSize > 0 && !earlyStop) {
             val idx = heapPop()
@@ -813,6 +830,56 @@ class LocalHeapTaintEngine(private val engine: InterproceduralTaintEngine) {
                         if (ins.registerB in pre.taintedRegs) addTaint(ins.registerA) else removeTaint(ins.registerA)
                         if (op.setsWideRegister()) removeTaint(ins.registerA + 1)
                         removePts(ins.registerA)
+                    }
+
+                    // Numeric arithmetic & bitwise operations (plus control-dependent integer accumulators)
+                    config.propagateNumericToString && isNumericArithOpcode(op) && ins is OneRegisterInstruction -> {
+                        val opTainted = when {
+                            cdTaintedArithInstrs?.get(idx) == true -> true
+                            ins is ThreeRegisterInstruction ->
+                                ins.registerB in pre.taintedRegs || ins.registerC in pre.taintedRegs
+                            ins is TwoRegisterInstruction && isTwoAddrArithOpcode(op) ->
+                                ins.registerA in pre.taintedRegs || ins.registerB in pre.taintedRegs
+                            ins is TwoRegisterInstruction -> ins.registerB in pre.taintedRegs
+                            else -> false
+                        }
+                        if (opTainted) addTaint(ins.registerA) else removeTaint(ins.registerA)
+                        if (op.setsWideRegister()) removeTaint(ins.registerA + 1)
+                        removePts(ins.registerA)
+                    }
+
+                    // Conditional branches testing a tainted primitive trigger post-dominator control dependence
+                    // for integer accumulator updates inside their CD region (never object null-checks or constants)
+                    config.propagateNumericToString && pre.taintedRegs.isNotEmpty() && isCondBranchOpcode(op) -> {
+                        val testsTaintedPrimitive = when (ins) {
+                            is TwoRegisterInstruction ->
+                                isTaintedPrimitiveAtBranch(instructions, cfg, idx, ins.registerA, pre) ||
+                                    isTaintedPrimitiveAtBranch(instructions, cfg, idx, ins.registerB, pre)
+                            is OneRegisterInstruction ->
+                                isTaintedPrimitiveAtBranch(instructions, cfg, idx, ins.registerA, pre)
+                            else -> false
+                        }
+                        if (testsTaintedPrimitive && cdExpandedBranches?.get(idx) != true) {
+                            val expanded = cdExpandedBranches ?: BooleanArray(n).also { cdExpandedBranches = it }
+                            expanded[idx] = true
+                            val cd = cdMap ?: MethodCFG.computeControlDependence(succEdges, feasibleFlow.reachable)
+                                .also { cdMap = it }
+                            val depNodes = cd[idx]
+                            if (depNodes != null) {
+                                val arithFlags = cdTaintedArithInstrs ?: BooleanArray(n).also { cdTaintedArithInstrs = it }
+                                for (c in depNodes) {
+                                    if (c in 0 until n && inScope[c] &&
+                                        isIntArithAccumulatorOpcode(instructions[c].opcode) && !arithFlags[c]
+                                    ) {
+                                        arithFlags[c] = true
+                                        if (buckets[c]?.markAllDirty() == true && !inWl[c]) {
+                                            inWl[c] = true
+                                            heapPush(c)
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
 
                     // Instance field write: IPUT* vVal, vObj, fRef
@@ -1462,6 +1529,11 @@ class LocalHeapTaintEngine(private val engine: InterproceduralTaintEngine) {
                                 dc == "Ljava/lang/String;" && mn in InterproceduralTaintEngine.STRING_PROPAGATING_METHODS -> {
                                     if (hasAnyRegIn(ins, pre.taintedRegs, 0)) propagatedResult = true
                                 }
+                                config.propagateNumericToString &&
+                                    (dc == "Ljava/lang/String;" || dc == "Ljava/lang/CharSequence;") &&
+                                    (mn == "charAt" || mn == "codePointAt") && !isSt -> {
+                                    if (hasAnyRegIn(ins, pre.taintedRegs, 0)) propagatedResult = true
+                                }
                                 ((dc == "Landroid/net/Uri;" || dc == "Ljava/net/URLDecoder;") && mn == "decode") -> {
                                     if (hasAnyRegIn(ins, pre.taintedRegs, 0)) propagatedResult = true
                                 }
@@ -1476,7 +1548,8 @@ class LocalHeapTaintEngine(private val engine: InterproceduralTaintEngine) {
                                 config.propagateViewGetText && mn == "getText" && ref.parameterTypes.isEmpty() && !isSt &&
                                     (dc == "Landroid/widget/EditText;" || dc == "Landroid/widget/TextView;" ||
                                         dc == "Lcom/google/android/material/textfield/TextInputEditText;" ||
-                                        dc == "Landroidx/appcompat/widget/AppCompatEditText;") -> {
+                                        dc == "Landroidx/appcompat/widget/AppCompatEditText;" ||
+                                        engine.isSubclassOf(dc, "Landroid/widget/EditText;")) -> {
                                     if (DexUtils.getArgReg(ins, 0)?.let { it in pre.taintedRegs } == true) propagatedResult = true
                                 }
                                 mn == "toString" && ref.parameterTypes.isEmpty() && !isSt -> {
@@ -1500,10 +1573,72 @@ class LocalHeapTaintEngine(private val engine: InterproceduralTaintEngine) {
                         // Numeric / boxing / unboxing conversions
                         if (!propagatedResult && config.propagateNumericToString && pre.taintedRegs.isNotEmpty()) {
                             if ((dc in InterproceduralTaintEngine.BOXED_NUMBER_CLASSES &&
-                                    (mn == "toString" || mn == "valueOf" || mn.endsWith("Value") || mn.startsWith("parse"))) ||
-                                (dc == "Ljava/lang/String;" && mn == "valueOf")
+                                    (mn == "toString" || mn == "valueOf" || mn.endsWith("Value") || mn.startsWith("parse") ||
+                                        mn == "toHexString" || mn == "toOctalString" || mn == "toBinaryString" ||
+                                        mn == "toUnsignedString")) ||
+                                (dc == "Ljava/lang/String;" && mn == "valueOf") ||
+                                (dc == "Ljava/lang/Math;" && (mn == "min" || mn == "max" || mn == "abs"))
                             ) {
                                 if (hasAnyRegIn(ins, pre.taintedRegs, 0)) propagatedResult = true
+                            }
+                        }
+
+                        // Data-preserving encodings and numeric byte containers (Base64, BigInteger, ByteBuffer)
+                        if (!propagatedResult && config.propagateArraysAndCollections && pre.taintedRegs.isNotEmpty()) {
+                            when {
+                                (dc == "Landroid/util/Base64;" && (mn == "encode" || mn == "encodeToString" || mn == "decode")) ||
+                                    (dc == "Ljava/util/Base64\$Encoder;" && (mn == "encode" || mn == "encodeToString")) ||
+                                    (dc == "Ljava/util/Base64\$Decoder;" && mn == "decode") -> {
+                                    val start = if (isSt) 0 else 1
+                                    val firstArg = DexUtils.getArgReg(ins, start)
+                                    if (hasAnyRegIn(ins, pre.taintedRegs, start) ||
+                                        (pre.arrayTaint.isNotEmpty() && firstArg != null &&
+                                            pre.pts[firstArg].orEmpty().any { isArrayDeeplyTainted(pre, it, HashSet()) })
+                                    ) {
+                                        propagatedResult = true
+                                    }
+                                }
+                                dc == "Ljava/math/BigInteger;" -> {
+                                    if (mn == "<init>") {
+                                        val recv = DexUtils.getArgReg(ins, 0)
+                                        val arg1 = DexUtils.getArgReg(ins, 1)
+                                        val arg2 = DexUtils.getArgReg(ins, 2)
+                                        val hasTaintedArg = hasAnyRegIn(ins, pre.taintedRegs, 1) ||
+                                            (pre.arrayTaint.isNotEmpty() &&
+                                                ((arg1 != null && pre.pts[arg1].orEmpty().any { isArrayDeeplyTainted(pre, it, HashSet()) }) ||
+                                                    (arg2 != null && pre.pts[arg2].orEmpty().any { isArrayDeeplyTainted(pre, it, HashSet()) })))
+                                        if (recv != null && hasTaintedArg) addTaint(recv)
+                                    } else if (mn == "toString" || mn == "toByteArray") {
+                                        if (DexUtils.getArgReg(ins, 0)?.let { it in pre.taintedRegs } == true) {
+                                            propagatedResult = true
+                                        }
+                                    }
+                                }
+                                dc == "Ljava/nio/ByteBuffer;" -> {
+                                    when {
+                                        mn == "wrap" && isSt -> {
+                                            val arg0 = DexUtils.getArgReg(ins, 0)
+                                            if (hasAnyRegIn(ins, pre.taintedRegs, 0) ||
+                                                (pre.arrayTaint.isNotEmpty() && arg0 != null &&
+                                                    pre.pts[arg0].orEmpty().any { isArrayDeeplyTainted(pre, it, HashSet()) })
+                                            ) {
+                                                propagatedResult = true
+                                            }
+                                        }
+                                        mn.startsWith("put") && !isSt -> {
+                                            val recv = DexUtils.getArgReg(ins, 0)
+                                            if (recv != null && hasAnyRegIn(ins, pre.taintedRegs, 1)) {
+                                                addTaint(recv)
+                                                if (ref.returnType == "Ljava/nio/ByteBuffer;") propagatedResult = true
+                                            }
+                                        }
+                                        (mn == "array" || mn.startsWith("get")) && !isSt -> {
+                                            if (DexUtils.getArgReg(ins, 0)?.let { it in pre.taintedRegs } == true) {
+                                                propagatedResult = true
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
 
@@ -2158,7 +2293,7 @@ class LocalHeapTaintEngine(private val engine: InterproceduralTaintEngine) {
                 // Kill overwritten register unless explicitly handled above
                 val handledWrite = op == Opcode.NEW_INSTANCE || op == Opcode.NEW_ARRAY ||
                     DexUtils.isMoveObject(op) || DexUtils.isMoveInt(op) || isMoveWide(op) ||
-                    (config.propagateNumericToString && isNumericCastOpcode(op)) ||
+                    (config.propagateNumericToString && (isNumericCastOpcode(op) || isNumericArithOpcode(op))) ||
                     (config.propagateArraysAndCollections && isAgetOpcode(op)) ||
                     isIgetOpcode(op) || isSgetOpcode(op)
                 if (!handledWrite && !callbackAddedDest && DexUtils.writesNewValue(op) && ins is OneRegisterInstruction) {
@@ -2839,6 +2974,50 @@ class LocalHeapTaintEngine(private val engine: InterproceduralTaintEngine) {
                 }
             }
             return result
+        }
+
+        private fun isCondBranchOpcode(op: Opcode): Boolean = when (op) {
+            Opcode.IF_EQ, Opcode.IF_NE, Opcode.IF_LT, Opcode.IF_GE, Opcode.IF_GT, Opcode.IF_LE,
+            Opcode.IF_EQZ, Opcode.IF_NEZ, Opcode.IF_LTZ, Opcode.IF_GEZ, Opcode.IF_GTZ, Opcode.IF_LEZ -> true
+            else -> false
+        }
+
+        private fun isStrictPrimitiveDefOpcode(op: Opcode): Boolean = when (op) {
+            Opcode.MOVE_RESULT, Opcode.MOVE_RESULT_WIDE,
+            Opcode.AGET, Opcode.AGET_WIDE, Opcode.AGET_BOOLEAN, Opcode.AGET_BYTE, Opcode.AGET_CHAR, Opcode.AGET_SHORT,
+            Opcode.IGET, Opcode.IGET_WIDE, Opcode.IGET_BOOLEAN, Opcode.IGET_BYTE, Opcode.IGET_CHAR, Opcode.IGET_SHORT,
+            Opcode.SGET, Opcode.SGET_WIDE, Opcode.SGET_BOOLEAN, Opcode.SGET_BYTE, Opcode.SGET_CHAR, Opcode.SGET_SHORT,
+            Opcode.CMP_LONG, Opcode.CMPL_FLOAT, Opcode.CMPG_FLOAT, Opcode.CMPL_DOUBLE, Opcode.CMPG_DOUBLE -> true
+            else -> DexUtils.isMoveInt(op) || isMoveWide(op) || isNumericCastOpcode(op) || isNumericArithOpcode(op)
+        }
+
+        private fun isPrimitiveOrConstOpcode(op: Opcode): Boolean =
+            isStrictPrimitiveDefOpcode(op) ||
+                op == Opcode.CONST_4 || op == Opcode.CONST_16 || op == Opcode.CONST || op == Opcode.CONST_HIGH16 ||
+                op == Opcode.CONST_WIDE_16 || op == Opcode.CONST_WIDE_32 || op == Opcode.CONST_WIDE ||
+                op == Opcode.CONST_WIDE_HIGH16
+
+        /**
+         * True iff [reg] at branch [idx] holds a tainted primitive value (never an object reference
+         * tested for nullness or reference identity).
+         */
+        private fun isTaintedPrimitiveAtBranch(
+            instructions: List<Instruction>,
+            cfg: MethodCFG,
+            idx: Int,
+            reg: Int,
+            state: HeapState
+        ): Boolean {
+            if (reg !in state.taintedRegs || !state.pts[reg].isNullOrEmpty()) return false
+            val defs = cfg.findReachingDefs(idx, reg)
+            if (defs.isEmpty()) return false
+            var anyStrict = false
+            for (d in defs) {
+                val dOp = instructions[d].opcode
+                if (!isPrimitiveOrConstOpcode(dOp)) return false
+                if (isStrictPrimitiveDefOpcode(dOp)) anyStrict = true
+            }
+            return anyStrict
         }
     }
 }

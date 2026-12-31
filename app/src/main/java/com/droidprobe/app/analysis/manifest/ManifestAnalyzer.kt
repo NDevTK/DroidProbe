@@ -47,20 +47,22 @@ class ManifestAnalyzer(private val packageManager: PackageManager) {
             perm.name to (if (isPrivileged) "$baseLevel|privileged" else baseLevel)
         } ?: emptyMap()
 
+        val appTaskAffinity = packageInfo.applicationInfo?.taskAffinity
         val base = ManifestAnalysis(
             packageName = packageName,
-            activities = extractComponents(packageInfo.activities, ComponentType.ACTIVITY),
-            services = extractComponents(packageInfo.services, ComponentType.SERVICE),
-            receivers = extractComponents(packageInfo.receivers, ComponentType.RECEIVER),
+            activities = extractComponents(packageInfo.activities, ComponentType.ACTIVITY, appTaskAffinity),
+            services = extractComponents(packageInfo.services, ComponentType.SERVICE, appTaskAffinity),
+            receivers = extractComponents(packageInfo.receivers, ComponentType.RECEIVER, appTaskAffinity),
             providers = extractProviders(packageInfo.providers),
             customPermissions = packageInfo.permissions?.map { it.name } ?: emptyList(),
             targetSdkVersion = packageInfo.applicationInfo?.targetSdkVersion ?: 0,
             requestedPermissions = packageInfo.requestedPermissions?.toList() ?: emptyList(),
             customPermissionProtectionLevels = protectionLevels,
-            sharedUserId = packageInfo.sharedUserId?.takeIf { it.isNotEmpty() }
+            sharedUserId = packageInfo.sharedUserId?.takeIf { it.isNotEmpty() },
+            applicationTaskAffinity = appTaskAffinity
         )
 
-        // Enrich with binary manifest XML for complete intent filters, targetSdk, and permissions
+        // Enrich with binary manifest XML for complete intent filters, targetSdk, permissions, and taskAffinity
         if (apkPath != null) {
             try {
                 val parseResult = BinaryManifestParser().parseFromApk(apkPath)
@@ -70,7 +72,10 @@ class ManifestAnalyzer(private val packageManager: PackageManager) {
                     parseResult.requestedPermissions.isNotEmpty() ||
                     parseResult.permissionProtectionLevels.isNotEmpty() ||
                     parseResult.sharedUserId != null ||
-                    parseResult.disabledComponents.isNotEmpty()
+                    parseResult.disabledComponents.isNotEmpty() ||
+                    parseResult.applicationTaskAffinity != null ||
+                    parseResult.activityTaskAffinities.isNotEmpty() ||
+                    parseResult.activityReparenting.isNotEmpty()
                 ) {
                     return enrichWithBinaryFilters(base, parseResult)
                 }
@@ -90,12 +95,22 @@ class ManifestAnalyzer(private val packageManager: PackageManager) {
         val aliasTargets = parseResult.aliasTargets
         val disabled = parseResult.disabledComponents
 
-        fun enrichComponents(components: List<ExportedComponent>): List<ExportedComponent> {
+        fun enrichComponents(components: List<ExportedComponent>, isActivity: Boolean): List<ExportedComponent> {
             return components.map { component ->
                 var enriched = if (component.name in disabled) {
                     component.copy(isEnabled = false)
                 } else {
                     component
+                }
+                if (isActivity) {
+                    val hasExplicitAff = component.name in parseResult.activityTaskAffinities
+                    val binAff = parseResult.activityTaskAffinities[component.name]
+                    enriched = enriched.copy(
+                        taskAffinity = if (hasExplicitAff) binAff else null,
+                        hasExplicitTaskAffinity = hasExplicitAff,
+                        allowTaskReparenting = enriched.allowTaskReparenting || component.name in parseResult.activityReparenting,
+                        launchMode = parseResult.activityLaunchModes[component.name] ?: enriched.launchMode
+                    )
                 }
                 // Set targetActivity from binary manifest for activity-aliases
                 val target = aliasTargets[component.name]
@@ -131,23 +146,29 @@ class ManifestAnalyzer(private val packageManager: PackageManager) {
         val mergedProtectionLevels = parseResult.permissionProtectionLevels + base.customPermissionProtectionLevels
 
         return base.copy(
-            activities = enrichComponents(base.activities),
-            services = enrichComponents(base.services),
-            receivers = enrichComponents(base.receivers),
+            activities = enrichComponents(base.activities, isActivity = true),
+            services = enrichComponents(base.services, isActivity = false),
+            receivers = enrichComponents(base.receivers, isActivity = false),
             providers = base.providers.map { p -> if (p.name in disabled) p.copy(isEnabled = false) else p },
             targetSdkVersion = if (base.targetSdkVersion > 0) base.targetSdkVersion else parseResult.targetSdkVersion,
             requestedPermissions = mergedRequested,
             customPermissionProtectionLevels = mergedProtectionLevels,
-            sharedUserId = base.sharedUserId ?: parseResult.sharedUserId
+            sharedUserId = base.sharedUserId ?: parseResult.sharedUserId,
+            applicationTaskAffinity = parseResult.applicationTaskAffinity ?: base.applicationTaskAffinity
         )
     }
 
     private fun extractComponents(
         components: Array<out ComponentInfo>?,
-        type: ComponentType
+        type: ComponentType,
+        appTaskAffinity: String?
     ): List<ExportedComponent> {
         if (components == null) return emptyList()
         return components.map { component ->
+            val actInfo = if (type == ComponentType.ACTIVITY) component as? ActivityInfo else null
+            val actAff = actInfo?.taskAffinity
+            val hasExplicitAff = actAff != null && actAff.isNotEmpty() &&
+                actAff != component.packageName && actAff != appTaskAffinity
             ExportedComponent(
                 name = component.name,
                 isExported = component.exported,
@@ -157,12 +178,24 @@ class ManifestAnalyzer(private val packageManager: PackageManager) {
                     else -> null
                 },
                 intentFilters = queryFilters(component.packageName, component.name, type),
-                targetActivity = if (type == ComponentType.ACTIVITY) {
-                    (component as? ActivityInfo)?.targetActivity
-                } else null,
-                isEnabled = component.enabled
+                targetActivity = actInfo?.targetActivity,
+                isEnabled = component.enabled,
+                taskAffinity = actAff,
+                hasExplicitTaskAffinity = hasExplicitAff,
+                allowTaskReparenting = actInfo != null &&
+                    (actInfo.flags and ActivityInfo.FLAG_ALLOW_TASK_REPARENTING) != 0,
+                launchMode = actInfo?.let { decodeLaunchMode(it.launchMode) }
             )
         }
+    }
+
+    private fun decodeLaunchMode(mode: Int): String = when (mode) {
+        ActivityInfo.LAUNCH_MULTIPLE -> "standard"
+        ActivityInfo.LAUNCH_SINGLE_TOP -> "singleTop"
+        ActivityInfo.LAUNCH_SINGLE_TASK -> "singleTask"
+        ActivityInfo.LAUNCH_SINGLE_INSTANCE -> "singleInstance"
+        ActivityInfo.LAUNCH_SINGLE_INSTANCE_PER_TASK -> "singleInstancePerTask"
+        else -> mode.toString()
     }
 
     private enum class ComponentType { ACTIVITY, SERVICE, RECEIVER }

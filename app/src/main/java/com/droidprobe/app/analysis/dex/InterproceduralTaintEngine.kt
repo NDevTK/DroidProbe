@@ -223,6 +223,15 @@ class InterproceduralTaintEngine(
     private val hardcodedConstCompareCache = mutableMapOf<String, Map<Int, String>>()
     private val hardcodedConstCompareInProgress = mutableSetOf<String>()
 
+    private val weakHashSinkCache = mutableMapOf<String, Map<Int, String>>()
+    private val weakHashSinkInProgress = mutableSetOf<String>()
+
+    private val rawSqlSinkCache = mutableMapOf<String, Map<Int, String>>()
+    private val rawSqlSinkInProgress = mutableSetOf<String>()
+
+    private val insecureRandomReturnCache = mutableMapOf<String, Boolean>()
+    private val insecureRandomReturnInProgress = mutableSetOf<String>()
+
     private val retrofitUrlParamsCache = mutableMapOf<String, Set<Int>>()
 
     private val canonicalFieldKeyCache = mutableMapOf<String, String>()
@@ -873,7 +882,8 @@ class InterproceduralTaintEngine(
                             config.propagateViewGetText && mn == "getText" && ref.parameterTypes.isEmpty() && !isSt &&
                                 (dc == "Landroid/widget/EditText;" || dc == "Landroid/widget/TextView;" ||
                                     dc == "Lcom/google/android/material/textfield/TextInputEditText;" ||
-                                    dc == "Landroidx/appcompat/widget/AppCompatEditText;") -> {
+                                    dc == "Landroidx/appcompat/widget/AppCompatEditText;" ||
+                                    isSubclassOf(dc, "Landroid/widget/EditText;")) -> {
                                 if (DexUtils.getArgReg(ins, 0)?.let { it in pre } == true) propagatedResult = true
                             }
                             mn == "toString" && ref.parameterTypes.isEmpty() && !isSt -> {
@@ -885,7 +895,9 @@ class InterproceduralTaintEngine(
                     // Numeric-to-string / string-to-numeric / boxing / unboxing conversions
                     if (!propagatedResult && config.propagateNumericToString) {
                         if ((dc in BOXED_NUMBER_CLASSES &&
-                                (mn == "toString" || mn == "valueOf" || mn.endsWith("Value") || mn.startsWith("parse"))) ||
+                                (mn == "toString" || mn == "valueOf" || mn.endsWith("Value") || mn.startsWith("parse") ||
+                                    mn == "toHexString" || mn == "toOctalString" || mn == "toBinaryString" ||
+                                    mn == "toUnsignedString")) ||
                             (dc == "Ljava/lang/String;" && mn == "valueOf")
                         ) {
                             if (hasAnyRegIn(ins, pre, 0)) propagatedResult = true
@@ -2938,6 +2950,479 @@ class InterproceduralTaintEngine(
             return result.also { hardcodedConstCompareCache[key] = it }
         } finally {
             hardcodedConstCompareInProgress.remove(key)
+        }
+    }
+
+    // ==================== Weak Hash, Raw SQL, & Insecure PRNG Summaries ====================
+
+    /**
+     * Tracks locally instantiated weak `MessageDigest` objects (`MD5`, `SHA-1`, `MD4`, `MD2`)
+     * across [ctx]'s CFG, returning `algo -> taintedRegsAt`. Returns empty map fast when no weak
+     * `MessageDigest.getInstance(...)` appears in the method.
+     */
+    fun resolveWeakDigestRegsByAlgo(ctx: MethodContext): Map<String, Array<Set<Int>?>> {
+        val instrs = ctx.instructions
+        val seedsByAlgo = linkedMapOf<String, MutableList<Pair<Int, Int>>>()
+        for ((i, ins) in instrs.withIndex()) {
+            val ref = (ins as? ReferenceInstruction)?.reference as? MethodReference ?: continue
+            if (ref.definingClass != "Ljava/security/MessageDigest;" || ref.name != "getInstance") continue
+            val algReg = DexUtils.getArgReg(ins, 0) ?: continue
+            val rawAlg = DexUtils.resolveStringOrStaticField(
+                instrs, ctx.cfg, ctx.resolvedStrings, i, algReg, ::resolveStaticStringField
+            )
+            val weakAlgo = normalizeWeakDigestAlgo(rawAlg) ?: continue
+            val resReg = getMoveResultRegister(instrs, i) ?: continue
+            if (i + 2 < instrs.size) {
+                seedsByAlgo.getOrPut(weakAlgo) { mutableListOf() }.add((i + 2) to resReg)
+            }
+        }
+        if (seedsByAlgo.isEmpty()) return emptyMap()
+        return seedsByAlgo.mapValues { (_, seeds) ->
+            computeSimpleMoveTaint(instrs, ctx.cfg, emptySet(), seeds)
+        }
+    }
+
+    /**
+     * Returns the weak hash algorithm name (e.g. `"MD5"`, `"SHA-1"`) if [ins] feeds a tainted register
+     * in [pre] into a weak `MessageDigest.update`/`digest` object or Apache `DigestUtils.md5*`/`sha1*`.
+     */
+    fun checkWeakDigestSinkCall(
+        ins: Instruction,
+        ref: MethodReference,
+        idx: Int,
+        pre: Set<Int>,
+        weakDigestRegsByAlgo: Map<String, Array<Set<Int>?>>
+    ): String? {
+        val dc = ref.definingClass
+        val mn = ref.name
+        if (dc == "Ljava/security/MessageDigest;" &&
+            (mn == "update" || mn == "digest") &&
+            ref.parameterTypes.isNotEmpty() &&
+            weakDigestRegsByAlgo.isNotEmpty()
+        ) {
+            val recv = DexUtils.getArgReg(ins, 0) ?: return null
+            if (!hasAnyRegIn(ins, pre, 1)) return null
+            for ((algo, regsAt) in weakDigestRegsByAlgo) {
+                if (regsAt[idx]?.contains(recv) == true) return algo
+            }
+        } else if (dc == "Lorg/apache/commons/codec/digest/DigestUtils;" &&
+            mn in WEAK_DIGEST_UTILS_METHODS &&
+            DexUtils.getArgReg(ins, 0)?.let { it in pre } == true
+        ) {
+            return if (mn.startsWith("md5")) "MD5" else "SHA-1"
+        }
+        return null
+    }
+
+    /**
+     * Multi-hop CFG summary mapping `paramWord -> weakAlgo` for methods that feed a parameter
+     * (String, byte[], or EditText View) into a weak digest (`MessageDigest.getInstance("MD5"|"SHA-1")`
+     * or `DigestUtils.md5*`/`sha1*`), directly or through app callees.
+     */
+    fun summarizeWeakHashSinkParams(ref: MethodReference, depth: Int = 0): Map<Int, String> {
+        if (depth > MAX_CALL_DEPTH) return emptyMap()
+        val key = methodRefKey(ref)
+        weakHashSinkCache[key]?.let { return it }
+        if (!weakHashSinkInProgress.add(key)) return emptyMap()
+
+        try {
+            val method = resolveMethod(ref.definingClass, ref.name, ref.parameterTypes)
+                ?: return emptyMap<Int, String>().also { weakHashSinkCache[key] = it }
+            val impl = method.implementation ?: return emptyMap<Int, String>().also { weakHashSinkCache[key] = it }
+            val mCtx = getMethodContext(method)
+                ?: return emptyMap<Int, String>().also { weakHashSinkCache[key] = it }
+            val instrs = mCtx.instructions
+            if (instrs.isEmpty()) return emptyMap<Int, String>().also { weakHashSinkCache[key] = it }
+
+            var hasDigestOrAppCall = false
+            for (ins in instrs) {
+                val mRef = (ins as? ReferenceInstruction)?.reference as? MethodReference ?: continue
+                if ((mRef.definingClass == "Ljava/security/MessageDigest;" && mRef.name == "getInstance") ||
+                    (mRef.definingClass == "Lorg/apache/commons/codec/digest/DigestUtils;" && mRef.name in WEAK_DIGEST_UTILS_METHODS) ||
+                    (!DexUtils.isFrameworkClass(mRef.definingClass) && mRef.name != "<init>")
+                ) {
+                    hasDigestOrAppCall = true
+                    break
+                }
+            }
+            if (!hasDigestOrAppCall) return emptyMap<Int, String>().also { weakHashSinkCache[key] = it }
+
+            val weakDigestRegsByAlgo = resolveWeakDigestRegsByAlgo(mCtx)
+            val wordToReg = parameterWordToReg(method, impl)
+            val mStatic = (method.accessFlags and 0x0008) != 0
+            val cfg = mCtx.cfg
+            val result = mutableMapOf<Int, String>()
+
+            for ((word, pReg) in wordToReg) {
+                if (!mStatic && word == 0) continue
+                propagateTaint(
+                    instructions = instrs,
+                    cfg = cfg,
+                    initialSeeds = listOf(0 to pReg),
+                    config = TaintConfig(
+                        propagateStringsAndBuilders = true,
+                        propagateNumericToString = false,
+                        propagateArraysAndCollections = true,
+                        propagateConstructorsToInstance = true,
+                        propagateFieldReadsFromTaintedReceiver = true,
+                        propagateViewGetText = true,
+                        onInstruction = { idx, ins, pre, _, _ ->
+                            val mRef = (ins as? ReferenceInstruction)?.reference as? MethodReference
+                                ?: return@TaintConfig false
+                            val directAlgo = checkWeakDigestSinkCall(ins, mRef, idx, pre, weakDigestRegsByAlgo)
+                            if (directAlgo != null) {
+                                result[word] = directAlgo
+                                return@TaintConfig true
+                            }
+                            if (!DexUtils.isFrameworkClass(mRef.definingClass) && mRef.name != "<init>" && depth < MAX_CALL_DEPTH) {
+                                val sub = summarizeWeakHashSinkParams(mRef, depth + 1)
+                                for ((sw, algo) in sub) {
+                                    if (DexUtils.getArgReg(ins, sw)?.let { it in pre } == true) {
+                                        result[word] = algo
+                                        return@TaintConfig true
+                                    }
+                                }
+                            }
+                            false
+                        }
+                    ),
+                    depth = depth
+                )
+            }
+            return result.also { weakHashSinkCache[key] = it }
+        } finally {
+            weakHashSinkInProgress.remove(key)
+        }
+    }
+
+    /**
+     * Checks whether [ins] passes a tainted SQL string (never `selectionArgs` / `bindArgs`) into
+     * a raw SQL execution sink (`SQLiteDatabase.rawQuery`/`rawQueryWithFactory`/`execSQL`/`compileStatement`
+     * or `SupportSQLiteDatabase.query(String, ...)`/`execSQL`/`compileStatement`).
+     */
+    fun checkRawSqlSink(ins: Instruction, ref: MethodReference, pre: Set<Int>): String? {
+        val dc = ref.definingClass
+        val mn = ref.name
+        val sqlArgWord: Int? = when {
+            dc == "Landroid/database/sqlite/SQLiteDatabase;" ||
+                dc == "Lnet/sqlcipher/database/SQLiteDatabase;" -> when (mn) {
+                "rawQuery", "execSQL", "compileStatement" -> 1
+                "rawQueryWithFactory" -> 2
+                else -> null
+            }
+            dc == "Landroidx/sqlite/db/SupportSQLiteDatabase;" -> when (mn) {
+                "query", "execSQL", "compileStatement" ->
+                    if (ref.parameterTypes.firstOrNull()?.toString() == "Ljava/lang/String;") 1 else null
+                else -> null
+            }
+            else -> null
+        }
+        return if (sqlArgWord != null && DexUtils.getArgReg(ins, sqlArgWord)?.let { it in pre } == true) {
+            "${shortClassName(dc)}.$mn()"
+        } else null
+    }
+
+    /**
+     * Multi-hop CFG summary mapping `paramWord -> sinkDesc` for methods that concatenate a `String`
+     * parameter directly into a raw SQL query (`rawQuery`, `rawQueryWithFactory`, `execSQL`, `compileStatement`)
+     * without numeric parsing or `DatabaseUtils.sqlEscapeString`, excluding parameterized `selectionArgs`.
+     */
+    fun summarizeRawSqlSinkParams(ref: MethodReference, depth: Int = 0): Map<Int, String> {
+        if (depth > MAX_CALL_DEPTH) return emptyMap()
+        val key = methodRefKey(ref)
+        rawSqlSinkCache[key]?.let { return it }
+        if (!rawSqlSinkInProgress.add(key)) return emptyMap()
+
+        try {
+            val method = resolveMethod(ref.definingClass, ref.name, ref.parameterTypes)
+                ?: return emptyMap<Int, String>().also { rawSqlSinkCache[key] = it }
+            val impl = method.implementation ?: return emptyMap<Int, String>().also { rawSqlSinkCache[key] = it }
+            val mCtx = getMethodContext(method)
+                ?: return emptyMap<Int, String>().also { rawSqlSinkCache[key] = it }
+            val instrs = mCtx.instructions
+            if (instrs.isEmpty()) return emptyMap<Int, String>().also { rawSqlSinkCache[key] = it }
+
+            var hasSqlOrAppCall = false
+            for (ins in instrs) {
+                val mRef = (ins as? ReferenceInstruction)?.reference as? MethodReference ?: continue
+                val mdc = mRef.definingClass
+                val mmn = mRef.name
+                if (((mdc == "Landroid/database/sqlite/SQLiteDatabase;" || mdc == "Lnet/sqlcipher/database/SQLiteDatabase;") &&
+                        (mmn == "rawQuery" || mmn == "rawQueryWithFactory" || mmn == "execSQL" || mmn == "compileStatement")) ||
+                    (mdc == "Landroidx/sqlite/db/SupportSQLiteDatabase;" &&
+                        (mmn == "query" || mmn == "execSQL" || mmn == "compileStatement")) ||
+                    (!DexUtils.isFrameworkClass(mdc) && mmn != "<init>")
+                ) {
+                    hasSqlOrAppCall = true
+                    break
+                }
+            }
+            if (!hasSqlOrAppCall) return emptyMap<Int, String>().also { rawSqlSinkCache[key] = it }
+
+            val wordToReg = parameterWordToReg(method, impl)
+            val mStatic = (method.accessFlags and 0x0008) != 0
+            val result = mutableMapOf<Int, String>()
+
+            for ((word, pReg) in wordToReg) {
+                if (!mStatic && word == 0) continue
+                heapEngine.propagate(
+                    method = method,
+                    impl = impl,
+                    instructions = instrs,
+                    cfg = mCtx.cfg,
+                    cfgStrings = mCtx.resolvedStrings,
+                    feasibleFlow = mCtx.feasibleFlow,
+                    initialSeeds = listOf(0 to pReg),
+                    config = TaintConfig(
+                        propagateStringsAndBuilders = true,
+                        propagateNumericToString = false,
+                        propagateArraysAndCollections = false,
+                        propagateJsonSerialization = false,
+                        propagateViewGetText = true,
+                        onInstruction = { _, ins, pre, _, _ ->
+                            val mRef = (ins as? ReferenceInstruction)?.reference as? MethodReference
+                                ?: return@TaintConfig false
+                            val directSink = checkRawSqlSink(ins, mRef, pre)
+                            if (directSink != null) {
+                                result[word] = directSink
+                                return@TaintConfig true
+                            }
+                            if (!DexUtils.isFrameworkClass(mRef.definingClass) && mRef.name != "<init>" && depth < MAX_CALL_DEPTH) {
+                                val sub = summarizeRawSqlSinkParams(mRef, depth + 1)
+                                for ((sw, desc) in sub) {
+                                    if (DexUtils.getArgReg(ins, sw)?.let { it in pre } == true) {
+                                        result[word] = desc
+                                        return@TaintConfig true
+                                    }
+                                }
+                            }
+                            false
+                        }
+                    ),
+                    depth = depth
+                )
+            }
+            return result.also { rawSqlSinkCache[key] = it }
+        } finally {
+            rawSqlSinkInProgress.remove(key)
+        }
+    }
+
+    /**
+     * Proves via CFG reaching definitions whether [reg] at [idx] is backed exclusively by a
+     * cryptographic `java.security.SecureRandom` instance (or Kotlin `asKotlinRandom(SecureRandom)`).
+     */
+    fun isLikelySecureRandomReg(ctx: MethodContext, idx: Int, reg: Int, depth: Int = 0): Boolean {
+        if (depth > 4) return false
+        val instrs = ctx.instructions
+        val defs = ctx.cfg.findReachingDefs(idx, reg)
+        if (defs.isEmpty()) {
+            val word = findReachingParamWord(instrs, ctx.cfg, ctx.method, ctx.implementation, idx, reg) ?: return false
+            val isSt = (ctx.method.accessFlags and 0x0008) != 0
+            var cur = if (isSt) 0 else 1
+            for (pt in ctx.method.parameterTypes) {
+                val pts = pt.toString()
+                if (cur == word) {
+                    return pts == "Ljava/security/SecureRandom;" || isSubclassOf(pts, "Ljava/security/SecureRandom;")
+                }
+                cur += if (pts == "J" || pts == "D") 2 else 1
+            }
+            return false
+        }
+        return defs.all { defIdx ->
+            val defIns = instrs[defIdx]
+            when (defIns.opcode) {
+                Opcode.MOVE_OBJECT, Opcode.MOVE_OBJECT_FROM16, Opcode.MOVE_OBJECT_16 -> {
+                    val src = (defIns as? TwoRegisterInstruction)?.registerB ?: return@all false
+                    isLikelySecureRandomReg(ctx, defIdx, src, depth + 1)
+                }
+                Opcode.CHECK_CAST -> {
+                    val t = ((defIns as? ReferenceInstruction)?.reference as? TypeReference)?.type
+                    if (t != null && (t == "Ljava/security/SecureRandom;" || isSubclassOf(t, "Ljava/security/SecureRandom;"))) {
+                        true
+                    } else {
+                        val src = (defIns as? OneRegisterInstruction)?.registerA ?: return@all false
+                        isLikelySecureRandomReg(ctx, defIdx, src, depth + 1)
+                    }
+                }
+                Opcode.NEW_INSTANCE -> {
+                    val t = ((defIns as? ReferenceInstruction)?.reference as? TypeReference)?.type ?: return@all false
+                    t == "Ljava/security/SecureRandom;" || isSubclassOf(t, "Ljava/security/SecureRandom;")
+                }
+                Opcode.IGET_OBJECT, Opcode.SGET_OBJECT -> {
+                    val ft = ((defIns as? ReferenceInstruction)?.reference as? FieldReference)?.type ?: return@all false
+                    ft == "Ljava/security/SecureRandom;" || isSubclassOf(ft, "Ljava/security/SecureRandom;")
+                }
+                Opcode.MOVE_RESULT_OBJECT -> {
+                    val callIdx = defIdx - 1
+                    val callIns = instrs.getOrNull(callIdx) ?: return@all false
+                    val mRef = (callIns as? ReferenceInstruction)?.reference as? MethodReference ?: return@all false
+                    val rt = mRef.returnType
+                    when {
+                        rt == "Ljava/security/SecureRandom;" || isSubclassOf(rt, "Ljava/security/SecureRandom;") -> true
+                        mRef.definingClass == "Lkotlin/random/PlatformRandomKt;" && mRef.name == "asKotlinRandom" -> {
+                            val arg0 = DexUtils.getArgReg(callIns, 0) ?: return@all false
+                            isLikelySecureRandomReg(ctx, callIdx, arg0, depth + 1)
+                        }
+                        else -> false
+                    }
+                }
+                else -> false
+            }
+        }
+    }
+
+    /**
+     * Collects CFG taint seeds produced by non-cryptographic PRNG APIs (`java.util.Random` excluding
+     * `SecureRandom`, `ThreadLocalRandom`, `Math.random()`, `kotlin.random.Random`, and
+     * `BigInteger(int, Random)`).
+     */
+    fun collectInsecureRandomSeeds(ctx: MethodContext): List<Pair<Int, Int>> {
+        val instrs = ctx.instructions
+        val cfg = ctx.cfg
+        val reachable = ctx.feasibleFlow.reachable
+        val seeds = mutableListOf<Pair<Int, Int>>()
+
+        for ((i, ins) in instrs.withIndex()) {
+            if (!reachable[i]) continue
+            val ref = (ins as? ReferenceInstruction)?.reference as? MethodReference ?: continue
+            val dc = ref.definingClass
+            val mn = ref.name
+            when {
+                dc == "Ljava/util/Random;" || dc == "Ljava/util/concurrent/ThreadLocalRandom;" -> {
+                    if (dc == "Ljava/util/Random;") {
+                        val recv = DexUtils.getArgReg(ins, 0)
+                        if (recv != null && isLikelySecureRandomReg(ctx, i, recv)) continue
+                    }
+                    if (mn == "nextBytes" && ref.parameterTypes.size == 1 && ref.parameterTypes[0].toString() == "[B") {
+                        val bufReg = DexUtils.getArgReg(ins, 1) ?: continue
+                        for (s in cfg.successors[i]) seeds.add(s to bufReg)
+                    } else if (mn in INSECURE_RANDOM_NEXT_METHODS) {
+                        val res = getMoveResultRegister(instrs, i) ?: continue
+                        if (i + 2 < instrs.size) seeds.add((i + 2) to res)
+                    }
+                }
+                dc == "Ljava/lang/Math;" && mn == "random" && ref.parameterTypes.isEmpty() -> {
+                    val res = getMoveResultRegister(instrs, i) ?: continue
+                    if (i + 2 < instrs.size) seeds.add((i + 2) to res)
+                }
+                dc == "Lkotlin/random/Random;" || dc == "Lkotlin/random/Random\$Default;" -> {
+                    val recv = DexUtils.getArgReg(ins, 0)
+                    if (recv != null && isLikelySecureRandomReg(ctx, i, recv)) continue
+                    if (mn == "nextBytes") {
+                        if (ref.parameterTypes.firstOrNull()?.toString() == "[B") {
+                            DexUtils.getArgReg(ins, 1)?.let { bufReg ->
+                                for (s in cfg.successors[i]) seeds.add(s to bufReg)
+                            }
+                        }
+                        getMoveResultRegister(instrs, i)?.let { res ->
+                            if (i + 2 < instrs.size) seeds.add((i + 2) to res)
+                        }
+                    } else if (mn in KOTLIN_RANDOM_NEXT_METHODS) {
+                        val res = getMoveResultRegister(instrs, i) ?: continue
+                        if (i + 2 < instrs.size) seeds.add((i + 2) to res)
+                    }
+                }
+                dc == "Ljava/math/BigInteger;" && mn == "<init>" &&
+                    ref.parameterTypes.lastOrNull()?.toString() == "Ljava/util/Random;" -> {
+                    val rndWord = DexUtils.paramIndexToWordPos(
+                        ref.parameterTypes, isStatic = false, paramIndex = ref.parameterTypes.lastIndex
+                    )
+                    val rndReg = DexUtils.getArgReg(ins, rndWord)
+                    if (rndReg == null || !isLikelySecureRandomReg(ctx, i, rndReg)) {
+                        DexUtils.getArgReg(ins, 0)?.let { recv ->
+                            for (s in cfg.successors[i]) seeds.add(s to recv)
+                        }
+                    }
+                }
+            }
+        }
+        return seeds
+    }
+
+    /**
+     * Multi-hop CFG summary returning `true` when [ref] returns a value derived from a
+     * non-cryptographic PRNG (e.g., `Login.generateSessionToken()` using `java.util.Random`).
+     */
+    fun summarizeInsecureRandomReturn(ref: MethodReference, depth: Int = 0): Boolean {
+        if (depth > MAX_CALL_DEPTH || ref.returnType !in INSECURE_RANDOM_RETURN_TYPES) return false
+        val key = methodRefKey(ref)
+        insecureRandomReturnCache[key]?.let { return it }
+        if (!insecureRandomReturnInProgress.add(key)) return false
+
+        try {
+            val method = resolveMethod(ref.definingClass, ref.name, ref.parameterTypes)
+                ?: return false.also { insecureRandomReturnCache[key] = it }
+            val impl = method.implementation ?: return false.also { insecureRandomReturnCache[key] = it }
+            val mCtx = getMethodContext(method)
+                ?: return false.also { insecureRandomReturnCache[key] = it }
+            val instrs = mCtx.instructions
+            if (instrs.isEmpty()) return false.also { insecureRandomReturnCache[key] = it }
+
+            var hasRandomOrHelper = false
+            for (ins in instrs) {
+                val mRef = (ins as? ReferenceInstruction)?.reference as? MethodReference ?: continue
+                val mdc = mRef.definingClass
+                if (mdc == "Ljava/util/Random;" ||
+                    mdc == "Ljava/util/concurrent/ThreadLocalRandom;" ||
+                    (mdc == "Ljava/lang/Math;" && mRef.name == "random") ||
+                    mdc == "Lkotlin/random/Random;" ||
+                    mdc == "Lkotlin/random/Random\$Default;" ||
+                    (!DexUtils.isFrameworkClass(mdc) && mRef.name != "<init>" && mRef.returnType in INSECURE_RANDOM_RETURN_TYPES)
+                ) {
+                    hasRandomOrHelper = true
+                    break
+                }
+            }
+            if (!hasRandomOrHelper) return false.also { insecureRandomReturnCache[key] = it }
+
+            val seeds = collectInsecureRandomSeeds(mCtx).toMutableList()
+            if (depth < MAX_CALL_DEPTH) {
+                val reachable = mCtx.feasibleFlow.reachable
+                for ((i, ins) in instrs.withIndex()) {
+                    if (!reachable[i]) continue
+                    val mRef = (ins as? ReferenceInstruction)?.reference as? MethodReference ?: continue
+                    if (!DexUtils.isFrameworkClass(mRef.definingClass) && mRef.name != "<init>" &&
+                        mRef.returnType in INSECURE_RANDOM_RETURN_TYPES &&
+                        summarizeInsecureRandomReturn(mRef, depth + 1)
+                    ) {
+                        val res = getMoveResultRegister(instrs, i) ?: continue
+                        if (i + 2 < instrs.size) seeds.add((i + 2) to res)
+                    }
+                }
+            }
+            if (seeds.isEmpty()) return false.also { insecureRandomReturnCache[key] = it }
+
+            var returnsTainted = false
+            heapEngine.propagate(
+                method = method,
+                impl = impl,
+                instructions = instrs,
+                cfg = mCtx.cfg,
+                cfgStrings = mCtx.resolvedStrings,
+                feasibleFlow = mCtx.feasibleFlow,
+                initialSeeds = seeds,
+                config = TaintConfig(
+                    propagateStringsAndBuilders = true,
+                    propagateNumericToString = true,
+                    propagateArraysAndCollections = true,
+                    propagateJsonSerialization = false,
+                    onInstruction = { _, ins, pre, _, _ ->
+                        val op = ins.opcode
+                        if ((op == Opcode.RETURN_OBJECT || op == Opcode.RETURN || op == Opcode.RETURN_WIDE) &&
+                            ins is OneRegisterInstruction && ins.registerA in pre
+                        ) {
+                            returnsTainted = true
+                            return@TaintConfig true
+                        }
+                        false
+                    }
+                ),
+                depth = depth
+            )
+            return returnsTainted.also { insecureRandomReturnCache[key] = it }
+        } finally {
+            insecureRandomReturnInProgress.remove(key)
         }
     }
 
@@ -5086,5 +5571,32 @@ class InterproceduralTaintEngine(
             "startService", "startForegroundService", "bindService",
             "sendBroadcast", "sendOrderedBroadcast", "sendStickyBroadcast"
         )
+
+        internal val WEAK_DIGEST_UTILS_METHODS = setOf(
+            "md5", "md5Hex", "sha1", "sha1Hex", "sha", "shaHex"
+        )
+
+        private val INSECURE_RANDOM_NEXT_METHODS = setOf(
+            "nextInt", "nextLong", "nextDouble", "nextFloat", "nextGaussian", "next"
+        )
+
+        private val KOTLIN_RANDOM_NEXT_METHODS = setOf(
+            "nextInt", "nextLong", "nextDouble", "nextFloat", "nextBits"
+        )
+
+        internal val INSECURE_RANDOM_RETURN_TYPES = setOf(
+            "Ljava/lang/String;", "[B", "I", "J", "D", "F", "Ljava/math/BigInteger;"
+        )
+
+        fun normalizeWeakDigestAlgo(raw: String?): String? {
+            if (raw.isNullOrBlank()) return null
+            return when (raw.trim().uppercase().replace("-", "")) {
+                "MD5" -> "MD5"
+                "SHA1", "SHA" -> "SHA-1"
+                "MD4" -> "MD4"
+                "MD2" -> "MD2"
+                else -> null
+            }
+        }
     }
 }

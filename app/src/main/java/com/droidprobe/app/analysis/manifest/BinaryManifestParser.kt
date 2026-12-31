@@ -54,7 +54,11 @@ class BinaryManifestParser {
         val requestedPermissions: List<String> = emptyList(),
         val permissionProtectionLevels: Map<String, String> = emptyMap(),
         val sharedUserId: String? = null,
-        val disabledComponents: Set<String> = emptySet()
+        val disabledComponents: Set<String> = emptySet(),
+        val applicationTaskAffinity: String? = null,
+        val activityTaskAffinities: Map<String, String> = emptyMap(),
+        val activityReparenting: Set<String> = emptySet(),
+        val activityLaunchModes: Map<String, String> = emptyMap()
     )
 
     fun parseFromApk(apkPath: String, arscData: ArscParser.ArscData? = null): ParseResult {
@@ -76,6 +80,7 @@ class BinaryManifestParser {
         var packageName = ""
         var sharedUserId: String? = null
         var targetSdkVersion = 0
+        var applicationTaskAffinity: String? = null
         val requestedPermissions = linkedSetOf<String>()
         val permissionProtectionLevels = linkedMapOf<String, String>()
         val result = mutableMapOf<String, MutableList<RawIntentFilter>>()
@@ -85,6 +90,9 @@ class BinaryManifestParser {
         val providerFilePaths = mutableListOf<ProviderFilePathsRef>()
         val shortcutXmlPaths = mutableSetOf<String>()
         val disabledComponents = mutableSetOf<String>()
+        val activityTaskAffinities = mutableMapOf<String, String>()
+        val activityReparenting = mutableSetOf<String>()
+        val activityLaunchModes = mutableMapOf<String, String>()
 
         var currentComponentName: String? = null
         var currentComponentTag: String? = null
@@ -137,7 +145,12 @@ class BinaryManifestParser {
                                 }
                             }
                         }
-                        "application" -> inApplication = true
+                        "application" -> {
+                            inApplication = true
+                            if ("taskAffinity" in event.attributes) {
+                                applicationTaskAffinity = resolveAttr(event.attributes["taskAffinity"]) ?: ""
+                            }
+                        }
                         in componentTags -> {
                             if (inApplication) {
                                 val rawName = event.attributes["name"] ?: ""
@@ -149,6 +162,25 @@ class BinaryManifestParser {
                                     (enabledAttr.equals("false", ignoreCase = true) || enabledAttr == "0" || enabledAttr == "0x0")
                                 ) {
                                     disabledComponents.add(resolvedName)
+                                }
+                                if (event.name == "activity") {
+                                    if ("taskAffinity" in event.attributes) {
+                                        activityTaskAffinities[resolvedName] =
+                                            resolveAttr(event.attributes["taskAffinity"]) ?: ""
+                                    }
+                                    val reparentAttr = resolveAttr(event.attributes["allowTaskReparenting"])
+                                        ?: event.attributes["allowTaskReparenting"]
+                                    if (reparentAttr != null &&
+                                        (reparentAttr.equals("true", ignoreCase = true) || reparentAttr == "1" || reparentAttr == "-1")
+                                    ) {
+                                        activityReparenting.add(resolvedName)
+                                    }
+                                    val rawMode = event.attributes["launchMode"]
+                                    val intMode = parseIntAttr(rawMode)
+                                    val decodedMode = if (intMode != null) decodeLaunchMode(intMode) else rawMode?.takeIf { it.isNotEmpty() }
+                                    if (decodedMode != null) {
+                                        activityLaunchModes[resolvedName] = decodedMode
+                                    }
                                 }
                                 if (event.name == "activity-alias") {
                                     val rawTarget = event.attributes["targetActivity"] ?: ""
@@ -274,8 +306,21 @@ class BinaryManifestParser {
             requestedPermissions = requestedPermissions.toList(),
             permissionProtectionLevels = permissionProtectionLevels,
             sharedUserId = sharedUserId,
-            disabledComponents = disabledComponents
+            disabledComponents = disabledComponents,
+            applicationTaskAffinity = applicationTaskAffinity,
+            activityTaskAffinities = activityTaskAffinities,
+            activityReparenting = activityReparenting,
+            activityLaunchModes = activityLaunchModes
         )
+    }
+
+    private fun decodeLaunchMode(mode: Int): String = when (mode) {
+        0 -> "standard"
+        1 -> "singleTop"
+        2 -> "singleTask"
+        3 -> "singleInstance"
+        4 -> "singleInstancePerTask"
+        else -> mode.toString()
     }
 
     private fun decodeProtectionLevel(level: Int): String {

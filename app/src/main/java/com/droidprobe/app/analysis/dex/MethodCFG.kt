@@ -1963,5 +1963,178 @@ class MethodCFG(
             }
             return true
         }
+
+        /**
+         * Compute exact CFG control-dependence regions via Cooper-Harvey-Kennedy immediate
+         * post-dominators and Ferrante-Ottenstein-Warren (1987) CDG construction.
+         *
+         * Returns an array indexed by instruction index `b`: for every reachable branch `b`
+         * with >= 2 successors, `result[b]` lists all reachable instruction indices strictly
+         * control-dependent on `b` (i.e. executed conditionally before reaching `ipdom[b]`).
+         */
+        fun computeControlDependence(
+            succEdges: Array<IntArray>,
+            reachable: BooleanArray
+        ): Array<IntArray?> {
+            val n = succEdges.size
+            val result = arrayOfNulls<IntArray>(n)
+            if (n < 2) return result
+
+            val exitNode = n
+            val total = n + 1
+            // Build reverse CFG: revSucc[v] contains all reachable u with edge u -> v
+            val revCount = IntArray(total)
+            for (u in 0 until n) {
+                if (!reachable[u]) continue
+                var hasReachSucc = false
+                for (v in succEdges[u]) {
+                    if (v in 0 until n && reachable[v]) {
+                        revCount[v]++
+                        hasReachSucc = true
+                    }
+                }
+                if (!hasReachSucc) revCount[exitNode]++
+            }
+            val revSucc = Array(total) { IntArray(revCount[it]) }
+            val revFill = IntArray(total)
+            for (u in 0 until n) {
+                if (!reachable[u]) continue
+                var hasReachSucc = false
+                for (v in succEdges[u]) {
+                    if (v in 0 until n && reachable[v]) {
+                        revSucc[v][revFill[v]++] = u
+                        hasReachSucc = true
+                    }
+                }
+                if (!hasReachSucc) revSucc[exitNode][revFill[exitNode]++] = u
+            }
+
+            // Iterative DFS postorder on reverse CFG from exitNode; attach any exitless reachable loops to exitNode
+            val visited = BooleanArray(total)
+            val postOrder = IntArray(total)
+            val postRank = IntArray(total) { -1 }
+            var postCount = 0
+
+            fun dfsFrom(start: Int) {
+                val stackNode = IntArray(total)
+                val stackChild = IntArray(total)
+                var top = 0
+                visited[start] = true
+                stackNode[0] = start
+                stackChild[0] = 0
+                while (top >= 0) {
+                    val cur = stackNode[top]
+                    val ci = stackChild[top]
+                    val children = revSucc[cur]
+                    if (ci < children.size) {
+                        stackChild[top] = ci + 1
+                        val nxt = children[ci]
+                        if (!visited[nxt]) {
+                            visited[nxt] = true
+                            top++
+                            stackNode[top] = nxt
+                            stackChild[top] = 0
+                        }
+                    } else {
+                        postRank[cur] = postCount
+                        postOrder[postCount++] = cur
+                        top--
+                    }
+                }
+            }
+
+            dfsFrom(exitNode)
+            val extraExitEdges = ArrayList<Int>()
+            for (u in n - 1 downTo 0) {
+                if (reachable[u] && !visited[u]) {
+                    extraExitEdges.add(u)
+                    dfsFrom(u)
+                }
+            }
+            if (extraExitEdges.isNotEmpty()) {
+                val old = revSucc[exitNode]
+                val merged = IntArray(old.size + extraExitEdges.size)
+                old.copyInto(merged)
+                for (k in extraExitEdges.indices) merged[old.size + k] = extraExitEdges[k]
+                revSucc[exitNode] = merged
+                postRank[exitNode] = postCount
+            }
+
+            // Forward successors in reverse CFG = original succEdges (+ exitNode for exits/extraExitEdges)
+            val extraExitSet = if (extraExitEdges.isEmpty()) null else extraExitEdges.toHashSet()
+            val ipdom = IntArray(total) { -1 }
+            ipdom[exitNode] = exitNode
+
+            fun intersect(aInit: Int, bInit: Int): Int {
+                var a = aInit
+                var b = bInit
+                var guard = 0
+                while (a != b && guard++ < total) {
+                    while (postRank[a] < postRank[b] && guard++ < total) {
+                        val p = ipdom[a]
+                        if (p < 0 || p == a) return exitNode
+                        a = p
+                    }
+                    while (postRank[b] < postRank[a] && guard++ < total) {
+                        val p = ipdom[b]
+                        if (p < 0 || p == b) return exitNode
+                        b = p
+                    }
+                }
+                return if (a == b) a else exitNode
+            }
+
+            var changed = true
+            var iters = 0
+            while (changed && iters++ < 64) {
+                changed = false
+                // Reverse postorder of reverse CFG (skip exitNode at top)
+                for (k in postCount - 1 downTo 0) {
+                    val u = postOrder[k]
+                    if (u == exitNode) continue
+                    var newIdom = -1
+                    var anySucc = false
+                    for (v in succEdges[u]) {
+                        if (v in 0 until n && reachable[v]) {
+                            anySucc = true
+                            if (ipdom[v] != -1) {
+                                newIdom = if (newIdom == -1) v else intersect(v, newIdom)
+                            }
+                        }
+                    }
+                    if (!anySucc || (extraExitSet != null && u in extraExitSet)) {
+                        newIdom = if (newIdom == -1) exitNode else intersect(exitNode, newIdom)
+                    }
+                    if (newIdom != -1 && ipdom[u] != newIdom) {
+                        ipdom[u] = newIdom
+                        changed = true
+                    }
+                }
+            }
+
+            // Ferrante-Ottenstein-Warren: for each branch b with >= 2 reachable successors,
+            // walk up ipdom from each successor s until ipdom[b].
+            for (b in 0 until n) {
+                if (!reachable[b] || succEdges[b].size < 2) continue
+                val stop = ipdom[b]
+                if (stop < 0) continue
+                val cdSet = LinkedHashSet<Int>()
+                for (s in succEdges[b]) {
+                    if (s !in 0 until n || !reachable[s]) continue
+                    var cur = s
+                    var steps = 0
+                    while (cur != stop && cur != exitNode && cur in 0 until n && steps++ < n) {
+                        if (cur != b && !cdSet.add(cur)) break
+                        val next = ipdom[cur]
+                        if (next == cur || next < 0) break
+                        cur = next
+                    }
+                }
+                if (cdSet.isNotEmpty()) {
+                    result[b] = cdSet.toIntArray()
+                }
+            }
+            return result
+        }
     }
 }

@@ -112,7 +112,7 @@ class DexAnalyzer {
             }
         }
 
-        val passwordViewIds = LayoutInputAnalyzer.extractPasswordViewIds(validApkPaths)
+        val passwordViewIds = LayoutInputAnalyzer.extractPasswordViewIds(validApkPaths, arscData.idToString)
         val taintEngine = InterproceduralTaintEngine(
             classHierarchy = classHierarchy,
             classIndex = classIndex,
@@ -643,6 +643,10 @@ class DexAnalyzer {
             .filter { it.isExported }
             .mapNotNull { s -> accessAnalyzer.analyzeService(s, effectiveManifest)?.let { s.name to it } }
             .toMap()
+        val manifestReceiverProfiles = effectiveManifest.receivers
+            .filter { it.isExported && it.isEnabled }
+            .mapNotNull { r -> accessAnalyzer.analyzeManifestReceiver(r, effectiveManifest)?.let { r.name to it } }
+            .toMap()
         val dynamicReceiverImpacts = dynamicReceivers
             .mapNotNull { r ->
                 ComponentAccessAnalyzer.dynamicReceiverKey(r)?.let { key ->
@@ -663,6 +667,7 @@ class DexAnalyzer {
             classHierarchy = classHierarchy,
             providerAccessProfiles = providerAccessProfiles,
             serviceAccessProfiles = serviceAccessProfiles,
+            manifestReceiverProfiles = manifestReceiverProfiles,
             dynamicReceiverImpacts = dynamicReceiverImpacts
         )
         DexDebugLog.log("[DexAnalyzer] Security analysis: ${securityWarnings.size} warnings")

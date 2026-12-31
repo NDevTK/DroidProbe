@@ -13,8 +13,16 @@ data class ManifestAnalysis(
     val targetSdkVersion: Int = 0,
     val requestedPermissions: List<String> = emptyList(),
     val customPermissionProtectionLevels: Map<String, String> = emptyMap(),
-    val sharedUserId: String? = null
-)
+    val sharedUserId: String? = null,
+    val applicationTaskAffinity: String? = null
+) {
+    /**
+     * Effective Android taskAffinity for [activity]: explicit activity attribute if set
+     * (including `""` for task isolation), else `<application android:taskAffinity>`, else [packageName].
+     */
+    fun effectiveTaskAffinity(activity: ExportedComponent): String =
+        activity.taskAffinity ?: applicationTaskAffinity ?: packageName
+}
 
 @Serializable
 data class ExportedComponent(
@@ -23,7 +31,11 @@ data class ExportedComponent(
     val permission: String?,
     val intentFilters: List<IntentFilterInfo>,
     val targetActivity: String? = null,
-    val isEnabled: Boolean = true
+    val isEnabled: Boolean = true,
+    val taskAffinity: String? = null,
+    val hasExplicitTaskAffinity: Boolean = false,
+    val allowTaskReparenting: Boolean = false,
+    val launchMode: String? = null
 )
 
 @Serializable

@@ -65,6 +65,15 @@ data class CrossAppAnalysisResult(
     val ipcLinks: List<CrossAppIpcLink>
 )
 
+@Serializable
+data class CrossAppActivityAffinity(
+    val activityName: String,
+    val taskAffinity: String,
+    val isExplicitCustom: Boolean,
+    val allowTaskReparenting: Boolean = false,
+    val launchMode: String? = null
+)
+
 /**
  * Compact persisted projection for cross-app IPC graph and privilege-boundary chain detection.
  * Stored in its own column on AnalysisResultEntity so cross-app queries never deserialize
@@ -80,7 +89,8 @@ data class CrossAppSummary(
     val exportedCustomActions: List<String> = emptyList(),
     val exportedGenericActionTargets: List<CrossAppGenericActionTarget> = emptyList(),
     val outgoingIntents: List<CrossAppOutgoingIntent> = emptyList(),
-    val providerAccesses: List<CrossAppProviderAccess> = emptyList()
+    val providerAccesses: List<CrossAppProviderAccess> = emptyList(),
+    val activityAffinities: List<CrossAppActivityAffinity> = emptyList()
 ) {
     companion object {
         fun fromAnalysis(
@@ -208,6 +218,21 @@ data class CrossAppSummary(
                 }
             }.distinct()
 
+            val activityAffinities = manifest.activities
+                .filter { it.isEnabled && !isLibraryAffinityName(it.name) }
+                .mapNotNull { act ->
+                    val eff = manifest.effectiveTaskAffinity(act)
+                    if (eff.isEmpty() || isLibraryAffinityName(eff)) return@mapNotNull null
+                    CrossAppActivityAffinity(
+                        activityName = act.name,
+                        taskAffinity = eff,
+                        isExplicitCustom = act.hasExplicitTaskAffinity && eff != manifest.packageName,
+                        allowTaskReparenting = act.allowTaskReparenting,
+                        launchMode = act.launchMode
+                    )
+                }
+                .distinct()
+
             return CrossAppSummary(
                 packageName = manifest.packageName,
                 appName = appName,
@@ -217,9 +242,17 @@ data class CrossAppSummary(
                 exportedCustomActions = exportedCustomActions.toList(),
                 exportedGenericActionTargets = genericActionTargets,
                 outgoingIntents = outgoing,
-                providerAccesses = providerAccesses
+                providerAccesses = providerAccesses,
+                activityAffinities = activityAffinities
             )
         }
+
+        fun isLibraryAffinityName(name: String): Boolean =
+            name.startsWith("androidx.") ||
+                name.startsWith("android.") ||
+                name.startsWith("com.google.") ||
+                name.startsWith("leakcanary.") ||
+                name.startsWith("com.squareup.leakcanary.")
 
         fun isStandardExtraKey(key: String): Boolean =
             key.startsWith("android.") ||

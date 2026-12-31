@@ -57,6 +57,12 @@ class ComponentAccessAnalyzer(
         val hasRuntimeGuard: Boolean = false
     )
 
+    data class ManifestReceiverAccessProfile(
+        val checksIntentAction: Boolean = false,
+        val hasRuntimeGuard: Boolean = false,
+        val isStub: Boolean = false
+    )
+
     private data class RuntimeGuardResult(
         val isGuarded: Boolean,
         val checkedPermissions: Set<String> = emptySet(),
@@ -159,6 +165,61 @@ class ComponentAccessAnalyzer(
             isBindGuarded = isBindGuarded,
             hasStartEntry = hasStart,
             isStartGuarded = hasStart && allStartGuarded
+        )
+    }
+
+    fun analyzeManifestReceiver(
+        receiver: ExportedComponent,
+        manifest: ManifestAnalysis
+    ): ManifestReceiverAccessProfile? {
+        val smali = DexUtils.javaToSmali(receiver.name)
+        if (smali !in classIndex) return null
+        val onReceive = findOverriddenMethods(smali, setOf("onReceive"), RECEIVER_STOP_TYPES)["onReceive"]
+            ?: return null
+        if (isStubMethod(onReceive)) {
+            return ManifestReceiverAccessProfile(checksIntentAction = false, hasRuntimeGuard = false, isStub = true)
+        }
+
+        val guard = inspectCallGraphForGuard(
+            roots = listOf(onReceive),
+            manifest = manifest,
+            maxDepth = 2,
+            allowBinderCallingChecks = false
+        )
+
+        var checksAction = false
+        val visited = mutableSetOf<String>()
+        val queue = ArrayDeque<Pair<DexBackedMethod, Int>>()
+        queue.add(onReceive to 0)
+        visited.add(DexUtils.methodSignatureKey(onReceive.definingClass, onReceive.name, onReceive.parameterTypes))
+
+        var processed = 0
+        while (queue.isNotEmpty() && processed < 24 && !checksAction) {
+            val (method, depth) = queue.removeFirst()
+            processed++
+            val ctx = taintEngine.getMethodContext(method) ?: continue
+            val instrs = ctx.instructions
+            val reachable = ctx.feasibleFlow.reachable
+            for ((idx, instr) in instrs.withIndex()) {
+                if (!reachable[idx]) continue
+                val ref = (instr as? ReferenceInstruction)?.reference as? MethodReference ?: continue
+                if (ref.definingClass == "Landroid/content/Intent;" && ref.name == "getAction") {
+                    checksAction = true
+                    break
+                }
+                if (depth < 2 && !isAndroidPlatformClass(ref.definingClass)) {
+                    val target = taintEngine.resolveMethod(ref.definingClass, ref.name, ref.parameterTypes)
+                    if (target != null && visited.add(DexUtils.methodSignatureKey(target.definingClass, target.name, target.parameterTypes))) {
+                        queue.add(target to depth + 1)
+                    }
+                }
+            }
+        }
+
+        return ManifestReceiverAccessProfile(
+            checksIntentAction = checksAction,
+            hasRuntimeGuard = guard.isGuarded,
+            isStub = false
         )
     }
 

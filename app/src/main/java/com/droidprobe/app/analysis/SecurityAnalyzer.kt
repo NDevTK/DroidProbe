@@ -44,6 +44,7 @@ class SecurityAnalyzer {
         classHierarchy: Map<String, String> = emptyMap(),
         providerAccessProfiles: Map<String, ComponentAccessAnalyzer.ProviderAccessProfile> = emptyMap(),
         serviceAccessProfiles: Map<String, ComponentAccessAnalyzer.ServiceAccessProfile> = emptyMap(),
+        manifestReceiverProfiles: Map<String, ComponentAccessAnalyzer.ManifestReceiverAccessProfile> = emptyMap(),
         dynamicReceiverImpacts: Map<String, ComponentAccessAnalyzer.DynamicReceiverImpact> = emptyMap()
     ): List<SecurityWarning> {
         val warnings = mutableListOf<SecurityWarning>()
@@ -115,6 +116,9 @@ class SecurityAnalyzer {
 
         // 4. Unprotected exported dynamic BroadcastReceivers on custom/app actions (graded by payload impact)
         checkDynamicReceivers(dex.dynamicReceivers, manifest, dynamicReceiverImpacts, warnings)
+
+        // 5. Exported protected-system-broadcast receivers that never verify Intent.getAction()
+        checkUnverifiedProtectedReceivers(manifest, manifestReceiverProfiles, warnings)
 
         return warnings.sortedWith(compareBy({ it.severity.ordinal }, { it.category }))
     }
@@ -601,15 +605,18 @@ class SecurityAnalyzer {
                     if (provider == null && providersBySmali.isNotEmpty() && classHierarchy.isNotEmpty()) continue
                     if (provider != null && !provider.isExported && !provider.grantUriPermissions) continue
                     val guardPerm = provider?.let { it.permission ?: it.readPermission ?: it.writePermission }
-                    if (isSignatureProtected(guardPerm, manifest)) continue
+                    val isSigProtected = isSignatureProtected(guardPerm, manifest)
                     if (seen.add("CONTENT_PROVIDER_SQL_INJECTION:${provider?.name ?: pattern.sourceClass}:${pattern.sourceMethod}")) {
+                        val scopeNote = if (isSigProtected) {
+                            " Guarded by signature permission $guardPerm, but query construction remains vulnerable to SQL injection from authorized callers."
+                        } else ""
                         warnings.add(
                             SecurityWarning(
-                                severity = Severity.HIGH,
+                                severity = if (isSigProtected) Severity.MEDIUM else Severity.HIGH,
                                 category = "CONTENT_PROVIDER_SQL_INJECTION",
                                 title = "SQL injection in ContentProvider",
                                 description = "Untrusted ContentProvider URI data in ${(provider?.name ?: smaliToJava(pattern.sourceClass)).substringAfterLast('.')} " +
-                                    "is concatenated directly into a SQLite query/selection clause without parameterization or numeric parsing.",
+                                    "is concatenated directly into a SQLite query/selection clause without parameterization or numeric parsing.$scopeNote",
                                 componentName = provider?.name ?: smaliToJava(pattern.sourceClass),
                                 sourceClass = pattern.sourceClass,
                                 evidence = pattern.detail
@@ -898,6 +905,217 @@ class SecurityAnalyzer {
                         )
                     }
                 }
+
+                "IMPLICIT_SERVICE_INTENT" -> {
+                    if (seen.add("IMPLICIT_SERVICE_INTENT:${pattern.sourceClass}:${pattern.sourceMethod}")) {
+                        val srcJava = smaliToJava(pattern.sourceClass)
+                        warnings.add(
+                            SecurityWarning(
+                                severity = Severity.HIGH,
+                                category = "IMPLICIT_SERVICE_INTENT",
+                                title = "Implicit Intent used to start or bind Service",
+                                description = "${srcJava.substringAfterLast('.')} starts or binds a Service using an implicit " +
+                                    "Intent with no explicit component, class, or package. On Android < 5.0 any app can hijack the Service, " +
+                                    "and on Android 5.0+ it throws IllegalArgumentException.",
+                                componentName = componentName ?: srcJava,
+                                sourceClass = pattern.sourceClass,
+                                evidence = pattern.detail
+                            )
+                        )
+                    }
+                }
+
+                "STICKY_BROADCAST" -> {
+                    if (seen.add("STICKY_BROADCAST:${pattern.sourceClass}:${pattern.sourceMethod}")) {
+                        val srcJava = smaliToJava(pattern.sourceClass)
+                        warnings.add(
+                            SecurityWarning(
+                                severity = Severity.MEDIUM,
+                                category = "STICKY_BROADCAST",
+                                title = "Insecure sticky broadcast sent",
+                                description = "${srcJava.substringAfterLast('.')} uses deprecated sticky broadcasts, " +
+                                    "which have no access control and allow any app to read or replace the broadcast payload.",
+                                componentName = componentName ?: srcJava,
+                                sourceClass = pattern.sourceClass,
+                                evidence = pattern.detail
+                            )
+                        )
+                    }
+                }
+
+                "INTENT_SMS_INJECTION" -> {
+                    val inExposedDynReceiver = matchesClassOrOuter(pattern.sourceClass, exposedDynamicReceiverClasses)
+                    if (exportedComp == null && !inExposedDynReceiver) continue
+                    if (exportedComp != null && isSignatureProtected(exportedComp.permission, manifest)) continue
+                    if (seen.add("INTENT_SMS_INJECTION:${componentName ?: pattern.sourceClass}:${pattern.sourceMethod}")) {
+                        val isUnprotected = exportedComp == null || exportedComp.permission == null
+                        warnings.add(
+                            SecurityWarning(
+                                severity = if (isUnprotected) Severity.CRITICAL else Severity.HIGH,
+                                category = "INTENT_SMS_INJECTION",
+                                title = "Exported component sends SMS from attacker-controlled Intent",
+                                description = "Untrusted data from an incoming Intent in ${(componentName ?: smaliToJava(pattern.sourceClass)).substringAfterLast('.')} " +
+                                    "flows into SmsManager.send*Message(), allowing third-party apps to send arbitrary SMS messages using this app's SEND_SMS privilege.",
+                                componentName = componentName ?: smaliToJava(pattern.sourceClass),
+                                sourceClass = pattern.sourceClass,
+                                evidence = pattern.detail
+                            )
+                        )
+                    }
+                }
+
+                "INTENT_SSRF" -> {
+                    val inExposedDynReceiver = matchesClassOrOuter(pattern.sourceClass, exposedDynamicReceiverClasses)
+                    if (exportedComp == null && !inExposedDynReceiver) continue
+                    if (exportedComp != null && isSignatureProtected(exportedComp.permission, manifest)) continue
+                    if (seen.add("INTENT_SSRF:${componentName ?: pattern.sourceClass}:${pattern.sourceMethod}")) {
+                        warnings.add(
+                            SecurityWarning(
+                                severity = Severity.HIGH,
+                                category = "INTENT_SSRF",
+                                title = "Exported component performs HTTP request to attacker-controlled host",
+                                description = "Untrusted data from an incoming Intent in ${(componentName ?: smaliToJava(pattern.sourceClass)).substringAfterLast('.')} " +
+                                    "controls the target host or full URL of an HTTP request without host allowlist validation.",
+                                componentName = componentName ?: smaliToJava(pattern.sourceClass),
+                                sourceClass = pattern.sourceClass,
+                                evidence = pattern.detail
+                            )
+                        )
+                    }
+                }
+
+                "WEBVIEW_USER_URL_LOAD" -> {
+                    if (isUndeclaredActivityOrService(pattern.sourceClass)) continue
+                    val hasJs = matchesClassOrOuter(pattern.sourceClass, jsEnabledClasses)
+                    val hasBridge = matchesClassOrOuter(pattern.sourceClass, webViewBridgeHostClasses)
+                    if (!hasJs || !hasBridge) continue
+                    if (seen.add("WEBVIEW_UNRESTRICTED_JS_BRIDGE:${pattern.sourceClass}:${pattern.sourceMethod}")) {
+                        val srcJava = smaliToJava(pattern.sourceClass)
+                        warnings.add(
+                            SecurityWarning(
+                                severity = Severity.HIGH,
+                                category = "WEBVIEW_UNRESTRICTED_JS_BRIDGE",
+                                title = "JavaScript bridge exposed to arbitrary user-entered URLs",
+                                description = "${srcJava.substringAfterLast('.')} loads arbitrary user-entered URLs into a WebView " +
+                                    "with both JavaScript enabled and an @JavascriptInterface bridge attached without host/origin validation, " +
+                                    "exposing privileged native bridge methods to untrusted origins.",
+                                componentName = componentName ?: srcJava,
+                                sourceClass = pattern.sourceClass,
+                                evidence = pattern.detail
+                            )
+                        )
+                    }
+                }
+
+                "OPEN_SERVER_SOCKET" -> {
+                    if (seen.add("OPEN_SERVER_SOCKET:${pattern.sourceClass}:${pattern.sourceMethod}")) {
+                        val srcJava = smaliToJava(pattern.sourceClass)
+                        warnings.add(
+                            SecurityWarning(
+                                severity = Severity.HIGH,
+                                category = "OPEN_SERVER_SOCKET",
+                                title = "Unauthenticated open ServerSocket",
+                                description = "${srcJava.substringAfterLast('.')} accepts connections on a non-TLS, " +
+                                    "non-loopback ServerSocket and performs socket I/O without verifying the remote peer address, " +
+                                    "exposing local or network data to any connecting client.",
+                                componentName = componentName ?: srcJava,
+                                sourceClass = pattern.sourceClass,
+                                evidence = pattern.detail
+                            )
+                        )
+                    }
+                }
+
+                "CLEARTEXT_NETWORK_CONNECTION" -> {
+                    if (seen.add("CLEARTEXT_NETWORK_CONNECTION:${pattern.sourceClass}:${pattern.sourceMethod}:${pattern.detail}")) {
+                        val srcJava = smaliToJava(pattern.sourceClass)
+                        warnings.add(
+                            SecurityWarning(
+                                severity = Severity.MEDIUM,
+                                category = "CLEARTEXT_NETWORK_CONNECTION",
+                                title = "Cleartext network connection to hardcoded endpoint",
+                                description = "${srcJava.substringAfterLast('.')} connects to a hardcoded non-loopback endpoint " +
+                                    "over unencrypted HTTP or plain TCP Socket without TLS, allowing active MITM interception or tampering.",
+                                componentName = componentName ?: srcJava,
+                                sourceClass = pattern.sourceClass,
+                                evidence = pattern.detail
+                            )
+                        )
+                    }
+                }
+
+                "EXTERNAL_STORAGE_APK_INSTALL" -> {
+                    if (seen.add("EXTERNAL_STORAGE_APK_INSTALL:${pattern.sourceClass}:${pattern.sourceMethod}")) {
+                        val srcJava = smaliToJava(pattern.sourceClass)
+                        warnings.add(
+                            SecurityWarning(
+                                severity = Severity.HIGH,
+                                category = "EXTERNAL_STORAGE_APK_INSTALL",
+                                title = "APK installation launched from external storage",
+                                description = "${srcJava.substringAfterLast('.')} launches an APK package installer Intent " +
+                                    "pointing to world-writable external storage, where another app can replace the APK before installation.",
+                                componentName = componentName ?: srcJava,
+                                sourceClass = pattern.sourceClass,
+                                evidence = pattern.detail
+                            )
+                        )
+                    }
+                }
+
+                "SQL_INJECTION" -> {
+                    if (seen.add("SQL_INJECTION:${pattern.sourceClass}:${pattern.sourceMethod}")) {
+                        val srcJava = smaliToJava(pattern.sourceClass)
+                        warnings.add(
+                            SecurityWarning(
+                                severity = Severity.HIGH,
+                                category = "SQL_INJECTION",
+                                title = "SQL injection from unsanitized user input",
+                                description = "${srcJava.substringAfterLast('.')} concatenates unsanitized EditText input " +
+                                    "directly into a raw SQL query instead of using parameterized bind arguments.",
+                                componentName = componentName ?: srcJava,
+                                sourceClass = pattern.sourceClass,
+                                evidence = pattern.detail
+                            )
+                        )
+                    }
+                }
+
+                "WEAK_PASSWORD_HASH" -> {
+                    if (seen.add("WEAK_PASSWORD_HASH:${pattern.sourceClass}:${pattern.sourceMethod}")) {
+                        val srcJava = smaliToJava(pattern.sourceClass)
+                        warnings.add(
+                            SecurityWarning(
+                                severity = Severity.MEDIUM,
+                                category = "WEAK_PASSWORD_HASH",
+                                title = "Weak unsalted hash used for password input",
+                                description = "${srcJava.substringAfterLast('.')} hashes proven password input with a broken " +
+                                    "fast hash algorithm (MD5/SHA-1) instead of a salted password KDF such as PBKDF2, scrypt, or Argon2.",
+                                componentName = componentName ?: srcJava,
+                                sourceClass = pattern.sourceClass,
+                                evidence = pattern.detail
+                            )
+                        )
+                    }
+                }
+
+                "INSECURE_RANDOM" -> {
+                    if (seen.add("INSECURE_RANDOM:${pattern.sourceClass}:${pattern.sourceMethod}")) {
+                        val srcJava = smaliToJava(pattern.sourceClass)
+                        warnings.add(
+                            SecurityWarning(
+                                severity = Severity.MEDIUM,
+                                category = "INSECURE_RANDOM",
+                                title = "Non-cryptographic PRNG used for security-sensitive value",
+                                description = "${srcJava.substringAfterLast('.')} uses a predictable non-cryptographic PRNG " +
+                                    "(java.util.Random / Math.random / kotlin.random.Random) to generate cryptographic material " +
+                                    "or a security/session token instead of java.security.SecureRandom.",
+                                componentName = componentName ?: srcJava,
+                                sourceClass = pattern.sourceClass,
+                                evidence = pattern.detail
+                            )
+                        )
+                    }
+                }
             }
         }
     }
@@ -998,6 +1216,40 @@ class SecurityAnalyzer {
                     componentName = regJava,
                     sourceClass = rec.registeringClass,
                     evidence = customActions.joinToString()
+                )
+            )
+        }
+    }
+
+    /**
+     * Flag exported manifest BroadcastReceivers that listen exclusively to Android protected
+     * system broadcasts without a permission guard AND never verify `Intent.getAction()` in
+     * `onReceive()` (or its callees), allowing any app to trigger them via explicit Intents.
+     */
+    private fun checkUnverifiedProtectedReceivers(
+        manifest: ManifestAnalysis,
+        manifestReceiverProfiles: Map<String, ComponentAccessAnalyzer.ManifestReceiverAccessProfile>,
+        warnings: MutableList<SecurityWarning>
+    ) {
+        for (rec in manifest.receivers) {
+            if (!rec.isExported || !rec.isEnabled) continue
+            if (rec.permission != null && !isNormalPermission(rec.permission, manifest)) continue
+            val actions = rec.intentFilters.flatMap { it.actions }.distinct()
+            if (actions.isEmpty() || !actions.all { it in PROTECTED_SYSTEM_BROADCASTS }) continue
+            val profile = manifestReceiverProfiles[rec.name] ?: continue
+            if (profile.isStub || profile.checksIntentAction || profile.hasRuntimeGuard) continue
+
+            warnings.add(
+                SecurityWarning(
+                    severity = Severity.MEDIUM,
+                    category = "UNVERIFIED_PROTECTED_BROADCAST_RECEIVER",
+                    title = "Protected-broadcast receiver omits Intent.getAction() check",
+                    description = "${rec.name.substringAfterLast('.')} is exported to receive protected system broadcast(s) " +
+                        "[${actions.joinToString()}], but onReceive() never verifies Intent.getAction(). " +
+                        "Any third-party app can invoke it directly using an explicit Intent.",
+                    componentName = rec.name,
+                    sourceClass = javaToSmali(rec.name),
+                    evidence = actions.joinToString()
                 )
             )
         }
@@ -1268,6 +1520,69 @@ class SecurityAnalyzer {
                     )
                 }
             }
+
+            // C. Cross-app Task Affinity Hijacking (StrandHogg):
+            //    An activity in a different-UID app explicitly claims a non-empty, non-library taskAffinity
+            //    different from its own packageName that collides with another app's effective taskAffinity.
+            if (!sharesUid) {
+                val thisEffectiveByAffinity = manifest.activities
+                    .filter { it.isEnabled && !CrossAppSummary.isLibraryAffinityName(it.name) }
+                    .mapNotNull { act ->
+                        val eff = manifest.effectiveTaskAffinity(act)
+                        if (eff.isEmpty() || CrossAppSummary.isLibraryAffinityName(eff)) null else eff to act
+                    }
+                    .groupBy({ it.first }, { it.second })
+
+                for (otherAct in other.activityAffinities) {
+                    if (!otherAct.isExplicitCustom) continue
+                    val victims = thisEffectiveByAffinity[otherAct.taskAffinity] ?: continue
+                    val warnKey = "TASK_AFFINITY_IN|${other.packageName}|${otherAct.activityName}|${otherAct.taskAffinity}"
+                    if (seenWarnings.add(warnKey)) {
+                        val reparentNote = if (otherAct.allowTaskReparenting) " with allowTaskReparenting=true" else ""
+                        val modeNote = otherAct.launchMode?.takeIf { it != "standard" }?.let { " (launchMode=$it)" } ?: ""
+                        val victimLabel = victims.joinToString { it.name.substringAfterLast('.') }
+                        warnings.add(
+                            SecurityWarning(
+                                severity = Severity.HIGH,
+                                category = "TASK_AFFINITY_HIJACKING",
+                                title = "Task affinity hijacking (StrandHogg) by ${other.appName}",
+                                description = "${other.appName} (${other.packageName}) declares " +
+                                    "${otherAct.activityName.substringAfterLast('.')} with explicit " +
+                                    "android:taskAffinity=\"${otherAct.taskAffinity}\"$reparentNote$modeNote, " +
+                                    "matching this app's task affinity ($victimLabel). This enables StrandHogg task hijacking / phishing.",
+                                componentName = victims.first().name,
+                                evidence = "${other.packageName}/${otherAct.activityName.substringAfterLast('.')} taskAffinity=${otherAct.taskAffinity}"
+                            )
+                        )
+                    }
+                }
+
+                val otherEffectiveByAffinity = other.activityAffinities.groupBy { it.taskAffinity }
+                for (act in manifest.activities) {
+                    if (!act.isEnabled || !act.hasExplicitTaskAffinity || CrossAppSummary.isLibraryAffinityName(act.name)) continue
+                    val eff = manifest.effectiveTaskAffinity(act)
+                    if (eff.isEmpty() || eff == manifest.packageName || CrossAppSummary.isLibraryAffinityName(eff)) continue
+                    val victims = otherEffectiveByAffinity[eff] ?: continue
+                    val warnKey = "TASK_AFFINITY_OUT|${act.name}|${other.packageName}|$eff"
+                    if (seenWarnings.add(warnKey)) {
+                        val reparentNote = if (act.allowTaskReparenting) " with allowTaskReparenting=true" else ""
+                        val modeNote = act.launchMode?.takeIf { it != "standard" }?.let { " (launchMode=$it)" } ?: ""
+                        val victimLabel = victims.joinToString { it.activityName.substringAfterLast('.') }
+                        warnings.add(
+                            SecurityWarning(
+                                severity = Severity.HIGH,
+                                category = "TASK_AFFINITY_HIJACKING",
+                                title = "Activity targets ${other.appName}'s task affinity (StrandHogg)",
+                                description = "${act.name.substringAfterLast('.')} declares explicit " +
+                                    "android:taskAffinity=\"$eff\"$reparentNote$modeNote, matching ${other.appName} " +
+                                    "(${other.packageName}: $victimLabel). This enables StrandHogg task hijacking / phishing.",
+                                componentName = act.name,
+                                evidence = "${act.name.substringAfterLast('.')} taskAffinity=$eff → ${other.packageName}"
+                            )
+                        )
+                    }
+                }
+            }
         }
 
         // --- Outbound IPC Graph edges from this app -> otherApps (explicit, custom action, or generic action + custom extra) ---
@@ -1483,6 +1798,44 @@ class SecurityAnalyzer {
             "android.content.res.Resources",
             "android.telecom.InCallService",
             "android.telecom.ConnectionService"
+        )
+
+        private val PROTECTED_SYSTEM_BROADCASTS = setOf(
+            "android.intent.action.BOOT_COMPLETED",
+            "android.intent.action.LOCKED_BOOT_COMPLETED",
+            "android.intent.action.QUICKBOOT_POWERON",
+            "android.intent.action.ACTION_SHUTDOWN",
+            "android.intent.action.REBOOT",
+            "android.intent.action.DEVICE_STORAGE_LOW",
+            "android.intent.action.DEVICE_STORAGE_OK",
+            "android.intent.action.BATTERY_LOW",
+            "android.intent.action.BATTERY_OKAY",
+            "android.intent.action.BATTERY_CHANGED",
+            "android.intent.action.ACTION_POWER_CONNECTED",
+            "android.intent.action.ACTION_POWER_DISCONNECTED",
+            "android.intent.action.TIME_SET",
+            "android.intent.action.TIMEZONE_CHANGED",
+            "android.intent.action.DATE_CHANGED",
+            "android.intent.action.LOCALE_CHANGED",
+            "android.intent.action.PACKAGE_ADDED",
+            "android.intent.action.PACKAGE_REMOVED",
+            "android.intent.action.PACKAGE_REPLACED",
+            "android.intent.action.PACKAGE_CHANGED",
+            "android.intent.action.PACKAGE_DATA_CLEARED",
+            "android.intent.action.PACKAGE_RESTARTED",
+            "android.intent.action.MY_PACKAGE_REPLACED",
+            "android.intent.action.MEDIA_MOUNTED",
+            "android.intent.action.MEDIA_UNMOUNTED",
+            "android.intent.action.MEDIA_EJECT",
+            "android.intent.action.SCREEN_ON",
+            "android.intent.action.SCREEN_OFF",
+            "android.intent.action.USER_PRESENT",
+            "android.intent.action.AIRPLANE_MODE",
+            "android.net.conn.CONNECTIVITY_CHANGE",
+            "android.net.wifi.STATE_CHANGE",
+            "android.net.wifi.WIFI_STATE_CHANGED",
+            "android.intent.action.NEW_OUTGOING_CALL",
+            "android.intent.action.PHONE_STATE"
         )
 
         private val SYSTEM_OR_OEM_BROADCAST_PREFIXES = listOf(
