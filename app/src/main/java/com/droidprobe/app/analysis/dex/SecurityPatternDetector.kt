@@ -7,21 +7,33 @@ import com.android.tools.smali.dexlib2.iface.instruction.OneRegisterInstruction
 import com.android.tools.smali.dexlib2.iface.instruction.ReferenceInstruction
 import com.android.tools.smali.dexlib2.iface.instruction.TwoRegisterInstruction
 import com.android.tools.smali.dexlib2.iface.reference.MethodReference
+import com.android.tools.smali.dexlib2.iface.reference.StringReference
 import com.android.tools.smali.dexlib2.iface.reference.TypeReference
+import com.droidprobe.app.data.model.OutgoingIntentInfo
 
 /**
- * Detects security-relevant bytecode patterns during DEX pass 2 using CFG dataflow
- * and forward register taint tracking (no fixed instruction-window proximity guesses):
- * - WebSettings.setJavaScriptEnabled(true) via CFG int dataflow
- * - WebSettings.setAllowFileAccess*(true) via CFG int dataflow
- * - Intent redirection: CFG forward taint from getParcelableExtra / getParcelable
- *   into startActivity / startService / sendBroadcast Intent argument slot
- * - Path traversal: CFG forward taint from Uri.getLastPathSegment() / Uri.getPath()
- *   in a ContentProvider / DocumentsProvider into a filesystem sink (File, FileInputStream,
- *   FileOutputStream, ParcelFileDescriptor.open, Paths.get, AssetManager.open)
+ * Detects high-signal security vulnerabilities and verified outgoing IPC edges during DEX Pass 2
+ * using CFG dataflow, object-ID tracking, and forward register taint with sanitization kills:
+ *
+ * - **Intent Redirection**: CFG forward taint from incoming `Intent.getParcelableExtra` (or
+ *   `Intent.getExtras().getParcelable`) into component launch sinks, killed by destination pinning
+ *   (`setComponent`, `setClass`, `setClassName`, `setPackage`) and non-Intent type casts.
+ * - **Path Traversal**: Two-stage CFG taint (`Uri` path/segment -> `File`/`Path` -> actual I/O open
+ *   or metadata oracle sink) inside `ContentProvider`/`DocumentsProvider`, killed by canonical-path
+ *   prefix validation (`getCanonicalPath().startsWith(...)`) or basename stripping (`File.getName()`).
+ * - **WebView URL Injection**: CFG forward taint from incoming `Intent` data/extras into
+ *   `WebView.loadUrl` / `loadData*` / `postUrl` / `evaluateJavascript`, suppressed when `Uri.getHost()`
+ *   is allowlist-checked. Also records class-level `setJavaScriptEnabled(true)` and
+ *   `setAllowUniversalAccessFromFileURLs(true)` / `setAllowFileAccessFromFileURLs(true)` capabilities.
+ * - **Mutable / Unflagged Implicit PendingIntent**: CFG int bitwise constant folding + local `Intent`
+ *   object-ID explicitness proof.
+ * - **TLS Bypass**: `SslErrorHandler.proceed()`.
+ * - **Outgoing IPC Edges**: CFG object-ID tracking of locally constructed `Intent`s passed into
+ *   `startActivity*` / `startService` / `bindService` / `sendBroadcast*` along with incoming-data taint.
  */
 class SecurityPatternDetector(
-    private val classHierarchy: Map<String, String>
+    private val classHierarchy: Map<String, String>,
+    private val packageName: String = ""
 ) {
     data class DetectedPattern(
         val category: String,
@@ -31,6 +43,13 @@ class SecurityPatternDetector(
     )
 
     private val results = mutableListOf<DetectedPattern>()
+    private val outgoingIntents = mutableListOf<OutgoingIntentInfo>()
+    private val seenOutgoing = mutableSetOf<String>()
+
+    // Class-level WebView capability metadata used by SecurityAnalyzer to grade WEBVIEW_URL_INJECTION
+    private val jsEnabledClasses = mutableSetOf<String>()
+    private val fileAccessClasses = mutableSetOf<String>()
+    private val universalFileAccessClasses = mutableSetOf<String>()
 
     fun process(
         classDef: DexBackedClassDef,
@@ -64,38 +83,87 @@ class SecurityPatternDetector(
     ) {
         // Fast pre-check: skip methods with no relevant security sinks/sources
         var hasWebSettings = false
+        var hasWebViewLoad = false
+        var hasIntentReadSource = false
         var hasParcelableSource = false
         var hasPathSource = false
         var hasPendingIntent = false
         var hasSslProceed = false
+        var hasLaunchCall = false
+
         for (instr in instructions) {
             val ref = (instr as? ReferenceInstruction)?.reference as? MethodReference ?: continue
             val dc = ref.definingClass
             val mn = ref.name
             if (dc == "Landroid/webkit/WebSettings;" &&
-                (mn == "setJavaScriptEnabled" || mn in FILE_ACCESS_METHODS)
+                (mn == "setJavaScriptEnabled" || mn in FILE_ACCESS_METHODS || mn in UNIVERSAL_FILE_ACCESS_METHODS)
             ) {
                 hasWebSettings = true
-            } else if (isParcelableExtraSource(dc, mn)) {
-                hasParcelableSource = true
-            } else if (isProvider && dc == "Landroid/net/Uri;" &&
-                (mn == "getLastPathSegment" || mn == "getPath")
+            }
+            if (mn in WEBVIEW_LOAD_METHODS && isWebViewClass(dc)) {
+                hasWebViewLoad = true
+            }
+            if (isIncomingIntentDataSource(dc, mn)) {
+                hasIntentReadSource = true
+            }
+            if (isDirectIntentParcelableSource(dc, mn) ||
+                (dc == "Landroid/content/Intent;" && mn == "getExtras")
             ) {
+                hasParcelableSource = true
+            }
+            if (isProvider && dc == "Landroid/net/Uri;" && mn in URI_PATH_SOURCES) {
                 hasPathSource = true
-            } else if (dc == "Landroid/app/PendingIntent;" && mn in PENDING_INTENT_FACTORY_METHODS) {
+            }
+            if (dc == "Landroid/app/PendingIntent;" && mn in PENDING_INTENT_FACTORY_METHODS) {
                 hasPendingIntent = true
-            } else if (dc == "Landroid/webkit/SslErrorHandler;" && mn == "proceed") {
+            }
+            if (dc == "Landroid/webkit/SslErrorHandler;" && mn == "proceed") {
                 hasSslProceed = true
             }
+            if (mn in LAUNCH_METHODS) {
+                hasLaunchCall = true
+            }
         }
-        if (!hasWebSettings && !hasParcelableSource && !hasPathSource && !hasPendingIntent && !hasSslProceed) return
+
+        val checkWebViewTaint = hasWebViewLoad && hasIntentReadSource
+        val checkIntentRedirect = hasParcelableSource && hasLaunchCall
+        if (!hasWebSettings && !checkWebViewTaint && !checkIntentRedirect &&
+            !hasPathSource && !hasPendingIntent && !hasSslProceed && !hasLaunchCall
+        ) {
+            return
+        }
 
         val cfg by lazy(LazyThreadSafetyMode.NONE) { ctx?.cfg ?: MethodCFG(instructions, tryBlocks) }
         val cfgInts by lazy(LazyThreadSafetyMode.NONE) { ctx?.cfgInts ?: cfg.computeIntRegisters() }
+        val cfgStrings by lazy(LazyThreadSafetyMode.NONE) { ctx?.cfgStrings ?: cfg.computeStringRegisters() }
+        val cfgClasses by lazy(LazyThreadSafetyMode.NONE) { ctx?.cfgClasses ?: cfg.computeClassRegisters() }
+
         val pendingIntentAnalysis by lazy(LazyThreadSafetyMode.NONE) {
             analyzeLocalIntentExplicitness(instructions, cfg)
         }
+        val intentExtrasBundleRegs by lazy(LazyThreadSafetyMode.NONE) {
+            computeIntentExtrasBundleRegs(instructions, cfg)
+        }
 
+        // 1. Outgoing IPC edge extraction for cross-app graph & privilege-boundary chains
+        if (hasLaunchCall) {
+            extractOutgoingIntents(
+                classType = classType,
+                methodName = methodName,
+                instructions = instructions,
+                cfg = cfg,
+                cfgStrings = cfgStrings,
+                cfgClasses = cfgClasses,
+                hasIncomingRead = hasIntentReadSource
+            )
+        }
+
+        // 2. WebView URL injection CFG taint (incoming Intent data/extras -> WebView.load*)
+        if (checkWebViewTaint) {
+            detectWebViewUrlInjection(classType, methodName, instructions, cfg, cfgStrings)
+        }
+
+        // 3. Per-instruction detectors
         for ((index, instr) in instructions.withIndex()) {
             if (instr !is ReferenceInstruction) continue
             val ref = instr.reference as? MethodReference ?: continue
@@ -103,28 +171,28 @@ class SecurityPatternDetector(
             val defClass = ref.definingClass
 
             when {
-                // WebView JavaScript enabled (CFG int dataflow)
+                // WebView capability recording (no standalone warning for plain JS/fileAccess)
                 defClass == "Landroid/webkit/WebSettings;" && calleeName == "setJavaScriptEnabled" -> {
                     val argReg = DexUtils.getArgReg(instr, 1)
                     if (argReg != null && cfgInts[index]?.get(argReg) == 1) {
-                        results.add(
-                            DetectedPattern(
-                                category = "WEBVIEW_JS_ENABLED",
-                                detail = "setJavaScriptEnabled(true)",
-                                sourceClass = classType,
-                                sourceMethod = methodName
-                            )
-                        )
+                        jsEnabledClasses.add(classType)
                     }
                 }
 
-                // WebView file access (CFG int dataflow)
                 defClass == "Landroid/webkit/WebSettings;" && calleeName in FILE_ACCESS_METHODS -> {
                     val argReg = DexUtils.getArgReg(instr, 1)
                     if (argReg != null && cfgInts[index]?.get(argReg) == 1) {
+                        fileAccessClasses.add(classType)
+                    }
+                }
+
+                defClass == "Landroid/webkit/WebSettings;" && calleeName in UNIVERSAL_FILE_ACCESS_METHODS -> {
+                    val argReg = DexUtils.getArgReg(instr, 1)
+                    if (argReg != null && cfgInts[index]?.get(argReg) == 1) {
+                        universalFileAccessClasses.add(classType)
                         results.add(
                             DetectedPattern(
-                                category = "WEBVIEW_FILE_ACCESS",
+                                category = "WEBVIEW_UNIVERSAL_FILE_ACCESS",
                                 detail = "$calleeName(true)",
                                 sourceClass = classType,
                                 sourceMethod = methodName
@@ -158,15 +226,17 @@ class SecurityPatternDetector(
                     )
                 }
 
-                // Intent redirection: CFG forward taint from getParcelableExtra -> launch sink
-                isParcelableExtraSource(defClass, calleeName) -> {
+                // Intent redirection: CFG forward taint from Intent.getParcelableExtra (or Intent.getExtras().getParcelable)
+                checkIntentRedirect && isTaintedParcelableSourceAt(
+                    instr, defClass, calleeName, index, intentExtrasBundleRegs
+                ) -> {
                     if (!isExplicitlyNonIntentParcelable(instructions, cfg, index, ref)) {
                         val sinkMethod = findTaintedIntentLaunchSink(instructions, cfg, index)
                         if (sinkMethod != null) {
                             results.add(
                                 DetectedPattern(
                                     category = "INTENT_REDIRECTION",
-                                    detail = "$calleeName result flows into $sinkMethod()",
+                                    detail = "$calleeName result flows unsanitized into $sinkMethod()",
                                     sourceClass = classType,
                                     sourceMethod = methodName
                                 )
@@ -175,15 +245,16 @@ class SecurityPatternDetector(
                     }
                 }
 
-                // Path traversal: CFG forward taint from Uri.getLastPathSegment/getPath -> filesystem sink
-                isProvider && defClass == "Landroid/net/Uri;" &&
-                    (calleeName == "getLastPathSegment" || calleeName == "getPath") -> {
-                    val sink = findTaintedFileSink(instructions, cfg, index)
-                    if (sink != null) {
+                // Path traversal: two-stage CFG forward taint (Uri -> File/Path -> open/metadata sink)
+                // with canonical-path prefix validation kill
+                isProvider && defClass == "Landroid/net/Uri;" && calleeName in URI_PATH_SOURCES -> {
+                    val hit = findTaintedFileSink(instructions, cfg, index)
+                    if (hit != null) {
+                        val category = if (hit.isOpenSink) "PATH_TRAVERSAL_OPEN" else "PATH_TRAVERSAL_META"
                         results.add(
                             DetectedPattern(
-                                category = "PATH_TRAVERSAL",
-                                detail = "Uri.$calleeName() flows into $sink in ContentProvider",
+                                category = category,
+                                detail = "Uri.$calleeName() flows without canonical-path validation into ${hit.sinkName}",
                                 sourceClass = classType,
                                 sourceMethod = methodName
                             )
@@ -195,21 +266,87 @@ class SecurityPatternDetector(
     }
 
     fun getResults(): List<DetectedPattern> = results.toList()
+    fun getOutgoingIntents(): List<OutgoingIntentInfo> = outgoingIntents.toList()
+    fun getJsEnabledClasses(): Set<String> = jsEnabledClasses.toSet()
+    fun getFileAccessClasses(): Set<String> = fileAccessClasses.toSet()
+    fun getUniversalFileAccessClasses(): Set<String> = universalFileAccessClasses.toSet()
 
-    private fun isParcelableExtraSource(defClass: String, methodName: String): Boolean {
-        return when (defClass) {
-            "Landroid/content/Intent;", "Landroidx/core/content/IntentCompat;" ->
-                methodName == "getParcelableExtra"
-            "Landroid/os/Bundle;", "Landroidx/core/os/BundleCompat;" ->
-                methodName == "getParcelable"
-            else -> false
-        }
-    }
+    // ==================== Intent Redirection ====================
+
+    private fun isDirectIntentParcelableSource(defClass: String, methodName: String): Boolean =
+        (defClass == "Landroid/content/Intent;" || defClass == "Landroidx/core/content/IntentCompat;") &&
+            methodName == "getParcelableExtra"
+
+    private fun isBundleParcelableSource(defClass: String, methodName: String): Boolean =
+        (defClass == "Landroid/os/Bundle;" || defClass == "Landroidx/core/os/BundleCompat;") &&
+            methodName == "getParcelable"
 
     /**
-     * For typed overloads like `getParcelableExtra(String, Class)` or `IntentCompat.getParcelableExtra(Intent, String, Class)`,
-     * reject immediately when the Class literal is provably NOT `Intent` (e.g. `Uri::class.java`).
+     * Track which registers hold a `Bundle` returned by `Intent.getExtras()`, so
+     * `intent.getExtras().getParcelable(...)` is treated as an incoming IPC source while
+     * `savedInstanceState.getParcelable(...)` and `Fragment.getArguments().getParcelable(...)` are not.
      */
+    private fun computeIntentExtrasBundleRegs(
+        instructions: List<Instruction>,
+        cfg: MethodCFG
+    ): Array<Set<Int>?> {
+        val result = arrayOfNulls<MutableSet<Int>>(instructions.size)
+        val worklist = ArrayDeque<Int>()
+        val inWorklist = BooleanArray(instructions.size)
+
+        for ((i, ins) in instructions.withIndex()) {
+            val ref = (ins as? ReferenceInstruction)?.reference as? MethodReference ?: continue
+            if (ref.definingClass == "Landroid/content/Intent;" && ref.name == "getExtras") {
+                val resReg = ForwardValueScanner.getMoveResultRegister(instructions, i) ?: continue
+                val start = i + 2
+                if (start < instructions.size) {
+                    mergeTaint(result, worklist, inWorklist, start, setOf(resReg))
+                }
+            }
+        }
+
+        while (worklist.isNotEmpty()) {
+            val idx = worklist.removeFirst()
+            inWorklist[idx] = false
+            val pre = result[idx] ?: continue
+            if (pre.isEmpty()) continue
+
+            val ins = instructions[idx]
+            val op = ins.opcode
+            val post = pre.toMutableSet()
+
+            if (DexUtils.isMoveObject(op) && ins is TwoRegisterInstruction) {
+                if (ins.registerB in pre) post.add(ins.registerA)
+                else post.remove(ins.registerA)
+            } else if (!DexUtils.isMoveObject(op) && DexUtils.writesNewValue(op) && ins is OneRegisterInstruction) {
+                post.remove(ins.registerA)
+                if (op.setsWideRegister()) post.remove(ins.registerA + 1)
+            }
+
+            if (post.isEmpty()) continue
+            for (s in cfg.successors[idx]) {
+                mergeTaint(result, worklist, inWorklist, s, post)
+            }
+        }
+
+        return Array(instructions.size) { idx -> result[idx] }
+    }
+
+    private fun isTaintedParcelableSourceAt(
+        instr: Instruction,
+        defClass: String,
+        methodName: String,
+        index: Int,
+        intentExtrasBundleRegs: Array<Set<Int>?>
+    ): Boolean {
+        if (isDirectIntentParcelableSource(defClass, methodName)) return true
+        if (!isBundleParcelableSource(defClass, methodName)) return false
+        val bundleArgWord = if (defClass == "Landroidx/core/os/BundleCompat;") 0 else 0
+        val bundleReg = DexUtils.getArgReg(instr, bundleArgWord) ?: return false
+        val tracked = intentExtrasBundleRegs[index] ?: return false
+        return bundleReg in tracked
+    }
+
     private fun isExplicitlyNonIntentParcelable(
         instructions: List<Instruction>,
         cfg: MethodCFG,
@@ -234,8 +371,10 @@ class SecurityPatternDetector(
     }
 
     /**
-     * Forward CFG register-taint tracking from a `getParcelableExtra`/`getParcelable` call
-     * to any component launch sink where the tainted value occupies the `Intent` argument slot.
+     * Forward CFG register-taint tracking from an incoming `Intent` Parcelable extra
+     * to any component launch sink where the tainted register occupies the `Intent` argument slot.
+     * Kills taint if the destination is explicitly pinned (`setComponent`, `setClass`, `setClassName`,
+     * `setPackage`) before launch.
      */
     private fun findTaintedIntentLaunchSink(
         instructions: List<Instruction>,
@@ -263,12 +402,10 @@ class SecurityPatternDetector(
             val op = instr.opcode
             val post = pre.toMutableSet()
 
-            // Propagate move-object
             if (DexUtils.isMoveObject(op) && instr is TwoRegisterInstruction) {
                 if (instr.registerB in pre) post.add(instr.registerA)
                 else post.remove(instr.registerA)
             } else if (op == Opcode.CHECK_CAST && instr is OneRegisterInstruction && instr is ReferenceInstruction) {
-                // Kill taint if cast proves this Parcelable is NOT an Intent (e.g. Uri, custom Parcelable)
                 val targetType = (instr.reference as? TypeReference)?.type
                 if (instr.registerA in pre && targetType != null && targetType !in INTENT_COMPATIBLE_TYPES) {
                     post.remove(instr.registerA)
@@ -278,14 +415,24 @@ class SecurityPatternDetector(
                 if (ref != null) {
                     val isStatic = op == Opcode.INVOKE_STATIC || op == Opcode.INVOKE_STATIC_RANGE
 
-                    // Check component-launch sinks: verify a tainted register is passed as an Intent parameter!
+                    // Sanitization kill: pinning component/class/package prevents arbitrary redirection
+                    if (ref.definingClass == "Landroid/content/Intent;" &&
+                        ref.name in INTENT_PINNING_METHODS
+                    ) {
+                        val recv = DexUtils.getArgReg(instr, 0)
+                        if (recv != null && recv in pre) {
+                            post.remove(recv)
+                        }
+                    }
+
+                    // Check component-launch sinks
                     if (ref.name in LAUNCH_METHODS) {
                         for ((pIdx, pType) in ref.parameterTypes.withIndex()) {
                             val pt = pType.toString()
                             if (pt == "Landroid/content/Intent;" || pt == "[Landroid/content/Intent;") {
                                 val wordPos = DexUtils.paramIndexToWordPos(ref.parameterTypes, isStatic, pIdx)
                                 val argReg = DexUtils.getArgReg(instr, wordPos)
-                                if (argReg != null && argReg in pre) {
+                                if (argReg != null && argReg in post) {
                                     return ref.name
                                 }
                             }
@@ -307,11 +454,9 @@ class SecurityPatternDetector(
                     if (ref.definingClass == "Landroid/content/Intent;" &&
                         (ref.name == "clone" || ref.name == "cloneFilter" || ref.name == "createChooser")
                     ) {
-                        val srcWord = if (isStatic) 0 else 0
-                        val srcReg = DexUtils.getArgReg(instr, srcWord)
+                        val srcReg = DexUtils.getArgReg(instr, 0)
                         val resReg = ForwardValueScanner.getMoveResultRegister(instructions, idx)
                         if (srcReg != null && srcReg in pre && resReg != null) {
-                            // Propagate to move-result-object instruction directly
                             val nextAfterRes = idx + 2
                             if (nextAfterRes < instructions.size) {
                                 mergeTaint(taintedAt, worklist, inWorklist, nextAfterRes, post + resReg)
@@ -321,7 +466,6 @@ class SecurityPatternDetector(
                 }
             }
 
-            // Kill overwritten register (for non-move instructions that write a register)
             if (!DexUtils.isMoveObject(op) && DexUtils.writesNewValue(op) &&
                 instr is OneRegisterInstruction
             ) {
@@ -338,39 +482,103 @@ class SecurityPatternDetector(
         return null
     }
 
+    // ==================== Path Traversal (Two-Stage + Canonicalization Kill) ====================
+
+    private data class FileSinkHit(val sinkName: String, val isOpenSink: Boolean)
+
+    private data class PathTaintState(
+        val strRegs: MutableSet<Int> = mutableSetOf(),
+        val fileRegs: MutableSet<Int> = mutableSetOf(),
+        val canonOrigins: MutableMap<Int, MutableSet<Int>> = mutableMapOf() // canonReg -> source fileRegs
+    ) {
+        fun copy(): PathTaintState = PathTaintState(
+            strRegs = strRegs.toMutableSet(),
+            fileRegs = fileRegs.toMutableSet(),
+            canonOrigins = canonOrigins.mapValuesTo(mutableMapOf()) { it.value.toMutableSet() }
+        )
+
+        fun isEmpty(): Boolean = strRegs.isEmpty() && fileRegs.isEmpty() && canonOrigins.isEmpty()
+
+        fun mergeFrom(other: PathTaintState): Boolean {
+            var changed = false
+            if (strRegs.addAll(other.strRegs)) changed = true
+            if (fileRegs.addAll(other.fileRegs)) changed = true
+            for ((k, v) in other.canonOrigins) {
+                val dst = canonOrigins.getOrPut(k) { mutableSetOf() }
+                if (dst.addAll(v)) changed = true
+            }
+            return changed
+        }
+    }
+
     /**
-     * Forward CFG register-taint tracking from `Uri.getLastPathSegment()` / `Uri.getPath()`
-     * inside a ContentProvider into a filesystem sink.
+     * Two-stage CFG forward taint from `Uri.getLastPathSegment()` / `Uri.getPath()` /
+     * `Uri.getEncodedPath()` / `Uri.getPathSegments()` inside a `ContentProvider`:
+     * - Stage 1 (`strRegs`): tainted path Strings/Lists; killed by `File.getName()` or `..` checks
+     * - Stage 2 (`fileRegs`): tainted `File`/`Path` instances constructed from `strRegs`;
+     *   killed when `getCanonicalPath()`/`getCanonicalFile()`/`normalize()` is checked with `startsWith()`.
+     * - Only fires on actual I/O opens (`PATH_TRAVERSAL_OPEN`) or file metadata probes (`PATH_TRAVERSAL_META`),
+     *   never on bare `File.<init>` alone.
      */
     private fun findTaintedFileSink(
         instructions: List<Instruction>,
         cfg: MethodCFG,
         sourceCallIndex: Int
-    ): String? {
+    ): FileSinkHit? {
         val resultReg = ForwardValueScanner.getMoveResultRegister(instructions, sourceCallIndex) ?: return null
         val startIdx = sourceCallIndex + 2
         if (startIdx >= instructions.size) return null
 
-        val taintedAt = arrayOfNulls<MutableSet<Int>>(instructions.size)
-        taintedAt[startIdx] = mutableSetOf(resultReg)
+        val states = arrayOfNulls<PathTaintState>(instructions.size)
+        states[startIdx] = PathTaintState(strRegs = mutableSetOf(resultReg))
         val worklist = ArrayDeque<Int>()
         worklist.add(startIdx)
         val inWorklist = BooleanArray(instructions.size)
         inWorklist[startIdx] = true
 
+        var metaHit: FileSinkHit? = null
+
+        fun enqueue(target: Int, incoming: PathTaintState) {
+            if (target !in states.indices || incoming.isEmpty()) return
+            val existing = states[target]
+            if (existing == null) {
+                states[target] = incoming.copy()
+                if (!inWorklist[target]) {
+                    worklist.add(target)
+                    inWorklist[target] = true
+                }
+            } else if (existing.mergeFrom(incoming)) {
+                if (!inWorklist[target]) {
+                    worklist.add(target)
+                    inWorklist[target] = true
+                }
+            }
+        }
+
         while (worklist.isNotEmpty()) {
             val idx = worklist.removeFirst()
             inWorklist[idx] = false
-            val pre = taintedAt[idx] ?: continue
+            val pre = states[idx] ?: continue
             if (pre.isEmpty()) continue
 
             val instr = instructions[idx]
             val op = instr.opcode
-            val post = pre.toMutableSet()
+            val post = pre.copy()
 
             if (DexUtils.isMoveObject(op) && instr is TwoRegisterInstruction) {
-                if (instr.registerB in pre) post.add(instr.registerA)
-                else post.remove(instr.registerA)
+                val src = instr.registerB
+                val dst = instr.registerA
+                if (src in pre.strRegs) post.strRegs.add(dst) else post.strRegs.remove(dst)
+                if (src in pre.fileRegs) {
+                    post.fileRegs.add(dst)
+                    for (origSet in post.canonOrigins.values) {
+                        if (src in origSet) origSet.add(dst)
+                    }
+                } else {
+                    post.fileRegs.remove(dst)
+                }
+                val canonSrc = pre.canonOrigins[src]
+                if (canonSrc != null) post.canonOrigins[dst] = canonSrc.toMutableSet() else post.canonOrigins.remove(dst)
             } else if (instr is ReferenceInstruction) {
                 val ref = instr.reference as? MethodReference
                 if (ref != null) {
@@ -378,87 +586,172 @@ class SecurityPatternDetector(
                     val mn = ref.name
                     val isStatic = op == Opcode.INVOKE_STATIC || op == Opcode.INVOKE_STATIC_RANGE
 
-                    // Check filesystem sinks
-                    val sinkName = checkFilesystemSink(instr, ref, isStatic, pre)
-                    if (sinkName != null) return sinkName
+                    // 1. Check actual I/O open sinks (returns immediately — highest priority)
+                    val openSink = checkFileOpenSink(instr, ref, isStatic, pre)
+                    if (openSink != null) return FileSinkHit(openSink, isOpenSink = true)
 
-                    // Propagate through StringBuilder.append(tainted)
-                    if ((dc == "Ljava/lang/StringBuilder;" || dc == "Ljava/lang/StringBuffer;") && mn == "append") {
+                    // 2. Check metadata/oracle sinks on unsanitized tainted File objects
+                    if (metaHit == null) {
+                        val metaSink = checkFileMetaSink(instr, ref, pre)
+                        if (metaSink != null) metaHit = FileSinkHit(metaSink, isOpenSink = false)
+                    }
+
+                    // 3. Canonical-path validation kill:
+                    //    file.getCanonicalPath() / getCanonicalFile() / path.normalize() -> startsWith(...)
+                    if (dc == "Ljava/io/File;" && (mn == "getCanonicalPath" || mn == "getCanonicalFile")) {
                         val recv = DexUtils.getArgReg(instr, 0)
-                        val arg = DexUtils.getArgReg(instr, 1)
-                        if (recv != null && arg != null && (arg in pre || recv in pre)) {
-                            post.add(recv)
-                            val resReg = ForwardValueScanner.getMoveResultRegister(instructions, idx)
-                            if (resReg != null && idx + 2 < instructions.size) {
-                                mergeTaint(taintedAt, worklist, inWorklist, idx + 2, post + resReg)
+                        val res = ForwardValueScanner.getMoveResultRegister(instructions, idx)
+                        if (recv != null && recv in pre.fileRegs && res != null && idx + 2 < instructions.size) {
+                            val nextPost = post.copy()
+                            nextPost.canonOrigins.getOrPut(res) { mutableSetOf() }.add(recv)
+                            enqueue(idx + 2, nextPost)
+                        }
+                    } else if (dc == "Ljava/nio/file/Path;" && (mn == "normalize" || mn == "toRealPath")) {
+                        val recv = DexUtils.getArgReg(instr, 0)
+                        val res = ForwardValueScanner.getMoveResultRegister(instructions, idx)
+                        if (recv != null && recv in pre.fileRegs && res != null && idx + 2 < instructions.size) {
+                            val nextPost = post.copy()
+                            nextPost.canonOrigins.getOrPut(res) { mutableSetOf() }.add(recv)
+                            enqueue(idx + 2, nextPost)
+                        }
+                    } else if (((dc == "Ljava/io/File;" && (mn == "getPath" || mn == "getAbsolutePath" || mn == "toString")) ||
+                            (dc == "Ljava/nio/file/Path;" && mn == "toString")) &&
+                        DexUtils.getArgReg(instr, 0)?.let { it in pre.canonOrigins } == true
+                    ) {
+                        val recv = DexUtils.getArgReg(instr, 0)!!
+                        val res = ForwardValueScanner.getMoveResultRegister(instructions, idx)
+                        val origins = pre.canonOrigins[recv]
+                        if (res != null && origins != null && idx + 2 < instructions.size) {
+                            val nextPost = post.copy()
+                            nextPost.canonOrigins.getOrPut(res) { mutableSetOf() }.addAll(origins)
+                            enqueue(idx + 2, nextPost)
+                        }
+                    } else if ((dc == "Ljava/lang/String;" || dc == "Ljava/nio/file/Path;") && mn == "startsWith") {
+                        val recv = DexUtils.getArgReg(instr, 0)
+                        val origins = recv?.let { pre.canonOrigins[it] }
+                        if (!origins.isNullOrEmpty()) {
+                            // Canonical path prefix check sanitizes the File/Path object and its derived strings
+                            post.fileRegs.removeAll(origins)
+                            post.canonOrigins.remove(recv)
+                        }
+                    } else if (dc == "Ljava/io/File;" && mn == "getName") {
+                        // File.getName() strips directory separators -> safe basename, do NOT propagate
+                    } else if (dc == "Ljava/io/File;" && mn == "<init>") {
+                        // Stage 1 -> Stage 2: File.<init>(tainted) or File.<init>(parent, tainted)
+                        val thisReg = DexUtils.getArgReg(instr, 0)
+                        if (thisReg != null && hasAnyTaintedArg(instr, pre.strRegs, startPos = 1)) {
+                            post.fileRegs.add(thisReg)
+                        } else if (thisReg != null && hasAnyTaintedArg(instr, pre.fileRegs, startPos = 1)) {
+                            post.fileRegs.add(thisReg)
+                        }
+                    } else if ((dc == "Ljava/nio/file/Paths;" && mn == "get") ||
+                        (dc == "Ljava/nio/file/Path;" && mn == "resolve") ||
+                        (dc == "Lkotlin/io/FilesKt;" && mn == "resolve") ||
+                        (dc == "Ljava/io/File;" && mn == "getAbsoluteFile")
+                    ) {
+                        if (hasAnyTaintedArg(instr, pre.strRegs) || hasAnyTaintedArg(instr, pre.fileRegs)) {
+                            val res = ForwardValueScanner.getMoveResultRegister(instructions, idx)
+                            if (res != null && idx + 2 < instructions.size) {
+                                val nextPost = post.copy()
+                                nextPost.fileRegs.add(res)
+                                enqueue(idx + 2, nextPost)
                             }
                         }
-                    }
-
-                    // Propagate through StringBuilder.toString(), String transforms, Uri.decode, URLDecoder.decode
-                    val propagatesToResult = when {
-                        (dc == "Ljava/lang/StringBuilder;" || dc == "Ljava/lang/StringBuffer;") && mn == "toString" ->
-                            DexUtils.getArgReg(instr, 0)?.let { it in pre } == true
-                        dc == "Ljava/lang/String;" && mn in STRING_PROPAGATION_METHODS ->
-                            hasAnyTaintedArg(instr, pre)
-                        (dc == "Landroid/net/Uri;" || dc == "Ljava/net/URLDecoder;") && mn == "decode" ->
-                            hasAnyTaintedArg(instr, pre)
-                        dc == "Lkotlin/text/StringsKt;" ->
-                            hasAnyTaintedArg(instr, pre)
-                        else -> false
-                    }
-                    if (propagatesToResult) {
-                        val resReg = ForwardValueScanner.getMoveResultRegister(instructions, idx)
-                        if (resReg != null && idx + 2 < instructions.size) {
-                            mergeTaint(taintedAt, worklist, inWorklist, idx + 2, post + resReg)
+                    } else if ((dc == "Ljava/lang/StringBuilder;" || dc == "Ljava/lang/StringBuffer;") && mn == "append") {
+                        val recv = DexUtils.getArgReg(instr, 0)
+                        val arg = DexUtils.getArgReg(instr, 1)
+                        if (recv != null && arg != null && (arg in pre.strRegs || recv in pre.strRegs)) {
+                            post.strRegs.add(recv)
+                            val res = ForwardValueScanner.getMoveResultRegister(instructions, idx)
+                            if (res != null && idx + 2 < instructions.size) {
+                                val nextPost = post.copy()
+                                nextPost.strRegs.add(res)
+                                enqueue(idx + 2, nextPost)
+                            }
+                        }
+                    } else {
+                        val propagatesToStr = when {
+                            (dc == "Ljava/lang/StringBuilder;" || dc == "Ljava/lang/StringBuffer;") && mn == "toString" ->
+                                DexUtils.getArgReg(instr, 0)?.let { it in pre.strRegs } == true
+                            dc == "Ljava/lang/String;" && mn in STRING_PROPAGATION_METHODS ->
+                                hasAnyTaintedArg(instr, pre.strRegs)
+                            (dc == "Landroid/net/Uri;" || dc == "Ljava/net/URLDecoder;") && mn == "decode" ->
+                                hasAnyTaintedArg(instr, pre.strRegs)
+                            dc == "Lkotlin/text/StringsKt;" ->
+                                hasAnyTaintedArg(instr, pre.strRegs)
+                            (dc == "Ljava/util/List;" && mn == "get") ||
+                                (dc == "Ljava/util/List;" && mn == "iterator") ||
+                                (dc == "Ljava/util/Iterator;" && mn == "next") ->
+                                DexUtils.getArgReg(instr, 0)?.let { it in pre.strRegs } == true
+                            dc == "Ljava/io/File;" && (mn == "getPath" || mn == "getAbsolutePath") ->
+                                DexUtils.getArgReg(instr, 0)?.let { it in pre.fileRegs } == true
+                            else -> false
+                        }
+                        if (propagatesToStr) {
+                            val res = ForwardValueScanner.getMoveResultRegister(instructions, idx)
+                            if (res != null && idx + 2 < instructions.size) {
+                                val nextPost = post.copy()
+                                nextPost.strRegs.add(res)
+                                enqueue(idx + 2, nextPost)
+                            }
                         }
                     }
                 }
             }
 
-            if (!DexUtils.isMoveObject(op) && DexUtils.writesNewValue(op) &&
-                instr is OneRegisterInstruction
-            ) {
-                post.remove(instr.registerA)
-                if (op.setsWideRegister()) post.remove(instr.registerA + 1)
+            if (!DexUtils.isMoveObject(op) && DexUtils.writesNewValue(op) && instr is OneRegisterInstruction) {
+                val r = instr.registerA
+                post.strRegs.remove(r)
+                post.fileRegs.remove(r)
+                post.canonOrigins.remove(r)
+                if (op.setsWideRegister()) {
+                    post.strRegs.remove(r + 1)
+                    post.fileRegs.remove(r + 1)
+                    post.canonOrigins.remove(r + 1)
+                }
             }
 
             if (post.isEmpty()) continue
             for (s in cfg.successors[idx]) {
-                mergeTaint(taintedAt, worklist, inWorklist, s, post)
+                enqueue(s, post)
             }
         }
 
-        return null
+        return metaHit
     }
 
-    private fun checkFilesystemSink(
+    private fun checkFileOpenSink(
         instr: Instruction,
         ref: MethodReference,
         isStatic: Boolean,
-        tainted: Set<Int>
+        state: PathTaintState
     ): String? {
         val dc = ref.definingClass
         val mn = ref.name
         val isSink = when {
-            dc == "Ljava/io/File;" && mn == "<init>" -> true
             dc == "Ljava/io/FileInputStream;" && mn == "<init>" -> true
             dc == "Ljava/io/FileOutputStream;" && mn == "<init>" -> true
             dc == "Ljava/io/RandomAccessFile;" && mn == "<init>" -> true
+            dc == "Ljava/io/FileReader;" && mn == "<init>" -> true
+            dc == "Ljava/io/FileWriter;" && mn == "<init>" -> true
             dc == "Landroid/os/ParcelFileDescriptor;" && mn == "open" -> true
-            dc == "Ljava/nio/file/Paths;" && mn == "get" -> true
-            dc == "Ljava/nio/file/Path;" && mn == "resolve" -> true
             dc == "Landroid/content/res/AssetManager;" && (mn == "open" || mn == "openFd" || mn == "openNonAssetFd") -> true
-            dc == "Lkotlin/io/FilesKt;" && mn == "resolve" -> true
+            dc == "Ljava/nio/file/Files;" && mn in NIO_FILES_OPEN_METHODS -> true
+            dc == "Ljava/io/File;" && (mn == "delete" || mn == "renameTo") -> {
+                val recv = DexUtils.getArgReg(instr, 0)
+                if (recv != null && recv in state.fileRegs) return "File.$mn"
+                false
+            }
             else -> false
         }
         if (!isSink) return null
 
+        val combined = state.strRegs + state.fileRegs
         val startWord = if (isStatic) 0 else 1
         var word = startWord
         for (pType in ref.parameterTypes) {
             val argReg = DexUtils.getArgReg(instr, word)
-            if (argReg != null && argReg in tainted) {
+            if (argReg != null && argReg in combined) {
                 val shortClass = dc.removePrefix("L").removeSuffix(";").substringAfterLast('/')
                 return "$shortClass.$mn"
             }
@@ -468,37 +761,554 @@ class SecurityPatternDetector(
         return null
     }
 
-    private fun hasAnyTaintedArg(instr: Instruction, tainted: Set<Int>): Boolean {
-        val count = DexUtils.getArgCount(instr)
-        for (pos in 0 until count) {
-            val reg = DexUtils.getArgReg(instr, pos) ?: break
-            if (reg in tainted) return true
+    private fun checkFileMetaSink(
+        instr: Instruction,
+        ref: MethodReference,
+        state: PathTaintState
+    ): String? {
+        if (ref.definingClass != "Ljava/io/File;") return null
+        if (ref.name !in FILE_META_SINKS) return null
+        val recv = DexUtils.getArgReg(instr, 0) ?: return null
+        return if (recv in state.fileRegs) "File.${ref.name}" else null
+    }
+
+    // ==================== WebView URL Injection ====================
+
+    private fun isIncomingIntentDataSource(defClass: String, methodName: String): Boolean =
+        when (defClass) {
+            "Landroid/content/Intent;" -> methodName in INTENT_DATA_SOURCES
+            else -> false
+        }
+
+    /**
+     * CFG forward taint from incoming `Intent` data/extras into `WebView.loadUrl` /
+     * `loadData*` / `postUrl` / `evaluateJavascript`, suppressed when `Uri.getHost()` /
+     * `getAuthority()` is allowlist-checked against a constant string.
+     */
+    private fun detectWebViewUrlInjection(
+        classType: String,
+        methodName: String,
+        instructions: List<Instruction>,
+        cfg: MethodCFG,
+        cfgStrings: Array<Map<Int, String>?>
+    ) {
+        val taintedAt = arrayOfNulls<MutableSet<Int>>(instructions.size)
+        val extrasBundleAt = arrayOfNulls<MutableSet<Int>>(instructions.size)
+        val hostCheckRegs = arrayOfNulls<MutableSet<Int>>(instructions.size)
+
+        val worklist = ArrayDeque<Int>()
+        val inWorklist = BooleanArray(instructions.size)
+
+        var anySeed = false
+        for ((i, ins) in instructions.withIndex()) {
+            val ref = (ins as? ReferenceInstruction)?.reference as? MethodReference ?: continue
+            if (ref.definingClass != "Landroid/content/Intent;") continue
+            val res = ForwardValueScanner.getMoveResultRegister(instructions, i) ?: continue
+            val start = i + 2
+            if (start >= instructions.size) continue
+            when {
+                ref.name == "getExtras" -> {
+                    mergeTaint(extrasBundleAt, worklist, inWorklist, start, setOf(res))
+                    anySeed = true
+                }
+                ref.name in INTENT_DATA_SOURCES -> {
+                    mergeTaint(taintedAt, worklist, inWorklist, start, setOf(res))
+                    anySeed = true
+                }
+            }
+        }
+        if (!anySeed) return
+
+        var hasHostAllowlistCheck = false
+        val hits = linkedSetOf<String>()
+
+        while (worklist.isNotEmpty()) {
+            val idx = worklist.removeFirst()
+            inWorklist[idx] = false
+            val preT = taintedAt[idx] ?: mutableSetOf()
+            val preB = extrasBundleAt[idx] ?: mutableSetOf()
+            val preH = hostCheckRegs[idx] ?: mutableSetOf()
+            if (preT.isEmpty() && preB.isEmpty() && preH.isEmpty()) continue
+
+            val instr = instructions[idx]
+            val op = instr.opcode
+            val postT = preT.toMutableSet()
+            val postB = preB.toMutableSet()
+            val postH = preH.toMutableSet()
+
+            if (DexUtils.isMoveObject(op) && instr is TwoRegisterInstruction) {
+                if (instr.registerB in preT) postT.add(instr.registerA) else postT.remove(instr.registerA)
+                if (instr.registerB in preB) postB.add(instr.registerA) else postB.remove(instr.registerA)
+                if (instr.registerB in preH) postH.add(instr.registerA) else postH.remove(instr.registerA)
+            } else if (instr is ReferenceInstruction) {
+                val ref = instr.reference as? MethodReference
+                if (ref != null) {
+                    val dc = ref.definingClass
+                    val mn = ref.name
+
+                    // Check WebView load sinks
+                    if (mn in WEBVIEW_LOAD_METHODS && isWebViewClass(dc)) {
+                        val arg1 = DexUtils.getArgReg(instr, 1)
+                        val arg2 = if (mn == "loadDataWithBaseURL") DexUtils.getArgReg(instr, 2) else null
+                        if ((arg1 != null && arg1 in preT) || (arg2 != null && arg2 in preT)) {
+                            hits.add("WebView.$mn()")
+                        }
+                    }
+
+                    // Track host allowlist checks on tainted Uri
+                    if (dc == "Landroid/net/Uri;" && (mn == "getHost" || mn == "getAuthority")) {
+                        val recv = DexUtils.getArgReg(instr, 0)
+                        val res = ForwardValueScanner.getMoveResultRegister(instructions, idx)
+                        if (recv != null && recv in preT && res != null && idx + 2 < instructions.size) {
+                            mergeTaint(hostCheckRegs, worklist, inWorklist, idx + 2, postH + res)
+                        }
+                    }
+                    if ((dc == "Ljava/lang/String;" && (mn == "equals" || mn == "equalsIgnoreCase" || mn == "endsWith")) ||
+                        (dc == "Lkotlin/jvm/internal/Intrinsics;" && mn == "areEqual")
+                    ) {
+                        val r0 = DexUtils.getArgReg(instr, 0)
+                        val r1 = DexUtils.getArgReg(instr, 1)
+                        val hostInArg0 = r0 != null && r0 in preH && r1 != null && cfgStrings[idx]?.get(r1) != null
+                        val hostInArg1 = r1 != null && r1 in preH && r0 != null && cfgStrings[idx]?.get(r0) != null
+                        if (hostInArg0 || hostInArg1) {
+                            hasHostAllowlistCheck = true
+                        }
+                    }
+                    if ((dc == "Ljava/util/Set;" || dc == "Ljava/util/List;" || dc == "Ljava/util/Collection;") &&
+                        mn == "contains"
+                    ) {
+                        val r1 = DexUtils.getArgReg(instr, 1)
+                        if (r1 != null && r1 in preH) hasHostAllowlistCheck = true
+                    }
+
+                    // Intent.getExtras().getString(...) -> tainted
+                    if ((dc == "Landroid/os/Bundle;" || dc == "Landroid/os/BaseBundle;") &&
+                        (mn == "getString" || mn == "getCharSequence")
+                    ) {
+                        val recv = DexUtils.getArgReg(instr, 0)
+                        val res = ForwardValueScanner.getMoveResultRegister(instructions, idx)
+                        if (recv != null && recv in preB && res != null && idx + 2 < instructions.size) {
+                            mergeTaint(taintedAt, worklist, inWorklist, idx + 2, postT + res)
+                        }
+                    }
+
+                    // StringBuilder / StringBuffer propagation
+                    if ((dc == "Ljava/lang/StringBuilder;" || dc == "Ljava/lang/StringBuffer;") && mn == "append") {
+                        val recv = DexUtils.getArgReg(instr, 0)
+                        val arg = DexUtils.getArgReg(instr, 1)
+                        if (recv != null && arg != null && (arg in preT || recv in preT)) {
+                            postT.add(recv)
+                            val res = ForwardValueScanner.getMoveResultRegister(instructions, idx)
+                            if (res != null && idx + 2 < instructions.size) {
+                                mergeTaint(taintedAt, worklist, inWorklist, idx + 2, postT + res)
+                            }
+                        }
+                    }
+
+                    // String / Uri transforms
+                    val propagates = when {
+                        (dc == "Ljava/lang/StringBuilder;" || dc == "Ljava/lang/StringBuffer;") && mn == "toString" ->
+                            DexUtils.getArgReg(instr, 0)?.let { it in preT } == true
+                        dc == "Ljava/lang/String;" && mn in STRING_PROPAGATION_METHODS ->
+                            hasAnyTaintedArg(instr, preT)
+                        dc == "Ljava/lang/CharSequence;" && mn == "toString" ->
+                            DexUtils.getArgReg(instr, 0)?.let { it in preT } == true
+                        dc == "Landroid/net/Uri;" && mn in URI_TO_WEBVIEW_PROPAGATION ->
+                            hasAnyTaintedArg(instr, preT)
+                        dc == "Ljava/net/URLDecoder;" && mn == "decode" ->
+                            hasAnyTaintedArg(instr, preT)
+                        dc == "Lkotlin/text/StringsKt;" ->
+                            hasAnyTaintedArg(instr, preT)
+                        else -> false
+                    }
+                    if (propagates) {
+                        val res = ForwardValueScanner.getMoveResultRegister(instructions, idx)
+                        if (res != null && idx + 2 < instructions.size) {
+                            mergeTaint(taintedAt, worklist, inWorklist, idx + 2, postT + res)
+                        }
+                    }
+                }
+            }
+
+            if (!DexUtils.isMoveObject(op) && DexUtils.writesNewValue(op) && instr is OneRegisterInstruction) {
+                val r = instr.registerA
+                postT.remove(r); postB.remove(r); postH.remove(r)
+                if (op.setsWideRegister()) {
+                    postT.remove(r + 1); postB.remove(r + 1); postH.remove(r + 1)
+                }
+            }
+
+            for (s in cfg.successors[idx]) {
+                if (postT.isNotEmpty()) mergeTaint(taintedAt, worklist, inWorklist, s, postT)
+                if (postB.isNotEmpty()) mergeTaint(extrasBundleAt, worklist, inWorklist, s, postB)
+                if (postH.isNotEmpty()) mergeTaint(hostCheckRegs, worklist, inWorklist, s, postH)
+            }
+        }
+
+        if (hits.isNotEmpty() && !hasHostAllowlistCheck) {
+            for (sink in hits) {
+                results.add(
+                    DetectedPattern(
+                        category = "WEBVIEW_URL_INJECTION",
+                        detail = "Incoming Intent data/extra flows into $sink without host validation",
+                        sourceClass = classType,
+                        sourceMethod = methodName
+                    )
+                )
+            }
+        }
+    }
+
+    // ==================== Outgoing IPC Edge Extraction ====================
+
+    private data class OutgoingTargetAcc(
+        val targetPackages: MutableSet<String> = linkedSetOf(),
+        val targetComponents: MutableSet<String> = linkedSetOf(),
+        val actions: MutableSet<String> = linkedSetOf(),
+        var carriesIncomingData: Boolean = false,
+        var isOwnPackageBound: Boolean = false
+    )
+
+    private data class ComponentNameTarget(
+        val targetPackage: String?,
+        val targetComponent: String?,
+        val isOwnPackageBound: Boolean
+    )
+
+    /**
+     * Extract verified outgoing cross-app / implicit IPC calls (`startActivity*`, `startService`,
+     * `bindService`, `sendBroadcast*`) using CFG object-ID tracking on the `Intent` argument.
+     * Intra-app `Context`-bound (`Intent(ctx, Cls)`, `setClass`, `ComponentName(ctx, ...)`) and
+     * `Context.getPackageName()`-bound calls are recognized and excluded from cross-app edges.
+     */
+    private fun extractOutgoingIntents(
+        classType: String,
+        methodName: String,
+        instructions: List<Instruction>,
+        cfg: MethodCFG,
+        cfgStrings: Array<Map<Int, String>?>,
+        cfgClasses: Array<Map<Int, String>?>,
+        hasIncomingRead: Boolean
+    ) {
+        val regObjectsAt = cfg.computeObjectIds(
+            allocateUnknownCallResults = true
+        ) { _, prev, prevRef, pre ->
+            if (prevRef.definingClass == "Landroid/content/Intent;" &&
+                prevRef.returnType == "Landroid/content/Intent;"
+            ) {
+                DexUtils.getArgReg(prev, 0)?.let { pre[it] }
+            } else null
+        }
+
+        // Optional lightweight incoming-data register taint (to mark carriesIncomingData on putExtra/setData)
+        val incomingTaintedAt = if (hasIncomingRead) {
+            computeSimpleIncomingTaint(instructions, cfg)
+        } else null
+
+        val ownPkg = packageName.ifEmpty { null }
+        // Track ComponentName(pkg, cls) / ComponentName(ctx, Cls) object IDs
+        val compNameTargets = mutableMapOf<Int, ComponentNameTarget>()
+        val intentAccByObj = mutableMapOf<Int, OutgoingTargetAcc>()
+
+        for ((i, instr) in instructions.withIndex()) {
+            val pre = regObjectsAt[i] ?: continue
+            val ref = (instr as? ReferenceInstruction)?.reference as? MethodReference ?: continue
+            val dc = ref.definingClass
+            val mn = ref.name
+
+            if (dc == "Landroid/content/ComponentName;" && mn == "<init>") {
+                val objIds = DexUtils.getArgReg(instr, 0)?.let { pre[it] } ?: continue
+                val params = ref.parameterTypes.map { it.toString() }
+                val target: ComponentNameTarget? = when (params) {
+                    listOf("Ljava/lang/String;", "Ljava/lang/String;") -> {
+                        val pReg = DexUtils.getArgReg(instr, 1)
+                        val cReg = DexUtils.getArgReg(instr, 2)
+                        val isOwn = pReg != null && isOwnPackageReg(instructions, cfg, i, pReg)
+                        val p = pReg?.let { cfgStrings[i]?.get(it) } ?: if (isOwn) ownPkg else null
+                        val c = cReg?.let { cfgStrings[i]?.get(it) }
+                        if (p != null || c != null || isOwn) {
+                            ComponentNameTarget(p, resolveClassName(p, c), isOwn || (ownPkg != null && p == ownPkg))
+                        } else null
+                    }
+                    listOf("Landroid/content/Context;", "Ljava/lang/Class;") -> {
+                        val cls = DexUtils.getArgReg(instr, 2)?.let { cfgClasses[i]?.get(it) }
+                        ComponentNameTarget(ownPkg, cls?.let(::smaliToJava), isOwnPackageBound = true)
+                    }
+                    listOf("Landroid/content/Context;", "Ljava/lang/String;") -> {
+                        val c = DexUtils.getArgReg(instr, 2)?.let { cfgStrings[i]?.get(it) }
+                        ComponentNameTarget(ownPkg, resolveClassName(ownPkg, c), isOwnPackageBound = true)
+                    }
+                    else -> null
+                }
+                if (target != null) {
+                    for (id in objIds) compNameTargets[id] = target
+                }
+                continue
+            }
+
+            if (dc != "Landroid/content/Intent;") continue
+            val intentIds = DexUtils.getArgReg(instr, 0)?.let { pre[it] } ?: continue
+            val taintedHere = incomingTaintedAt?.get(i)
+
+            when (mn) {
+                "<init>" -> {
+                    val params = ref.parameterTypes.map { it.toString() }
+                    when (params) {
+                        listOf("Ljava/lang/String;") -> {
+                            val aReg = DexUtils.getArgReg(instr, 1)
+                            val act = aReg?.let { cfgStrings[i]?.get(it) }
+                            val isTainted = aReg != null && taintedHere != null && aReg in taintedHere
+                            for (id in intentIds) {
+                                val acc = intentAccByObj.getOrPut(id) { OutgoingTargetAcc() }
+                                if (act != null) acc.actions.add(act)
+                                if (isTainted) acc.carriesIncomingData = true
+                            }
+                        }
+                        listOf("Ljava/lang/String;", "Landroid/net/Uri;") -> {
+                            val aReg = DexUtils.getArgReg(instr, 1)
+                            val uReg = DexUtils.getArgReg(instr, 2)
+                            val act = aReg?.let { cfgStrings[i]?.get(it) }
+                            val isTainted = taintedHere != null &&
+                                ((aReg != null && aReg in taintedHere) || (uReg != null && uReg in taintedHere))
+                            for (id in intentIds) {
+                                val acc = intentAccByObj.getOrPut(id) { OutgoingTargetAcc() }
+                                if (act != null) acc.actions.add(act)
+                                if (isTainted) acc.carriesIncomingData = true
+                            }
+                        }
+                        listOf("Landroid/content/Context;", "Ljava/lang/Class;") -> {
+                            val cls = DexUtils.getArgReg(instr, 2)?.let { cfgClasses[i]?.get(it) }
+                            for (id in intentIds) {
+                                val acc = intentAccByObj.getOrPut(id) { OutgoingTargetAcc() }
+                                acc.isOwnPackageBound = true
+                                if (ownPkg != null) acc.targetPackages.add(ownPkg)
+                                if (cls != null) acc.targetComponents.add(smaliToJava(cls))
+                            }
+                        }
+                        listOf("Ljava/lang/String;", "Landroid/net/Uri;", "Landroid/content/Context;", "Ljava/lang/Class;") -> {
+                            val act = DexUtils.getArgReg(instr, 1)?.let { cfgStrings[i]?.get(it) }
+                            val uReg = DexUtils.getArgReg(instr, 2)
+                            val cls = DexUtils.getArgReg(instr, 4)?.let { cfgClasses[i]?.get(it) }
+                            val isTainted = uReg != null && taintedHere != null && uReg in taintedHere
+                            for (id in intentIds) {
+                                val acc = intentAccByObj.getOrPut(id) { OutgoingTargetAcc() }
+                                acc.isOwnPackageBound = true
+                                if (ownPkg != null) acc.targetPackages.add(ownPkg)
+                                if (act != null) acc.actions.add(act)
+                                if (cls != null) acc.targetComponents.add(smaliToJava(cls))
+                                if (isTainted) acc.carriesIncomingData = true
+                            }
+                        }
+                    }
+                }
+                "setAction" -> {
+                    val aReg = DexUtils.getArgReg(instr, 1)
+                    val act = aReg?.let { cfgStrings[i]?.get(it) }
+                    val isTainted = aReg != null && taintedHere != null && aReg in taintedHere
+                    for (id in intentIds) {
+                        val acc = intentAccByObj.getOrPut(id) { OutgoingTargetAcc() }
+                        if (act != null) acc.actions.add(act)
+                        if (isTainted) acc.carriesIncomingData = true
+                    }
+                }
+                "setPackage" -> {
+                    val pReg = DexUtils.getArgReg(instr, 1)
+                    val isOwn = pReg != null && isOwnPackageReg(instructions, cfg, i, pReg)
+                    val pkg = pReg?.let { cfgStrings[i]?.get(it) } ?: if (isOwn) ownPkg else null
+                    if (isOwn || !pkg.isNullOrEmpty()) {
+                        for (id in intentIds) {
+                            val acc = intentAccByObj.getOrPut(id) { OutgoingTargetAcc() }
+                            if (isOwn || (ownPkg != null && pkg == ownPkg)) acc.isOwnPackageBound = true
+                            if (!pkg.isNullOrEmpty()) acc.targetPackages.add(pkg)
+                        }
+                    }
+                }
+                "setClass" -> {
+                    val cls = DexUtils.getArgReg(instr, 2)?.let { cfgClasses[i]?.get(it) }
+                    for (id in intentIds) {
+                        val acc = intentAccByObj.getOrPut(id) { OutgoingTargetAcc() }
+                        acc.isOwnPackageBound = true
+                        if (ownPkg != null) acc.targetPackages.add(ownPkg)
+                        if (cls != null) acc.targetComponents.add(smaliToJava(cls))
+                    }
+                }
+                "setClassName" -> {
+                    val params = ref.parameterTypes.map { it.toString() }
+                    if (params == listOf("Ljava/lang/String;", "Ljava/lang/String;")) {
+                        val pReg = DexUtils.getArgReg(instr, 1)
+                        val isOwn = pReg != null && isOwnPackageReg(instructions, cfg, i, pReg)
+                        val pkg = pReg?.let { cfgStrings[i]?.get(it) } ?: if (isOwn) ownPkg else null
+                        val cls = DexUtils.getArgReg(instr, 2)?.let { cfgStrings[i]?.get(it) }
+                        val resolved = resolveClassName(pkg, cls)
+                        for (id in intentIds) {
+                            val acc = intentAccByObj.getOrPut(id) { OutgoingTargetAcc() }
+                            if (isOwn || (ownPkg != null && pkg == ownPkg)) {
+                                acc.isOwnPackageBound = true
+                            } else if (!pkg.isNullOrEmpty()) {
+                                acc.isOwnPackageBound = false
+                            }
+                            if (!pkg.isNullOrEmpty()) acc.targetPackages.add(pkg)
+                            if (!resolved.isNullOrEmpty()) acc.targetComponents.add(resolved)
+                        }
+                    } else if (params == listOf("Landroid/content/Context;", "Ljava/lang/String;")) {
+                        val cls = DexUtils.getArgReg(instr, 2)?.let { cfgStrings[i]?.get(it) }
+                        val resolved = resolveClassName(ownPkg, cls)
+                        for (id in intentIds) {
+                            val acc = intentAccByObj.getOrPut(id) { OutgoingTargetAcc() }
+                            acc.isOwnPackageBound = true
+                            if (ownPkg != null) acc.targetPackages.add(ownPkg)
+                            if (!resolved.isNullOrEmpty()) acc.targetComponents.add(resolved)
+                        }
+                    }
+                }
+                "setComponent" -> {
+                    val cnIds = DexUtils.getArgReg(instr, 1)?.let { pre[it] }.orEmpty()
+                    for (cnId in cnIds) {
+                        val target = compNameTargets[cnId] ?: continue
+                        for (id in intentIds) {
+                            val acc = intentAccByObj.getOrPut(id) { OutgoingTargetAcc() }
+                            if (target.isOwnPackageBound) {
+                                acc.isOwnPackageBound = true
+                            } else if (!target.targetPackage.isNullOrEmpty()) {
+                                acc.isOwnPackageBound = false
+                            }
+                            if (!target.targetPackage.isNullOrEmpty()) acc.targetPackages.add(target.targetPackage)
+                            if (!target.targetComponent.isNullOrEmpty()) acc.targetComponents.add(target.targetComponent)
+                        }
+                    }
+                }
+                "putExtra", "putExtras", "setData", "setDataAndType" -> {
+                    if (taintedHere != null && hasAnyTaintedArg(instr, taintedHere, startPos = 1)) {
+                        for (id in intentIds) {
+                            intentAccByObj.getOrPut(id) { OutgoingTargetAcc() }.carriesIncomingData = true
+                        }
+                    }
+                }
+            }
+        }
+
+        // Emit cross-app / implicit OutgoingIntentInfo strictly at actual launch / send calls
+        for ((i, instr) in instructions.withIndex()) {
+            val pre = regObjectsAt[i] ?: continue
+            val ref = (instr as? ReferenceInstruction)?.reference as? MethodReference ?: continue
+            if (ref.name !in LAUNCH_METHODS) continue
+
+            val isStatic = instr.opcode == Opcode.INVOKE_STATIC || instr.opcode == Opcode.INVOKE_STATIC_RANGE
+            val intentParamIdx = ref.parameterTypes.indexOfFirst { it.toString() == "Landroid/content/Intent;" }
+            if (intentParamIdx < 0) continue
+            val wordPos = DexUtils.paramIndexToWordPos(ref.parameterTypes, isStatic, intentParamIdx)
+            val intentReg = DexUtils.getArgReg(instr, wordPos) ?: continue
+            val intentIds = pre[intentReg] ?: continue
+
+            for (id in intentIds) {
+                val acc = intentAccByObj[id] ?: continue
+                if (acc.targetPackages.isEmpty() && acc.targetComponents.isEmpty() && acc.actions.isEmpty()) continue
+                // Skip strictly intra-app Context/getPackageName()-bound Intents
+                if (acc.isOwnPackageBound && acc.targetPackages.all { ownPkg == null || it == ownPkg }) continue
+
+                val pkgs = acc.targetPackages.ifEmpty { setOf<String?>(null) }
+                val comps = acc.targetComponents.ifEmpty { setOf<String?>(null) }
+                val acts = acc.actions.ifEmpty { setOf<String?>(null) }
+                for (p in pkgs) {
+                    if (ownPkg != null && p == ownPkg) continue
+                    for (c in comps) {
+                        for (a in acts) {
+                            if (p == null && c == null && a == null) continue
+                            val key = "$classType|$methodName|${ref.name}|${p.orEmpty()}|${c.orEmpty()}|${a.orEmpty()}|${acc.carriesIncomingData}"
+                            if (!seenOutgoing.add(key)) continue
+                            outgoingIntents.add(
+                                OutgoingIntentInfo(
+                                    sourceClass = classType,
+                                    sourceMethod = methodName,
+                                    launchMethod = ref.name,
+                                    targetPackage = p,
+                                    targetComponent = c,
+                                    action = a,
+                                    carriesIncomingData = acc.carriesIncomingData
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun isOwnPackageReg(
+        instructions: List<Instruction>,
+        cfg: MethodCFG,
+        callIndex: Int,
+        reg: Int
+    ): Boolean {
+        val defs = cfg.findReachingDefs(callIndex, reg)
+        if (defs.isEmpty()) return false
+        return defs.all { defIdx ->
+            val defIns = instructions[defIdx]
+            if (defIns.opcode != Opcode.MOVE_RESULT_OBJECT) return@all false
+            val prevRef = (instructions.getOrNull(defIdx - 1) as? ReferenceInstruction)
+                ?.reference as? MethodReference ?: return@all false
+            prevRef.name == "getPackageName" &&
+                prevRef.parameterTypes.isEmpty() &&
+                isContextClass(prevRef.definingClass)
+        }
+    }
+
+    private fun isContextClass(className: String): Boolean {
+        if (className in KNOWN_CONTEXT_CLASSES) return true
+        var current: String? = className
+        val visited = mutableSetOf<String>()
+        while (current != null && visited.add(current)) {
+            if (current in KNOWN_CONTEXT_CLASSES) return true
+            current = classHierarchy[current]
         }
         return false
     }
 
-    private fun mergeTaint(
-        taintedAt: Array<MutableSet<Int>?>,
-        worklist: ArrayDeque<Int>,
-        inWorklist: BooleanArray,
-        targetIdx: Int,
-        incoming: Set<Int>
-    ) {
-        if (targetIdx !in taintedAt.indices) return
-        val existing = taintedAt[targetIdx]
-        if (existing == null) {
-            taintedAt[targetIdx] = incoming.toMutableSet()
-            if (!inWorklist[targetIdx]) {
-                worklist.add(targetIdx)
-                inWorklist[targetIdx] = true
-            }
-        } else if (existing.addAll(incoming)) {
-            if (!inWorklist[targetIdx]) {
-                worklist.add(targetIdx)
-                inWorklist[targetIdx] = true
+    private fun computeSimpleIncomingTaint(
+        instructions: List<Instruction>,
+        cfg: MethodCFG
+    ): Array<Set<Int>?> {
+        val taintedAt = arrayOfNulls<MutableSet<Int>>(instructions.size)
+        val worklist = ArrayDeque<Int>()
+        val inWorklist = BooleanArray(instructions.size)
+
+        for ((i, ins) in instructions.withIndex()) {
+            val ref = (ins as? ReferenceInstruction)?.reference as? MethodReference ?: continue
+            if (ref.definingClass == "Landroid/content/Intent;" &&
+                (ref.name in INTENT_DATA_SOURCES || ref.name == "getExtras" || ref.name == "getParcelableExtra")
+            ) {
+                val res = ForwardValueScanner.getMoveResultRegister(instructions, i) ?: continue
+                if (i + 2 < instructions.size) {
+                    mergeTaint(taintedAt, worklist, inWorklist, i + 2, setOf(res))
+                }
             }
         }
+
+        while (worklist.isNotEmpty()) {
+            val idx = worklist.removeFirst()
+            inWorklist[idx] = false
+            val pre = taintedAt[idx] ?: continue
+            if (pre.isEmpty()) continue
+            val ins = instructions[idx]
+            val op = ins.opcode
+            val post = pre.toMutableSet()
+
+            if (DexUtils.isMoveObject(op) && ins is TwoRegisterInstruction) {
+                if (ins.registerB in pre) post.add(ins.registerA) else post.remove(ins.registerA)
+            } else if (!DexUtils.isMoveObject(op) && DexUtils.writesNewValue(op) && ins is OneRegisterInstruction) {
+                post.remove(ins.registerA)
+                if (op.setsWideRegister()) post.remove(ins.registerA + 1)
+            }
+            if (post.isEmpty()) continue
+            for (s in cfg.successors[idx]) {
+                mergeTaint(taintedAt, worklist, inWorklist, s, post)
+            }
+        }
+
+        return Array(instructions.size) { idx -> taintedAt[idx] }
     }
+
+    // ==================== PendingIntent Mutability ====================
 
     private data class LocalIntentExplicitness(
         val regObjectsAt: Array<Map<Int, Set<Int>>?>,
@@ -506,11 +1316,6 @@ class SecurityPatternDetector(
         val explicitIntentIds: Set<Int>
     )
 
-    /**
-     * Track locally-allocated `Intent` objects (`new-instance Landroid/content/Intent;`) via CFG
-     * object IDs and determine which ones are made explicit (`Intent(ctx, Cls)`, `setClass`,
-     * `setClassName`, `setComponent`, `setPackage`, or `Intent(explicitIntent)` copy).
-     */
     private fun analyzeLocalIntentExplicitness(
         instructions: List<Instruction>,
         cfg: MethodCFG
@@ -538,7 +1343,7 @@ class SecurityPatternDetector(
         }
 
         val explicitIds = mutableSetOf<Int>()
-        val copyEdges = mutableMapOf<Int, MutableSet<Int>>() // srcId -> dstIds
+        val copyEdges = mutableMapOf<Int, MutableSet<Int>>()
 
         for ((i, instr) in instructions.withIndex()) {
             val pre = regObjectsAt[i] ?: continue
@@ -555,8 +1360,6 @@ class SecurityPatternDetector(
                             val srcIds = DexUtils.getArgReg(instr, 1)?.let { pre[it] }
                             if (!srcIds.isNullOrEmpty()) {
                                 for (src in srcIds) {
-                                    // If source Intent was not locally allocated (came from param/field/call),
-                                    // conservatively treat the copy as explicit to avoid false positives
                                     if (src !in localIntentIds) {
                                         explicitIds.addAll(intentIds)
                                     } else {
@@ -575,7 +1378,6 @@ class SecurityPatternDetector(
             }
         }
 
-        // Propagate explicitness across Intent(Intent) copy edges
         if (copyEdges.isNotEmpty() && explicitIds.isNotEmpty()) {
             val queue = ArrayDeque(explicitIds)
             while (queue.isNotEmpty()) {
@@ -614,8 +1416,6 @@ class SecurityPatternDetector(
         val isImmutable = (flags and FLAG_IMMUTABLE) != 0
         if (isImmutable && !isExplicitlyMutable) return
 
-        // Only flag when every object ID reaching the Intent argument is a locally-allocated
-        // implicit Intent (none marked explicit via setClass/setComponent/setPackage/Intent(ctx, Cls))
         val objIds = intentAnalysis.regObjectsAt[index]?.get(intentReg) ?: return
         if (objIds.isEmpty()) return
         val allLocalImplicit = objIds.all { id ->
@@ -645,6 +1445,40 @@ class SecurityPatternDetector(
         }
     }
 
+    // ==================== Helpers ====================
+
+    private fun hasAnyTaintedArg(instr: Instruction, tainted: Set<Int>, startPos: Int = 0): Boolean {
+        val count = DexUtils.getArgCount(instr)
+        for (pos in startPos until count) {
+            val reg = DexUtils.getArgReg(instr, pos) ?: break
+            if (reg in tainted) return true
+        }
+        return false
+    }
+
+    private fun mergeTaint(
+        taintedAt: Array<MutableSet<Int>?>,
+        worklist: ArrayDeque<Int>,
+        inWorklist: BooleanArray,
+        targetIdx: Int,
+        incoming: Set<Int>
+    ) {
+        if (targetIdx !in taintedAt.indices) return
+        val existing = taintedAt[targetIdx]
+        if (existing == null) {
+            taintedAt[targetIdx] = incoming.toMutableSet()
+            if (!inWorklist[targetIdx]) {
+                worklist.add(targetIdx)
+                inWorklist[targetIdx] = true
+            }
+        } else if (existing.addAll(incoming)) {
+            if (!inWorklist[targetIdx]) {
+                worklist.add(targetIdx)
+                inWorklist[targetIdx] = true
+            }
+        }
+    }
+
     private fun isContentProviderClass(className: String): Boolean {
         var current: String? = className
         val visited = mutableSetOf<String>()
@@ -657,6 +1491,25 @@ class SecurityPatternDetector(
         return false
     }
 
+    private fun isWebViewClass(className: String): Boolean {
+        if (className == "Landroid/webkit/WebView;") return true
+        var current: String? = className
+        val visited = mutableSetOf<String>()
+        while (current != null && visited.add(current)) {
+            if (current == "Landroid/webkit/WebView;") return true
+            current = classHierarchy[current]
+        }
+        return false
+    }
+
+    private fun smaliToJava(smali: String): String =
+        smali.removePrefix("L").removeSuffix(";").replace('/', '.')
+
+    private fun resolveClassName(pkg: String?, cls: String?): String? {
+        if (cls.isNullOrEmpty()) return null
+        return if (cls.startsWith(".") && !pkg.isNullOrEmpty()) "$pkg$cls" else cls
+    }
+
     companion object {
         private const val FLAG_MUTABLE = 0x02000000
         private const val FLAG_IMMUTABLE = 0x04000000
@@ -666,14 +1519,46 @@ class SecurityPatternDetector(
         )
 
         private val FILE_ACCESS_METHODS = setOf(
-            "setAllowFileAccess",
+            "setAllowFileAccess"
+        )
+
+        private val UNIVERSAL_FILE_ACCESS_METHODS = setOf(
             "setAllowFileAccessFromFileURLs",
             "setAllowUniversalAccessFromFileURLs"
         )
 
+        private val WEBVIEW_LOAD_METHODS = setOf(
+            "loadUrl", "loadData", "loadDataWithBaseURL", "postUrl", "evaluateJavascript"
+        )
+
+        private val INTENT_DATA_SOURCES = setOf(
+            "getData", "getDataString", "getStringExtra", "getCharSequenceExtra"
+        )
+
+        private val URI_TO_WEBVIEW_PROPAGATION = setOf(
+            "parse", "decode", "toString", "getQueryParameter", "getPath", "getFragment", "getSchemeSpecificPart"
+        )
+
+        private val URI_PATH_SOURCES = setOf(
+            "getLastPathSegment", "getPath", "getEncodedPath", "getPathSegments"
+        )
+
+        private val NIO_FILES_OPEN_METHODS = setOf(
+            "newInputStream", "newOutputStream", "newBufferedReader", "newBufferedWriter",
+            "readAllBytes", "readAllLines", "readString", "write", "writeString", "delete", "deleteIfExists"
+        )
+
+        private val FILE_META_SINKS = setOf(
+            "exists", "length", "listFiles", "isFile", "isDirectory"
+        )
+
+        private val INTENT_PINNING_METHODS = setOf(
+            "setComponent", "setClass", "setClassName", "setPackage"
+        )
+
         private val LAUNCH_METHODS = setOf(
             "startActivity", "startActivityForResult", "startActivities",
-            "startService", "startForegroundService",
+            "startService", "startForegroundService", "bindService",
             "sendBroadcast", "sendOrderedBroadcast", "sendStickyBroadcast"
         )
 
@@ -686,6 +1571,17 @@ class SecurityPatternDetector(
         private val STRING_PROPAGATION_METHODS = setOf(
             "concat", "trim", "strip", "substring", "replace", "replaceAll", "replaceFirst",
             "toLowerCase", "toUpperCase", "format", "valueOf"
+        )
+
+        private val KNOWN_CONTEXT_CLASSES = setOf(
+            "Landroid/content/Context;",
+            "Landroid/content/ContextWrapper;",
+            "Landroid/app/Application;",
+            "Landroid/app/Activity;",
+            "Landroid/app/Service;",
+            "Landroidx/activity/ComponentActivity;",
+            "Landroidx/fragment/app/FragmentActivity;",
+            "Landroidx/appcompat/app/AppCompatActivity;"
         )
     }
 }

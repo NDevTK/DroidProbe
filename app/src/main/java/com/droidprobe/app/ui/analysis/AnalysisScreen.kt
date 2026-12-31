@@ -213,11 +213,11 @@ fun AnalysisScreen(
                     }
 
                     uiState.dexAnalysis?.let { dex ->
-                        // Security Warnings — split per-app vs cross-app
+                        // Security Warnings — split per-app vs cross-app privilege-boundary findings
                         if (dex.securityWarnings.isNotEmpty()) {
                             val crossAppCategories = setOf(
-                                "CHAIN_INTENT_REDIRECT", "CROSS_APP_PROVIDER_ACCESS",
-                                "SHARED_SECRET"
+                                "CROSS_APP_REDIRECT_CHAIN",
+                                "CROSS_APP_PERMISSION_BYPASS"
                             )
                             val perAppWarnings = dex.securityWarnings.filter { it.category !in crossAppCategories }
                             val crossAppWarnings = dex.securityWarnings.filter { it.category in crossAppCategories }
@@ -250,7 +250,7 @@ fun AnalysisScreen(
                                 }
                             }
 
-                            // Cross-app warnings
+                            // Cross-app vulnerability chains
                             if (crossAppWarnings.isNotEmpty()) {
                                 val criticalCount = crossAppWarnings.count {
                                     it.severity == com.droidprobe.app.data.model.SecurityWarning.Severity.CRITICAL
@@ -259,7 +259,7 @@ fun AnalysisScreen(
                                     it.severity == com.droidprobe.app.data.model.SecurityWarning.Severity.HIGH
                                 }
                                 val label = buildString {
-                                    append("Cross-App Analysis")
+                                    append("Cross-App Vulnerabilities")
                                     val parts = mutableListOf<String>()
                                     if (criticalCount > 0) parts.add("$criticalCount critical")
                                     if (highCount > 0) parts.add("$highCount high")
@@ -274,6 +274,20 @@ fun AnalysisScreen(
                                         crossAppWarnings.forEach { warning ->
                                             SecurityWarningRow(warning)
                                         }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Cross-App IPC Graph (verified directional IPC links — separate from warnings)
+                        if (uiState.crossAppIpcLinks.isNotEmpty()) {
+                            SectionHeader(
+                                title = "Cross-App IPC Graph",
+                                count = uiState.crossAppIpcLinks.size
+                            ) {
+                                Column(modifier = Modifier.padding(horizontal = 16.dp)) {
+                                    uiState.crossAppIpcLinks.forEach { link ->
+                                        CrossAppIpcLinkRow(link)
                                     }
                                 }
                             }
@@ -950,6 +964,64 @@ private fun WebViewBridgeRow(bridge: com.droidprobe.app.data.model.WebViewBridge
                 color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
                 modifier = Modifier.padding(top = 1.dp),
                 maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
+@Composable
+private fun CrossAppIpcLinkRow(link: com.droidprobe.app.data.model.CrossAppIpcLink) {
+    val context = LocalContext.current
+    val badgeLabel = when (link.direction) {
+        "INBOUND_INTENT" -> "IN INTENT"
+        "OUTBOUND_INTENT" -> "OUT INTENT"
+        "INBOUND_PROVIDER" -> "IN PROVIDER"
+        "OUTBOUND_PROVIDER" -> "OUT PROVIDER"
+        else -> link.direction
+    }
+    val badgeColor = if (link.direction.startsWith("INBOUND")) {
+        MaterialTheme.colorScheme.tertiary
+    } else {
+        MaterialTheme.colorScheme.primary
+    }
+
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable { copyToClipboard(context, "Cross-App IPC Link", "${link.summary} — ${link.detail}") }
+            .padding(vertical = 3.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f),
+        shape = MaterialTheme.shapes.small
+    ) {
+        Column(modifier = Modifier.padding(8.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Surface(
+                    color = badgeColor.copy(alpha = 0.18f),
+                    shape = MaterialTheme.shapes.small
+                ) {
+                    Text(
+                        text = badgeLabel,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = badgeColor
+                    )
+                }
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = link.summary,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            Text(
+                text = "${link.detail} (${link.otherPackage})",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(top = 3.dp),
+                maxLines = 2,
                 overflow = TextOverflow.Ellipsis
             )
         }

@@ -75,6 +75,16 @@ class DexAnalyzer {
             BinaryManifestParser.ParseResult(emptyMap(), emptyMap())
         }
 
+        val effectiveManifest = manifestAnalysis.copy(
+            targetSdkVersion = if (manifestAnalysis.targetSdkVersion > 0) {
+                manifestAnalysis.targetSdkVersion
+            } else {
+                binaryManifest.targetSdkVersion
+            },
+            requestedPermissions = (manifestAnalysis.requestedPermissions + binaryManifest.requestedPermissions).distinct(),
+            customPermissionProtectionLevels = binaryManifest.permissionProtectionLevels + manifestAnalysis.customPermissionProtectionLevels
+        )
+
         // Ingest resource strings & manifest <meta-data> into StringConstantCollector
         if (arscData.namedStrings.isNotEmpty()) {
             stringCollector.ingestExternalStrings(
@@ -159,7 +169,7 @@ class DexAnalyzer {
         val urlExtractor = UrlExtractor(classIndex)
         val dynamicReceiverExtractor = DynamicReceiverExtractor(classHierarchy, classIndex)
         val webViewBridgeExtractor = WebViewBridgeExtractor(classHierarchy)
-        val securityDetector = SecurityPatternDetector(classHierarchy)
+        val securityDetector = SecurityPatternDetector(classHierarchy, effectiveManifest.packageName)
 
         // --- Pass 1.4: Structural fingerprinting of R8-obfuscated HTTP libraries & registerReceiver wrappers ---
         coroutineContext.ensureActive()
@@ -488,8 +498,38 @@ class DexAnalyzer {
         val fileProviderResults = fileProviderExtractor.getResults()
         val dynamicReceivers = dynamicReceiverExtractor.getResults()
         val webViewBridges = webViewBridgeExtractor.getResults()
+
+        // Resolve unprotected exported entry point for each verified outgoing IPC call
+        val unprotectedExportedBySmali = mutableMapOf<String, String>()
+        val unprotectedHelperToComp = mutableMapOf<String, String>()
+        for (comp in allExportedComponents) {
+            if (comp.permission != null) continue
+            val compSmali = "L${comp.name.replace('.', '/')};"
+            unprotectedExportedBySmali[compSmali] = comp.name
+            comp.targetActivity?.let { ta ->
+                unprotectedExportedBySmali.putIfAbsent("L${ta.replace('.', '/')};", comp.name)
+            }
+            for (helper in reachableHelpersByExported[comp.name].orEmpty()) {
+                unprotectedHelperToComp.putIfAbsent(helper, comp.name)
+            }
+        }
+        val outgoingIntents = securityDetector.getOutgoingIntents().map { out ->
+            val resolvedEntry = unprotectedExportedBySmali[out.sourceClass]
+                ?: run {
+                    var cur = out.sourceClass
+                    var found: String? = null
+                    while (cur.contains('$') && found == null) {
+                        cur = cur.substring(0, cur.lastIndexOf('$')) + ";"
+                        found = unprotectedExportedBySmali[cur]
+                    }
+                    found
+                }
+                ?: unprotectedHelperToComp[out.sourceClass]
+            if (resolvedEntry != null) out.copy(sourceExportedComponent = resolvedEntry) else out
+        }
+
         val partialDex = DexAnalysis(
-            packageName = manifestAnalysis.packageName,
+            packageName = effectiveManifest.packageName,
             contentProviderUris = enrichedProviderUris,
             deepLinks = deepLinks,
             intentExtras = extrasWithActions,
@@ -508,15 +548,20 @@ class DexAnalyzer {
             discoveredDataUris = intentExtractor.getDiscoveredDataUris(),
             discoveredDataMimeTypes = intentExtractor.getDiscoveredDataMimeTypes(),
             contentResolverQueries = callerQueries,
+            outgoingIntents = outgoingIntents,
             dynamicReceivers = dynamicReceivers,
             webViewBridges = webViewBridges
         )
 
         val securityWarnings = SecurityAnalyzer().analyze(
-            manifest = manifestAnalysis,
+            manifest = effectiveManifest,
             dex = partialDex,
             dexPatterns = securityDetector.getResults(),
-            helperToExportedComponent = helperToExportedComponent
+            helperToExportedComponent = helperToExportedComponent,
+            jsEnabledClasses = securityDetector.getJsEnabledClasses(),
+            fileAccessClasses = securityDetector.getFileAccessClasses(),
+            universalFileAccessClasses = securityDetector.getUniversalFileAccessClasses(),
+            classHierarchy = classHierarchy
         )
         DexDebugLog.log("[DexAnalyzer] Security analysis: ${securityWarnings.size} warnings")
 

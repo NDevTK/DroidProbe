@@ -49,7 +49,10 @@ class BinaryManifestParser {
         val allMetaData: List<Pair<String, String>> = emptyList(), // (metaName, resolvedValue)
         val providerFilePaths: List<ProviderFilePathsRef> = emptyList(),
         val shortcutXmlPaths: List<String> = emptyList(),
-        val shortcutIntents: List<ShortcutIntentInfo> = emptyList()
+        val shortcutIntents: List<ShortcutIntentInfo> = emptyList(),
+        val targetSdkVersion: Int = 0,
+        val requestedPermissions: List<String> = emptyList(),
+        val permissionProtectionLevels: Map<String, String> = emptyMap()
     )
 
     fun parseFromApk(apkPath: String, arscData: ArscParser.ArscData? = null): ParseResult {
@@ -69,6 +72,9 @@ class BinaryManifestParser {
         arscData: ArscParser.ArscData
     ): ParseResult {
         var packageName = ""
+        var targetSdkVersion = 0
+        val requestedPermissions = linkedSetOf<String>()
+        val permissionProtectionLevels = linkedMapOf<String, String>()
         val result = mutableMapOf<String, MutableList<RawIntentFilter>>()
         val aliasTargets = mutableMapOf<String, String>()
         val applicationMetaData = mutableMapOf<String, String>()
@@ -90,12 +96,41 @@ class BinaryManifestParser {
             return arscData.resolveReference(raw)
         }
 
+        fun parseIntAttr(raw: String?): Int? {
+            if (raw == null) return null
+            return if (raw.startsWith("0x", ignoreCase = true)) {
+                raw.substring(2).toIntOrNull(16)
+            } else {
+                raw.toIntOrNull()
+            }
+        }
+
         for (event in events) {
             when (event) {
                 is AxmlParser.XmlEvent.StartElement -> {
                     when (event.name) {
                         "manifest" -> {
                             packageName = event.attributes["package"] ?: ""
+                        }
+                        "uses-sdk" -> {
+                            parseIntAttr(event.attributes["targetSdkVersion"])?.let { targetSdkVersion = it }
+                        }
+                        "uses-permission", "uses-permission-sdk-23" -> {
+                            resolveAttr(event.attributes["name"])?.takeIf { it.isNotEmpty() }?.let {
+                                requestedPermissions.add(it)
+                            }
+                        }
+                        "permission" -> {
+                            val permName = resolveAttr(event.attributes["name"])
+                            if (!permName.isNullOrEmpty()) {
+                                val rawLevel = event.attributes["protectionLevel"]
+                                val intLevel = parseIntAttr(rawLevel)
+                                permissionProtectionLevels[permName] = if (intLevel != null) {
+                                    decodeProtectionLevel(intLevel)
+                                } else {
+                                    rawLevel?.lowercase() ?: "normal"
+                                }
+                            }
                         }
                         "application" -> inApplication = true
                         in componentTags -> {
@@ -222,8 +257,23 @@ class BinaryManifestParser {
             applicationMetaData = applicationMetaData,
             allMetaData = allMetaData,
             providerFilePaths = providerFilePaths,
-            shortcutXmlPaths = shortcutXmlPaths.toList()
+            shortcutXmlPaths = shortcutXmlPaths.toList(),
+            targetSdkVersion = targetSdkVersion,
+            requestedPermissions = requestedPermissions.toList(),
+            permissionProtectionLevels = permissionProtectionLevels
         )
+    }
+
+    private fun decodeProtectionLevel(level: Int): String {
+        val base = when (level and 0x0f) {
+            0 -> "normal"
+            1 -> "dangerous"
+            2 -> "signature"
+            3 -> "signatureOrSystem"
+            4 -> "internal"
+            else -> "unknown"
+        }
+        return if ((level and 0x10) != 0) "$base|privileged" else base
     }
 
     private fun parseShortcutXmls(

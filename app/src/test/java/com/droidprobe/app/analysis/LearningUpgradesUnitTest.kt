@@ -690,7 +690,53 @@ class LearningUpgradesUnitTest {
     }
 
     @Test
-    fun `SecurityPatternDetector distinguishes real path traversal from numeric ID parsing`() {
+    fun `SecurityPatternDetector kills Intent redirection when destination is pinned and ignores non-Intent Bundles`() {
+        val getParcelable = ImmutableMethodReference(
+            "Landroid/content/Intent;", "getParcelableExtra",
+            listOf("Ljava/lang/String;"), "Landroid/os/Parcelable;"
+        )
+        val setPackage = ImmutableMethodReference(
+            "Landroid/content/Intent;", "setPackage",
+            listOf("Ljava/lang/String;"), "Landroid/content/Intent;"
+        )
+        val bundleGetParcelable = ImmutableMethodReference(
+            "Landroid/os/Bundle;", "getParcelable",
+            listOf("Ljava/lang/String;"), "Landroid/os/Parcelable;"
+        )
+        val startActivity = ImmutableMethodReference(
+            "Landroid/app/Activity;", "startActivity",
+            listOf("Landroid/content/Intent;"), "V"
+        )
+
+        // 1. Pinned via setPackage("com.example.app") -> SAFE
+        val pinned = listOf(
+            ImmutableInstruction21c(Opcode.CONST_STRING, 2, ImmutableStringReference("next_intent")),
+            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 2, 1, 2, 0, 0, 0, getParcelable),
+            ImmutableInstruction11x(Opcode.MOVE_RESULT_OBJECT, 3),
+            ImmutableInstruction21c(Opcode.CHECK_CAST, 3, ImmutableTypeReference("Landroid/content/Intent;")),
+            ImmutableInstruction21c(Opcode.CONST_STRING, 4, ImmutableStringReference("com.example.app")),
+            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 2, 3, 4, 0, 0, 0, setPackage),
+            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 2, 0, 3, 0, 0, 0, startActivity),
+            ImmutableInstruction10x(Opcode.RETURN_VOID)
+        )
+        // 2. savedInstanceState.getParcelable(...) (not from Intent.getExtras()) -> SAFE
+        val fromSavedState = listOf(
+            ImmutableInstruction21c(Opcode.CONST_STRING, 2, ImmutableStringReference("saved_intent")),
+            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 2, 5, 2, 0, 0, 0, bundleGetParcelable),
+            ImmutableInstruction11x(Opcode.MOVE_RESULT_OBJECT, 3),
+            ImmutableInstruction21c(Opcode.CHECK_CAST, 3, ImmutableTypeReference("Landroid/content/Intent;")),
+            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 2, 0, 3, 0, 0, 0, startActivity),
+            ImmutableInstruction10x(Opcode.RETURN_VOID)
+        )
+
+        val detector = SecurityPatternDetector(emptyMap())
+        detector.processMethod("Lcom/example/SafeAct;", "pinned", pinned, isProvider = false)
+        detector.processMethod("Lcom/example/SafeAct;", "savedState", fromSavedState, isProvider = false)
+        assertThat(detector.getResults()).isEmpty()
+    }
+
+    @Test
+    fun `SecurityPatternDetector enforces two-stage Path Traversal with canonical-path sanitization kill`() {
         val getLastSegment = ImmutableMethodReference(
             "Landroid/net/Uri;", "getLastPathSegment", emptyList(), "Ljava/lang/String;"
         )
@@ -700,20 +746,50 @@ class LearningUpgradesUnitTest {
         val fileInit = ImmutableMethodReference(
             "Ljava/io/File;", "<init>", listOf("Ljava/io/File;", "Ljava/lang/String;"), "V"
         )
+        val getCanonPath = ImmutableMethodReference(
+            "Ljava/io/File;", "getCanonicalPath", emptyList(), "Ljava/lang/String;"
+        )
+        val strStartsWith = ImmutableMethodReference(
+            "Ljava/lang/String;", "startsWith", listOf("Ljava/lang/String;"), "Z"
+        )
+        val pfdOpen = ImmutableMethodReference(
+            "Landroid/os/ParcelFileDescriptor;", "open",
+            listOf("Ljava/io/File;", "I"), "Landroid/os/ParcelFileDescriptor;"
+        )
 
-        // Positive case: Uri.getLastPathSegment() -> File(dir, segment)
+        // 1. Vulnerable: Uri.getLastPathSegment() -> File(dir, seg) -> ParcelFileDescriptor.open(file, mode)
         val vulnerable = listOf(
             ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 1, 1, 0, 0, 0, 0, getLastSegment),
             ImmutableInstruction11x(Opcode.MOVE_RESULT_OBJECT, 2),
             ImmutableInstruction21c(Opcode.NEW_INSTANCE, 3, ImmutableTypeReference("Ljava/io/File;")),
             ImmutableInstruction35c(Opcode.INVOKE_DIRECT, 3, 3, 0, 2, 0, 0, fileInit),
+            ImmutableInstruction11n(Opcode.CONST_4, 4, 0),
+            ImmutableInstruction35c(Opcode.INVOKE_STATIC, 2, 3, 4, 0, 0, 0, pfdOpen),
             ImmutableInstruction10x(Opcode.RETURN_VOID)
         )
         val vulnDetector = SecurityPatternDetector(emptyMap())
         vulnDetector.processMethod("Lcom/example/VulnProvider;", "openFile", vulnerable, isProvider = true)
-        assertThat(vulnDetector.getResults().map { it.category }).containsExactly("PATH_TRAVERSAL")
+        assertThat(vulnDetector.getResults().map { it.category }).containsExactly("PATH_TRAVERSAL_OPEN")
 
-        // Negative case: Uri.getLastPathSegment() -> Long.parseLong(seg), and separate static File(dir, "db.sqlite")
+        // 2. Sanitized (Termux pattern): File(dir, seg) -> file.getCanonicalPath().startsWith("/safe") -> ParcelFileDescriptor.open(file, mode) -> SAFE
+        val canonicalized = listOf(
+            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 1, 1, 0, 0, 0, 0, getLastSegment),
+            ImmutableInstruction11x(Opcode.MOVE_RESULT_OBJECT, 2),
+            ImmutableInstruction21c(Opcode.NEW_INSTANCE, 3, ImmutableTypeReference("Ljava/io/File;")),
+            ImmutableInstruction35c(Opcode.INVOKE_DIRECT, 3, 3, 0, 2, 0, 0, fileInit),
+            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 1, 3, 0, 0, 0, 0, getCanonPath),
+            ImmutableInstruction11x(Opcode.MOVE_RESULT_OBJECT, 5),
+            ImmutableInstruction21c(Opcode.CONST_STRING, 6, ImmutableStringReference("/safe/root")),
+            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 2, 5, 6, 0, 0, 0, strStartsWith),
+            ImmutableInstruction11n(Opcode.CONST_4, 4, 0),
+            ImmutableInstruction35c(Opcode.INVOKE_STATIC, 2, 3, 4, 0, 0, 0, pfdOpen),
+            ImmutableInstruction10x(Opcode.RETURN_VOID)
+        )
+        val canonDetector = SecurityPatternDetector(emptyMap())
+        canonDetector.processMethod("Lcom/example/CanonProvider;", "openFile", canonicalized, isProvider = true)
+        assertThat(canonDetector.getResults()).isEmpty()
+
+        // 3. Safe numeric parse + static File -> SAFE
         val safe = listOf(
             ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 1, 1, 0, 0, 0, 0, getLastSegment),
             ImmutableInstruction11x(Opcode.MOVE_RESULT_OBJECT, 2),
@@ -721,6 +797,8 @@ class LearningUpgradesUnitTest {
             ImmutableInstruction21c(Opcode.CONST_STRING, 4, ImmutableStringReference("db.sqlite")),
             ImmutableInstruction21c(Opcode.NEW_INSTANCE, 3, ImmutableTypeReference("Ljava/io/File;")),
             ImmutableInstruction35c(Opcode.INVOKE_DIRECT, 3, 3, 0, 4, 0, 0, fileInit),
+            ImmutableInstruction11n(Opcode.CONST_4, 5, 0),
+            ImmutableInstruction35c(Opcode.INVOKE_STATIC, 2, 3, 5, 0, 0, 0, pfdOpen),
             ImmutableInstruction10x(Opcode.RETURN_VOID)
         )
         val safeDetector = SecurityPatternDetector(emptyMap())
@@ -728,15 +806,55 @@ class LearningUpgradesUnitTest {
         assertThat(safeDetector.getResults()).isEmpty()
     }
 
+    @Test
+    fun `SecurityPatternDetector detects WebView URL injection and suppresses host-allowlisted flows`() {
+        val getData = ImmutableMethodReference("Landroid/content/Intent;", "getData", emptyList(), "Landroid/net/Uri;")
+        val uriToString = ImmutableMethodReference("Landroid/net/Uri;", "toString", emptyList(), "Ljava/lang/String;")
+        val uriGetHost = ImmutableMethodReference("Landroid/net/Uri;", "getHost", emptyList(), "Ljava/lang/String;")
+        val strEquals = ImmutableMethodReference("Ljava/lang/String;", "equals", listOf("Ljava/lang/Object;"), "Z")
+        val loadUrl = ImmutableMethodReference("Landroid/webkit/WebView;", "loadUrl", listOf("Ljava/lang/String;"), "V")
+
+        // 1. Unvalidated Intent.getData().toString() -> WebView.loadUrl() -> WEBVIEW_URL_INJECTION
+        val unvalidated = listOf(
+            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 1, 1, 0, 0, 0, 0, getData),
+            ImmutableInstruction11x(Opcode.MOVE_RESULT_OBJECT, 2),
+            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 1, 2, 0, 0, 0, 0, uriToString),
+            ImmutableInstruction11x(Opcode.MOVE_RESULT_OBJECT, 3),
+            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 2, 0, 3, 0, 0, 0, loadUrl),
+            ImmutableInstruction10x(Opcode.RETURN_VOID)
+        )
+        val vulnDetector = SecurityPatternDetector(emptyMap())
+        vulnDetector.processMethod("Lcom/example/WebAct;", "onCreate", unvalidated, isProvider = false)
+        assertThat(vulnDetector.getResults().map { it.category }).containsExactly("WEBVIEW_URL_INJECTION")
+
+        // 2. Host-allowlisted: uri.getHost().equals("trusted.example.com") -> SAFE
+        val allowlisted = listOf(
+            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 1, 1, 0, 0, 0, 0, getData),
+            ImmutableInstruction11x(Opcode.MOVE_RESULT_OBJECT, 2),
+            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 1, 2, 0, 0, 0, 0, uriGetHost),
+            ImmutableInstruction11x(Opcode.MOVE_RESULT_OBJECT, 4),
+            ImmutableInstruction21c(Opcode.CONST_STRING, 5, ImmutableStringReference("trusted.example.com")),
+            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 2, 4, 5, 0, 0, 0, strEquals),
+            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 1, 2, 0, 0, 0, 0, uriToString),
+            ImmutableInstruction11x(Opcode.MOVE_RESULT_OBJECT, 3),
+            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 2, 0, 3, 0, 0, 0, loadUrl),
+            ImmutableInstruction10x(Opcode.RETURN_VOID)
+        )
+        val safeDetector = SecurityPatternDetector(emptyMap())
+        safeDetector.processMethod("Lcom/example/SafeWebAct;", "onCreate", allowlisted, isProvider = false)
+        assertThat(safeDetector.getResults()).isEmpty()
+    }
+
     // ==================== SecurityAnalyzer ====================
 
     @Test
-    fun `SecurityAnalyzer reports PERMISSION_ESCALATION in single-app analyze and handles multi-authority providers`() {
+    fun `SecurityAnalyzer gates reachability, flags high-risk FileProvider and providers, and detects verified cross-app bypass`() {
         val manifest = ManifestAnalysis(
             packageName = "com.example.app",
             activities = listOf(
                 ExportedComponent("com.example.app.PublicActivity", isExported = true, permission = null, intentFilters = emptyList()),
-                ExportedComponent("com.example.app.PrivateActivity", isExported = false, permission = "com.example.PERM_ADMIN", intentFilters = emptyList())
+                ExportedComponent("com.example.app.InternalActivity", isExported = false, permission = null, intentFilters = emptyList()),
+                ExportedComponent("com.example.app.AdminActivity", isExported = true, permission = "com.example.PERM_ADMIN", intentFilters = emptyList())
             ),
             services = emptyList(),
             receivers = emptyList(),
@@ -750,51 +868,92 @@ class LearningUpgradesUnitTest {
                     writePermission = null,
                     grantUriPermissions = true,
                     pathPermissions = emptyList()
+                ),
+                ProviderComponent(
+                    name = "com.example.app.NormalFileProvider",
+                    authority = "com.example.fp",
+                    isExported = false,
+                    permission = null,
+                    readPermission = null,
+                    writePermission = null,
+                    grantUriPermissions = true,
+                    pathPermissions = emptyList()
                 )
             ),
-            customPermissions = emptyList()
+            customPermissions = listOf("com.example.PERM_ADMIN"),
+            customPermissionProtectionLevels = mapOf("com.example.PERM_ADMIN" to "signature")
         )
         val dex = DexAnalysis(
             packageName = "com.example.app",
             contentProviderUris = emptyList(),
-            intentExtras = listOf(
-                IntentInfo(
-                    extraKey = "target",
-                    extraType = "String",
-                    associatedAction = null,
-                    associatedComponent = "com.example.app.PrivateActivity",
-                    sourceClass = "Lcom/example/app/PublicActivity;",
-                    sourceMethod = "onCreate"
-                )
-            ),
+            intentExtras = emptyList(),
             fileProviderPaths = listOf(
-                FileProviderInfo(
-                    authority = "com.example.auth2",
-                    pathType = "root-path",
-                    path = "/",
-                    name = "all"
-                )
+                // Exported FileProvider + root-path -> CRITICAL EXPORTED_FILE_PROVIDER + MEDIUM FILE_PROVIDER_ROOT_PATH
+                FileProviderInfo("com.example.auth2", "root-path", "/", "all"),
+                // Normal non-exported FileProvider cache-path -> MUST NOT WARN
+                FileProviderInfo("com.example.fp", "cache-path", ".", "cache")
             ),
-            rawContentUriStrings = emptyList()
+            rawContentUriStrings = emptyList(),
+            webViewBridges = listOf(
+                WebViewBridgeInfo("nativeBridge", "Lapp/Bridge;", listOf("exec(String)"), "Lcom/example/app/PublicActivity;", "onCreate")
+            )
         )
 
-        val singleAppWarnings = SecurityAnalyzer().analyze(manifest, dex, dexPatterns = emptyList())
-        assertThat(singleAppWarnings.any { it.category == "PERMISSION_ESCALATION" }).isTrue()
-        assertThat(singleAppWarnings.any {
-            it.category == "BROAD_FILE_PROVIDER" &&
-                it.componentName == "com.example.app.MultiAuthProvider" &&
-                it.description.contains("com.example.auth2")
-        }).isTrue()
+        val patterns = listOf(
+            // Non-exported InternalActivity INTENT_REDIRECTION -> MUST BE SUPPRESSED (like PhoenixService)
+            SecurityPatternDetector.DetectedPattern("INTENT_REDIRECTION", "getParcelableExtra -> startActivity", "Lcom/example/app/InternalActivity;", "onCreate"),
+            // Exported PublicActivity WEBVIEW_URL_INJECTION with @JavascriptInterface bridge -> CRITICAL
+            SecurityPatternDetector.DetectedPattern("WEBVIEW_URL_INJECTION", "Intent data -> WebView.loadUrl()", "Lcom/example/app/PublicActivity;", "onCreate")
+        )
 
+        val singleAppWarnings = SecurityAnalyzer().analyze(
+            manifest = manifest,
+            dex = dex,
+            dexPatterns = patterns,
+            jsEnabledClasses = setOf("Lcom/example/app/PublicActivity;")
+        )
+        val categories = singleAppWarnings.map { "${it.severity}:${it.category}" }
+        assertThat(categories).containsExactly(
+            "CRITICAL:EXPORTED_FILE_PROVIDER",
+            "CRITICAL:WEBVIEW_URL_INJECTION",
+            "HIGH:UNPROTECTED_PROVIDER",
+            "MEDIUM:FILE_PROVIDER_ROOT_PATH"
+        )
+
+        // Cross-app: external app holds signature PERM_ADMIN and exposes unprotected EntryActivity calling AdminActivity
         val other = CrossAppSummary(
             packageName = "com.other.app",
             appName = "OtherApp",
-            rawContentUriStrings = listOf("content://com.example.auth2/secret")
+            requestedPermissions = listOf("com.example.PERM_ADMIN"),
+            outgoingIntents = listOf(
+                com.droidprobe.app.data.model.CrossAppOutgoingIntent(
+                    sourceClass = "Lcom/other/app/EntryActivity;",
+                    sourceExportedComponent = "com.other.app.EntryActivity",
+                    launchMethod = "startActivity",
+                    targetPackage = "com.example.app",
+                    targetComponent = "com.example.app.AdminActivity",
+                    carriesIncomingData = true
+                )
+            ),
+            providerAccesses = listOf(
+                com.droidprobe.app.data.model.CrossAppProviderAccess(
+                    authority = "com.example.auth2",
+                    operation = "query",
+                    sourceClass = "Lcom/other/app/Reader;"
+                )
+            )
         )
-        val crossWarnings = SecurityAnalyzer().analyzeCrossApp(manifest, dex, listOf(other))
-        assertThat(crossWarnings.any {
-            it.category == "CROSS_APP_PROVIDER_ACCESS" && it.evidence?.contains("com.example.auth2") == true
-        }).isTrue()
+        val crossResult = SecurityAnalyzer().analyzeCrossApp(manifest, dex, listOf(other))
+        assertThat(crossResult.warnings.map { "${it.severity}:${it.category}" })
+            .containsExactly("CRITICAL:CROSS_APP_PERMISSION_BYPASS")
+        assertThat(crossResult.ipcLinks.map { it.direction })
+            .containsExactly("INBOUND_INTENT", "INBOUND_PROVIDER")
+
+        // Negative cross-app: external app WITHOUT PERM_ADMIN must NOT trigger CROSS_APP_PERMISSION_BYPASS
+        val unprivilegedOther = other.copy(requestedPermissions = emptyList())
+        val noBypassResult = SecurityAnalyzer().analyzeCrossApp(manifest, dex, listOf(unprivilegedOther))
+        assertThat(noBypassResult.warnings).isEmpty()
+        assertThat(noBypassResult.ipcLinks).hasSize(2)
     }
 
     // ==================== FileProviderViewModel ====================
@@ -1306,6 +1465,7 @@ class LearningUpgradesUnitTest {
             "Ljava/lang/String;"
         )
         val fileInit = ImmutableMethodReference("Ljava/io/File;", "<init>", listOf("Ljava/lang/String;"), "V")
+        val fisInit = ImmutableMethodReference("Ljava/io/FileInputStream;", "<init>", listOf("Ljava/io/File;"), "V")
 
         val instructions = listOf(
             ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 1, 8, 0, 0, 0, 0, getLastSeg),
@@ -1315,12 +1475,14 @@ class LearningUpgradesUnitTest {
             ImmutableInstruction11x(Opcode.MOVE_RESULT_OBJECT, 6),
             ImmutableInstruction21c(Opcode.NEW_INSTANCE, 7, ImmutableTypeReference("Ljava/io/File;")),
             ImmutableInstruction35c(Opcode.INVOKE_DIRECT, 2, 7, 6, 0, 0, 0, fileInit),
+            ImmutableInstruction21c(Opcode.NEW_INSTANCE, 9, ImmutableTypeReference("Ljava/io/FileInputStream;")),
+            ImmutableInstruction35c(Opcode.INVOKE_DIRECT, 2, 9, 7, 0, 0, 0, fisInit),
             ImmutableInstruction10x(Opcode.RETURN_VOID)
         )
 
         val detector = SecurityPatternDetector(emptyMap())
         detector.processMethod("Lcom/example/Prov;", "openFile", instructions, isProvider = true)
-        assertThat(detector.getResults().map { it.category }).containsExactly("PATH_TRAVERSAL")
+        assertThat(detector.getResults().map { it.category }).containsExactly("PATH_TRAVERSAL_OPEN")
     }
 
     @Test
@@ -2176,7 +2338,7 @@ class LearningUpgradesUnitTest {
     }
 
     @Test
-    fun `SecurityAnalyzer emits dynamic receiver, WebView bridge, PendingIntent, and SSL warnings with accurate severities`() {
+    fun `SecurityAnalyzer filters OEM broadcasts, gates legacy flags by targetSdk, and avoids speculative WebView bridge warnings`() {
         val manifest = ManifestAnalysis(
             packageName = "com.example.app",
             activities = listOf(
@@ -2190,7 +2352,8 @@ class LearningUpgradesUnitTest {
             services = emptyList(),
             receivers = emptyList(),
             providers = emptyList(),
-            customPermissions = emptyList()
+            customPermissions = emptyList(),
+            targetSdkVersion = 30
         )
         val dex = DexAnalysis(
             packageName = "com.example.app",
@@ -2201,20 +2364,20 @@ class LearningUpgradesUnitTest {
             dynamicReceivers = listOf(
                 // Exported custom action -> HIGH
                 DynamicReceiverInfo("Lapp/R1;", listOf("com.example.CUSTOM_EXP"), null, true, "Lcom/example/app/Svc;", "onCreate"),
-                // Legacy/unspecified custom action -> MEDIUM
+                // Legacy/unspecified custom action (targetSdk=30 < 34) -> MEDIUM
                 DynamicReceiverInfo("Lapp/R2;", listOf("com.example.CUSTOM_LEG"), null, null, "Lcom/example/app/Svc2;", "onCreate"),
                 // NOT_EXPORTED -> ignored
                 DynamicReceiverInfo("Lapp/R3;", listOf("com.example.PRIVATE"), null, false, "Lcom/example/app/Svc3;", "onCreate"),
                 // Permission-guarded -> ignored
                 DynamicReceiverInfo("Lapp/R4;", listOf("com.example.PERM"), "com.example.SIG_PERM", true, "Lcom/example/app/Svc4;", "onCreate"),
-                // System broadcast only -> ignored
-                DynamicReceiverInfo("Lapp/R5;", listOf("android.net.conn.CONNECTIVITY_CHANGE"), null, true, "Lcom/example/app/Svc5;", "onCreate")
+                // System broadcast -> ignored
+                DynamicReceiverInfo("Lapp/R5;", listOf("android.net.conn.CONNECTIVITY_CHANGE"), null, true, "Lcom/example/app/Svc5;", "onCreate"),
+                // OEM platform broadcast (Meta Quest) -> ignored
+                DynamicReceiverInfo("Lapp/R6;", listOf("com.oculus.intent.action.MOUNT_STATE_CHANGED"), null, true, "Lcom/example/app/Svc6;", "onCreate")
             ),
             webViewBridges = listOf(
-                // In exported Activity -> HIGH
-                WebViewBridgeInfo("extBridge", "Lapp/B1;", listOf("exec(String)"), "Lcom/example/app/ExportedWebActivity;", "onCreate"),
-                // In non-exported helper -> MEDIUM
-                WebViewBridgeInfo("intBridge", "Lapp/B2;", listOf("ping()"), "Lcom/example/app/InternalFragment;", "onViewCreated")
+                // Standalone bridge without tainted URL flow -> inventory only, NO speculative warning
+                WebViewBridgeInfo("extBridge", "Lapp/B1;", listOf("exec(String)"), "Lcom/example/app/ExportedWebActivity;", "onCreate")
             )
         )
         val patterns = listOf(
@@ -2224,18 +2387,242 @@ class LearningUpgradesUnitTest {
         )
 
         val warnings = SecurityAnalyzer().analyze(manifest, dex, dexPatterns = patterns)
-        val summary = warnings.filter { it.category != "UNPROTECTED_EXPORT" }
-            .map { "${it.severity}:${it.category}:${it.evidence}" }
-
-        assertThat(summary).containsExactly(
+        assertThat(warnings.map { "${it.severity}:${it.category}:${it.evidence}" }).containsExactly(
             "HIGH:EXPORTED_DYNAMIC_RECEIVER:com.example.CUSTOM_EXP",
             "MEDIUM:EXPORTED_DYNAMIC_RECEIVER:com.example.CUSTOM_LEG",
-            "HIGH:WEBVIEW_JS_BRIDGE:window.extBridge → exec(String)",
-            "MEDIUM:WEBVIEW_JS_BRIDGE:window.intBridge → ping()",
             "HIGH:MUTABLE_IMPLICIT_PENDING_INTENT:mutable pi",
             "MEDIUM:MUTABLE_IMPLICIT_PENDING_INTENT:unflagged pi",
             "HIGH:SSL_ERROR_PROCEED:SslErrorHandler.proceed() ignores TLS certificate errors"
         )
+
+        // On targetSdk >= 34, unflagged PendingIntent and legacy flagless dynamic receiver are suppressed
+        val modernWarnings = SecurityAnalyzer().analyze(manifest.copy(targetSdkVersion = 34), dex, dexPatterns = patterns)
+        assertThat(modernWarnings.map { "${it.severity}:${it.category}:${it.evidence}" }).containsExactly(
+            "HIGH:EXPORTED_DYNAMIC_RECEIVER:com.example.CUSTOM_EXP",
+            "HIGH:MUTABLE_IMPLICIT_PENDING_INTENT:mutable pi",
+            "HIGH:SSL_ERROR_PROCEED:SslErrorHandler.proceed() ignores TLS certificate errors"
+        )
+    }
+
+    @Test
+    fun `SecurityPatternDetector extracts verified OutgoingIntentInfo with incoming-data taint and BinaryManifestParser reads targetSdk and permissions`() {
+        val getStrExtra = ImmutableMethodReference(
+            "Landroid/content/Intent;", "getStringExtra", listOf("Ljava/lang/String;"), "Ljava/lang/String;"
+        )
+        val intentInit = ImmutableMethodReference("Landroid/content/Intent;", "<init>", listOf("Ljava/lang/String;"), "V")
+        val setClassName = ImmutableMethodReference(
+            "Landroid/content/Intent;", "setClassName", listOf("Ljava/lang/String;", "Ljava/lang/String;"), "Landroid/content/Intent;"
+        )
+        val putExtra = ImmutableMethodReference(
+            "Landroid/content/Intent;", "putExtra", listOf("Ljava/lang/String;", "Ljava/lang/String;"), "Landroid/content/Intent;"
+        )
+        val startService = ImmutableMethodReference(
+            "Landroid/content/Context;", "startService", listOf("Landroid/content/Intent;"), "Landroid/content/ComponentName;"
+        )
+
+        val instructions = listOf(
+            // Read incoming extra -> v2 tainted
+            ImmutableInstruction21c(Opcode.CONST_STRING, 1, ImmutableStringReference("cmd")),
+            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 2, 6, 1, 0, 0, 0, getStrExtra),
+            ImmutableInstruction11x(Opcode.MOVE_RESULT_OBJECT, 2),
+            // Build outgoing Intent targeting com.victim.app/.AdminService with tainted extra
+            ImmutableInstruction21c(Opcode.NEW_INSTANCE, 0, ImmutableTypeReference("Landroid/content/Intent;")),
+            ImmutableInstruction21c(Opcode.CONST_STRING, 3, ImmutableStringReference("com.victim.ACTION_RUN")),
+            ImmutableInstruction35c(Opcode.INVOKE_DIRECT, 2, 0, 3, 0, 0, 0, intentInit),
+            ImmutableInstruction21c(Opcode.CONST_STRING, 4, ImmutableStringReference("com.victim.app")),
+            ImmutableInstruction21c(Opcode.CONST_STRING, 5, ImmutableStringReference(".AdminService")),
+            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 3, 0, 4, 5, 0, 0, setClassName),
+            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 3, 0, 1, 2, 0, 0, putExtra),
+            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 2, 7, 0, 0, 0, 0, startService),
+            ImmutableInstruction10x(Opcode.RETURN_VOID)
+        )
+
+        val detector = SecurityPatternDetector(emptyMap())
+        detector.processMethod("Lcom/deputy/app/EntryActivity;", "onCreate", instructions, isProvider = false)
+
+        val outgoing = detector.getOutgoingIntents()
+        assertThat(outgoing).hasSize(1)
+        val edge = outgoing.single()
+        assertThat(edge.launchMethod).isEqualTo("startService")
+        assertThat(edge.targetPackage).isEqualTo("com.victim.app")
+        assertThat(edge.targetComponent).isEqualTo("com.victim.app.AdminService")
+        assertThat(edge.action).isEqualTo("com.victim.ACTION_RUN")
+        assertThat(edge.carriesIncomingData).isTrue()
+
+        // Verify BinaryManifestParser extracts targetSdkVersion and permissionProtectionLevels from testapp.apk
+        val stream = javaClass.getResourceAsStream("/testapp.apk")
+            ?: error("testapp.apk missing from test resources")
+        val tmp = File.createTempFile("testapp-perms", ".apk")
+        tmp.deleteOnExit()
+        stream.use { input -> tmp.outputStream().use { input.copyTo(it) } }
+        val parsed = BinaryManifestParser().parseFromApk(tmp.absolutePath)
+        assertThat(parsed.targetSdkVersion).isGreaterThan(0)
+        assertThat(parsed.permissionProtectionLevels).isNotEmpty()
+    }
+
+    @Test
+    fun `SecurityPatternDetector and SecurityAnalyzer exclude intra-app Context Intents and standard framework services`() {
+        val intentCtxClsInit = ImmutableMethodReference(
+            "Landroid/content/Intent;", "<init>",
+            listOf("Landroid/content/Context;", "Ljava/lang/Class;"), "V"
+        )
+        val getPackageName = ImmutableMethodReference(
+            "Landroid/content/Context;", "getPackageName", emptyList(), "Ljava/lang/String;"
+        )
+        val compNameInit = ImmutableMethodReference(
+            "Landroid/content/ComponentName;", "<init>",
+            listOf("Ljava/lang/String;", "Ljava/lang/String;"), "V"
+        )
+        val intentEmptyInit = ImmutableMethodReference("Landroid/content/Intent;", "<init>", emptyList(), "V")
+        val setComponent = ImmutableMethodReference(
+            "Landroid/content/Intent;", "setComponent",
+            listOf("Landroid/content/ComponentName;"), "Landroid/content/Intent;"
+        )
+        val startService = ImmutableMethodReference(
+            "Landroid/content/Context;", "startService",
+            listOf("Landroid/content/Intent;"), "Landroid/content/ComponentName;"
+        )
+        val sendBroadcast = ImmutableMethodReference(
+            "Landroid/content/Context;", "sendBroadcast",
+            listOf("Landroid/content/Intent;"), "V"
+        )
+
+        // 1. Intra-app Intent(ctx, SystemForegroundService::class.java) -> MUST NOT produce cross-app outgoing intent
+        val intraAppService = listOf(
+            ImmutableInstruction21c(Opcode.NEW_INSTANCE, 0, ImmutableTypeReference("Landroid/content/Intent;")),
+            ImmutableInstruction21c(Opcode.CONST_CLASS, 1, ImmutableTypeReference("Landroidx/work/impl/foreground/SystemForegroundService;")),
+            ImmutableInstruction35c(Opcode.INVOKE_DIRECT, 3, 0, 5, 1, 0, 0, intentCtxClsInit),
+            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 2, 5, 0, 0, 0, 0, startService),
+            ImmutableInstruction10x(Opcode.RETURN_VOID)
+        )
+        // 2. Intra-app ComponentName(ctx.getPackageName(), "androidx.profileinstaller.ProfileInstallReceiver") -> MUST NOT produce cross-app outgoing intent
+        val intraAppGetPkg = listOf(
+            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 1, 5, 0, 0, 0, 0, getPackageName),
+            ImmutableInstruction11x(Opcode.MOVE_RESULT_OBJECT, 1),
+            ImmutableInstruction21c(Opcode.CONST_STRING, 2, ImmutableStringReference("androidx.profileinstaller.ProfileInstallReceiver")),
+            ImmutableInstruction21c(Opcode.NEW_INSTANCE, 3, ImmutableTypeReference("Landroid/content/ComponentName;")),
+            ImmutableInstruction35c(Opcode.INVOKE_DIRECT, 3, 3, 1, 2, 0, 0, compNameInit),
+            ImmutableInstruction21c(Opcode.NEW_INSTANCE, 0, ImmutableTypeReference("Landroid/content/Intent;")),
+            ImmutableInstruction35c(Opcode.INVOKE_DIRECT, 1, 0, 0, 0, 0, 0, intentEmptyInit),
+            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 2, 0, 3, 0, 0, 0, setComponent),
+            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 2, 5, 0, 0, 0, 0, sendBroadcast),
+            ImmutableInstruction10x(Opcode.RETURN_VOID)
+        )
+
+        val detector = SecurityPatternDetector(emptyMap(), packageName = "com.app.a")
+        detector.processMethod("Lcom/app/a/WorkerHelper;", "start", intraAppService, isProvider = false)
+        detector.processMethod("Lcom/app/a/ProfileHelper;", "notify", intraAppGetPkg, isProvider = false)
+        assertThat(detector.getOutgoingIntents()).isEmpty()
+
+        // 3. Standard framework Services (MEDIA_BUTTON, CarAppService, HealthDataSdkService) must NOT warn;
+        //    custom unprotected exported Service MUST warn; non-exported/library components must NOT cross-link.
+        val manifest = ManifestAnalysis(
+            packageName = "com.app.b",
+            activities = emptyList(),
+            services = listOf(
+                ExportedComponent(
+                    name = "androidx.work.impl.foreground.SystemForegroundService",
+                    isExported = false,
+                    permission = null,
+                    intentFilters = emptyList()
+                ),
+                ExportedComponent(
+                    name = "com.app.b.PlayerService",
+                    isExported = true,
+                    permission = null,
+                    intentFilters = listOf(
+                        com.droidprobe.app.data.model.IntentFilterInfo(
+                            actions = listOf("android.intent.action.MEDIA_BUTTON", "android.media.browse.MediaBrowserService"),
+                            categories = emptyList(),
+                            dataSchemes = emptyList(),
+                            dataAuthorities = emptyList(),
+                            dataPaths = emptyList(),
+                            mimeTypes = emptyList()
+                        )
+                    )
+                ),
+                ExportedComponent(
+                    name = "com.app.b.CarService",
+                    isExported = true,
+                    permission = null,
+                    intentFilters = listOf(
+                        com.droidprobe.app.data.model.IntentFilterInfo(
+                            actions = listOf("androidx.car.app.CarAppService"),
+                            categories = emptyList(),
+                            dataSchemes = emptyList(),
+                            dataAuthorities = emptyList(),
+                            dataPaths = emptyList(),
+                            mimeTypes = emptyList()
+                        )
+                    )
+                ),
+                ExportedComponent(
+                    name = "com.app.b.HealthSdkService",
+                    isExported = true,
+                    permission = null,
+                    intentFilters = listOf(
+                        com.droidprobe.app.data.model.IntentFilterInfo(
+                            actions = listOf("androidx.health.platform.client.ACTION_BIND_SDK_SERVICE"),
+                            categories = emptyList(),
+                            dataSchemes = emptyList(),
+                            dataAuthorities = emptyList(),
+                            dataPaths = emptyList(),
+                            mimeTypes = emptyList()
+                        )
+                    )
+                ),
+                ExportedComponent(
+                    name = "com.app.b.CustomUnprotectedService",
+                    isExported = true,
+                    permission = null,
+                    intentFilters = emptyList()
+                )
+            ),
+            receivers = listOf(
+                ExportedComponent(
+                    name = "androidx.profileinstaller.ProfileInstallReceiver",
+                    isExported = true,
+                    permission = "android.permission.DUMP",
+                    intentFilters = emptyList()
+                )
+            ),
+            providers = emptyList(),
+            customPermissions = emptyList()
+        )
+        val emptyDex = DexAnalysis(
+            packageName = "com.app.b",
+            contentProviderUris = emptyList(),
+            intentExtras = emptyList(),
+            fileProviderPaths = emptyList(),
+            rawContentUriStrings = emptyList()
+        )
+        val singleWarnings = SecurityAnalyzer().analyze(manifest, emptyDex, dexPatterns = emptyList())
+        assertThat(singleWarnings.map { "${it.severity}:${it.category}:${it.componentName}" })
+            .containsExactly("MEDIUM:UNPROTECTED_SERVICE:com.app.b.CustomUnprotectedService")
+
+        // Even if an external summary had unresolved targetPackage=null for a bundled library class or non-exported service,
+        // analyzeCrossApp must NOT generate a false cross-app link!
+        val otherApp = CrossAppSummary(
+            packageName = "com.app.a",
+            appName = "AppA",
+            outgoingIntents = listOf(
+                com.droidprobe.app.data.model.CrossAppOutgoingIntent(
+                    sourceClass = "Landroidx/work/impl/foreground/SystemForegroundDispatcher;",
+                    launchMethod = "startService",
+                    targetPackage = null,
+                    targetComponent = "androidx.work.impl.foreground.SystemForegroundService"
+                ),
+                com.droidprobe.app.data.model.CrossAppOutgoingIntent(
+                    sourceClass = "Landroidx/profileinstaller/Helper;",
+                    launchMethod = "sendBroadcast",
+                    targetPackage = null,
+                    targetComponent = "androidx.profileinstaller.ProfileInstallReceiver"
+                )
+            )
+        )
+        val cross = SecurityAnalyzer().analyzeCrossApp(manifest, emptyDex, listOf(otherApp))
+        assertThat(cross.warnings).isEmpty()
+        assertThat(cross.ipcLinks).isEmpty()
     }
 
     // ==================== Synthetic resources.arsc builder ====================

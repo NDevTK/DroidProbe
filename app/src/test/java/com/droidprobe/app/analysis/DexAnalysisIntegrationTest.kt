@@ -2341,21 +2341,20 @@ class DexAnalysisIntegrationTest {
     // ==================== SecurityAnalyzer — POSITIVE ====================
 
     @Test
-    fun `WebView JavaScript enabled detected in exported activity`() {
-        val warnings = analysis.securityWarnings.filter { it.category == "WEBVIEW_JS_ENABLED" }
+    fun `WebView tainted URL injection detected in exported activity`() {
+        val warnings = analysis.securityWarnings.filter { it.category == "WEBVIEW_URL_INJECTION" }
         assertThat(warnings).isNotEmpty()
         assertThat(warnings.any {
             it.componentName == "$PKG.security.VulnerableWebViewActivity"
         }).isTrue()
         assertThat(warnings.first().severity).isEqualTo(SecurityWarning.Severity.HIGH)
+        assertThat(warnings.first().description).contains("JavaScript enabled")
     }
 
     @Test
-    fun `WebView file access detected in exported activity`() {
-        val warnings = analysis.securityWarnings.filter { it.category == "WEBVIEW_FILE_ACCESS" }
-        assertThat(warnings).isNotEmpty()
-        assertThat(warnings.any {
-            it.componentName == "$PKG.security.VulnerableWebViewActivity"
+    fun `plain WebView settings without taint do not emit standalone pattern-match warnings`() {
+        assertThat(analysis.securityWarnings.none {
+            it.category == "WEBVIEW_JS_ENABLED" || it.category == "WEBVIEW_FILE_ACCESS"
         }).isTrue()
     }
 
@@ -2379,20 +2378,22 @@ class DexAnalysisIntegrationTest {
     }
 
     @Test
-    fun `unprotected exported components detected`() {
-        val warnings = analysis.securityWarnings.filter { it.category == "UNPROTECTED_EXPORT" }
-        // All testapp components are exported without permissions
-        assertThat(warnings).isNotEmpty()
+    fun `unprotected exported ContentProviders detected without Activity spam`() {
+        val providerWarnings = analysis.securityWarnings.filter { it.category == "UNPROTECTED_PROVIDER" }
+        assertThat(providerWarnings).isNotEmpty()
+        assertThat(providerWarnings.all { it.severity == SecurityWarning.Severity.HIGH }).isTrue()
+        // Ordinary exported Activities must NOT produce noisy UNPROTECTED_EXPORT warnings
+        assertThat(analysis.securityWarnings.none { it.category == "UNPROTECTED_EXPORT" }).isTrue()
     }
 
     // ==================== SecurityAnalyzer — NEGATIVE ====================
 
     @Test
-    fun `non-exported activities do not generate unprotected export warnings`() {
-        val warnings = analysis.securityWarnings.filter { it.category == "UNPROTECTED_EXPORT" }
-        assertThat(warnings.none {
+    fun `non-exported activities and public keys do not generate noisy warnings`() {
+        assertThat(analysis.securityWarnings.none {
             it.componentName == "$PKG.activities.BaseExtraActivity"
         }).isTrue()
+        assertThat(analysis.securityWarnings.none { it.category == "SECRET_IN_EXPORT" }).isTrue()
     }
 
     @Test
@@ -2408,74 +2409,105 @@ class DexAnalysisIntegrationTest {
     // ==================== Cross-App SecurityAnalyzer ====================
 
     private fun selfAsCrossAppSummary() = CrossAppSummary.fromAnalysis(
-        packageName = PKG,
+        manifest = manifest,
         appName = "TestApp",
         dex = analysis
     )
 
     @Test
     fun `cross-app analysis with no other apps returns empty`() {
-        val warnings = SecurityAnalyzer().analyzeCrossApp(manifest, analysis, emptyList())
-        assertThat(warnings).isEmpty()
+        val result = SecurityAnalyzer().analyzeCrossApp(manifest, analysis, emptyList())
+        assertThat(result.warnings).isEmpty()
+        assertThat(result.ipcLinks).isEmpty()
     }
 
     @Test
-    fun `cross-app shared secrets detected when same app appears as other`() {
-        // Using testapp as both target and other: identical sensitiveStrings → shared secrets
-        assertThat(analysis.sensitiveStrings).isNotEmpty()
-        val warnings = SecurityAnalyzer().analyzeCrossApp(manifest, analysis, listOf(selfAsCrossAppSummary()))
-        val sharedSecretWarnings = warnings.filter { it.category == "SHARED_SECRET" }
-        assertThat(sharedSecretWarnings).isNotEmpty()
-        assertThat(sharedSecretWarnings.first().severity).isEqualTo(SecurityWarning.Severity.MEDIUM)
-        assertThat(sharedSecretWarnings.first().title).contains("TestApp")
+    fun `cross-app analysis ignores same package and does not flag shared public keys`() {
+        val result = SecurityAnalyzer().analyzeCrossApp(manifest, analysis, listOf(selfAsCrossAppSummary()))
+        assertThat(result.warnings).isEmpty()
+        assertThat(result.ipcLinks).isEmpty()
     }
 
     @Test
-    fun `cross-app provider access detected when other app references our authorities`() {
-        // Testapp has ContentResolver.call() targeting its own provider authorities
-        val exportedAuthorities = manifest.providers.filter { it.isExported }.map { it.authority }
-        assertThat(exportedAuthorities).isNotEmpty()
-        val warnings = SecurityAnalyzer().analyzeCrossApp(manifest, analysis, listOf(selfAsCrossAppSummary()))
-        val providerWarnings = warnings.filter { it.category == "CROSS_APP_PROVIDER_ACCESS" }
-        assertThat(providerWarnings).isNotEmpty()
-        assertThat(providerWarnings.first().evidence!!).contains(PKG)
+    fun `cross-app IPC graph detects verified external provider access without false vulnerability warnings`() {
+        val exportedAuthority = manifest.providers.first { it.isExported }.authority!!
+        val externalCaller = CrossAppSummary(
+            packageName = "com.external.client",
+            appName = "ExternalClient",
+            providerAccesses = listOf(
+                com.droidprobe.app.data.model.CrossAppProviderAccess(
+                    authority = exportedAuthority,
+                    operation = "call(getConfig)",
+                    sourceClass = "Lcom/external/client/Fetcher;",
+                    sourceExportedComponent = null
+                )
+            )
+        )
+        val result = SecurityAnalyzer().analyzeCrossApp(manifest, analysis, listOf(externalCaller))
+        assertThat(result.ipcLinks.any {
+            it.direction == "INBOUND_PROVIDER" &&
+                it.otherPackage == "com.external.client" &&
+                it.summary.contains(exportedAuthority)
+        }).isTrue()
+        // Public provider access is an IPC graph edge, not a permission bypass vulnerability
+        assertThat(result.warnings).isEmpty()
     }
 
     @Test
-    fun `cross-app intent redirection chain not triggered without matching sender`() {
-        // IntentRedirectActivity exists but no testapp class sends intents to its action,
-        // so chain detection should NOT produce CHAIN_INTENT_REDIRECT for self-reference
-        val warnings = SecurityAnalyzer().analyzeCrossApp(manifest, analysis, listOf(selfAsCrossAppSummary()))
-        val chainWarnings = warnings.filter { it.category == "CHAIN_INTENT_REDIRECT" }
-        // Either empty or only if testapp actually has putExtra targeting the redirect action
-        for (w in chainWarnings) {
-            assertThat(w.severity).isEqualTo(SecurityWarning.Severity.CRITICAL)
-            assertThat(w.evidence!!).contains("→")
-        }
-    }
-
-    @Test
-    fun `cross-app warnings have valid structure`() {
-        val warnings = SecurityAnalyzer().analyzeCrossApp(manifest, analysis, listOf(selfAsCrossAppSummary()))
-        for (warning in warnings) {
-            assertThat(warning.severity).isNotNull()
-            assertThat(warning.category).isNotEmpty()
-            assertThat(warning.title).isNotEmpty()
-            assertThat(warning.description).isNotEmpty()
-        }
+    fun `cross-app permission bypass detected when external unprotected component calls permission-guarded component`() {
+        val permComp = manifest.activities.first { it.permission != null }
+        val externalDeputy = CrossAppSummary(
+            packageName = "com.external.deputy",
+            appName = "ExternalDeputy",
+            requestedPermissions = listOf(permComp.permission!!),
+            outgoingIntents = listOf(
+                com.droidprobe.app.data.model.CrossAppOutgoingIntent(
+                    sourceClass = "Lcom/external/deputy/PublicEntryActivity;",
+                    sourceExportedComponent = "com.external.deputy.PublicEntryActivity",
+                    launchMethod = "startActivity",
+                    targetPackage = PKG,
+                    targetComponent = permComp.name,
+                    carriesIncomingData = true
+                )
+            )
+        )
+        val result = SecurityAnalyzer().analyzeCrossApp(manifest, analysis, listOf(externalDeputy))
+        assertThat(result.warnings.any {
+            it.category == "CROSS_APP_PERMISSION_BYPASS" &&
+                it.severity == SecurityWarning.Severity.CRITICAL &&
+                it.componentName == permComp.name
+        }).isTrue()
+        assertThat(result.ipcLinks.any { it.direction == "INBOUND_INTENT" }).isTrue()
     }
 
     @Test
     fun `cross-app warnings are sorted by severity then category`() {
-        val warnings = SecurityAnalyzer().analyzeCrossApp(manifest, analysis, listOf(selfAsCrossAppSummary()))
-        if (warnings.size > 1) {
-            for (i in 0 until warnings.size - 1) {
-                val curr = warnings[i]
-                val next = warnings[i + 1]
-                val cmp = compareBy<SecurityWarning>({ it.severity.ordinal }, { it.category })
-                assertThat(cmp.compare(curr, next)).isAtMost(0)
-            }
-        }
+        val permComp = manifest.activities.first { it.permission != null }
+        val deputy = CrossAppSummary(
+            packageName = "com.external.deputy",
+            appName = "ExternalDeputy",
+            requestedPermissions = listOf(permComp.permission!!),
+            outgoingIntents = listOf(
+                com.droidprobe.app.data.model.CrossAppOutgoingIntent(
+                    sourceClass = "Lcom/external/deputy/EntryA;",
+                    sourceExportedComponent = "com.external.deputy.EntryA",
+                    launchMethod = "startActivity",
+                    targetComponent = permComp.name,
+                    carriesIncomingData = false
+                ),
+                com.droidprobe.app.data.model.CrossAppOutgoingIntent(
+                    sourceClass = "Lcom/external/deputy/EntryB;",
+                    sourceExportedComponent = "com.external.deputy.EntryB",
+                    launchMethod = "startActivity",
+                    targetComponent = permComp.name,
+                    carriesIncomingData = true
+                )
+            )
+        )
+        val result = SecurityAnalyzer().analyzeCrossApp(manifest, analysis, listOf(deputy))
+        assertThat(result.warnings).hasSize(2)
+        val cmp = compareBy<SecurityWarning>({ it.severity.ordinal }, { it.category })
+        assertThat(cmp.compare(result.warnings[0], result.warnings[1])).isAtMost(0)
     }
 
     // ==================== ContentProvider CRUD Operations ====================

@@ -27,7 +27,7 @@ class AnalysisRepository(
         private const val TAG = "AnalysisRepository"
 
         // Bump whenever analysis logic or serialized models change.
-        const val ANALYSIS_VERSION = 6
+        const val ANALYSIS_VERSION = 7
     }
 
     private val json = Json { ignoreUnknownKeys = true }
@@ -165,7 +165,7 @@ class AnalysisRepository(
         withContext(Dispatchers.IO) {
             val dexBytes = dex?.let { gzipCompress(json.encodeToString(it)) }
             val summaryBytes = dex?.let {
-                val summary = CrossAppSummary.fromAnalysis(packageName, appName, it)
+                val summary = CrossAppSummary.fromAnalysis(manifest, appName, it)
                 gzipCompress(json.encodeToString(summary))
             }
             dao.insertAnalysisResult(

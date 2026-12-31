@@ -49,6 +49,7 @@ data class DexAnalysis(
     val discoveredDataUris: Set<String> = emptySet(),
     val discoveredDataMimeTypes: Map<String, String> = emptyMap(),
     val contentResolverQueries: List<ContentResolverQueryInfo> = emptyList(),
+    val outgoingIntents: List<OutgoingIntentInfo> = emptyList(),
     val dynamicReceivers: List<DynamicReceiverInfo> = emptyList(),
     val webViewBridges: List<WebViewBridgeInfo> = emptyList(),
     val securityWarnings: List<SecurityWarning> = emptyList()

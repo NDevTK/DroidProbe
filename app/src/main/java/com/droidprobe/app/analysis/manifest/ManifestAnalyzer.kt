@@ -34,20 +34,41 @@ class ManifestAnalyzer(private val packageManager: PackageManager) {
             packageManager.getPackageInfo(packageName, flags)
         }
 
+        val protectionLevels = packageInfo.permissions?.associate { perm ->
+            val baseLevel = when (perm.protection) {
+                android.content.pm.PermissionInfo.PROTECTION_NORMAL -> "normal"
+                android.content.pm.PermissionInfo.PROTECTION_DANGEROUS -> "dangerous"
+                android.content.pm.PermissionInfo.PROTECTION_SIGNATURE -> "signature"
+                @Suppress("DEPRECATION")
+                android.content.pm.PermissionInfo.PROTECTION_SIGNATURE_OR_SYSTEM -> "signatureOrSystem"
+                else -> "unknown"
+            }
+            val isPrivileged = (perm.protectionFlags and android.content.pm.PermissionInfo.PROTECTION_FLAG_PRIVILEGED) != 0
+            perm.name to (if (isPrivileged) "$baseLevel|privileged" else baseLevel)
+        } ?: emptyMap()
+
         val base = ManifestAnalysis(
             packageName = packageName,
             activities = extractComponents(packageInfo.activities, ComponentType.ACTIVITY),
             services = extractComponents(packageInfo.services, ComponentType.SERVICE),
             receivers = extractComponents(packageInfo.receivers, ComponentType.RECEIVER),
             providers = extractProviders(packageInfo.providers),
-            customPermissions = packageInfo.permissions?.map { it.name } ?: emptyList()
+            customPermissions = packageInfo.permissions?.map { it.name } ?: emptyList(),
+            targetSdkVersion = packageInfo.applicationInfo?.targetSdkVersion ?: 0,
+            requestedPermissions = packageInfo.requestedPermissions?.toList() ?: emptyList(),
+            customPermissionProtectionLevels = protectionLevels
         )
 
-        // Enrich with binary manifest XML for complete intent filters
+        // Enrich with binary manifest XML for complete intent filters, targetSdk, and permissions
         if (apkPath != null) {
             try {
                 val parseResult = BinaryManifestParser().parseFromApk(apkPath)
-                if (parseResult.filters.isNotEmpty() || parseResult.aliasTargets.isNotEmpty()) {
+                if (parseResult.filters.isNotEmpty() ||
+                    parseResult.aliasTargets.isNotEmpty() ||
+                    parseResult.targetSdkVersion > 0 ||
+                    parseResult.requestedPermissions.isNotEmpty() ||
+                    parseResult.permissionProtectionLevels.isNotEmpty()
+                ) {
                     return enrichWithBinaryFilters(base, parseResult)
                 }
             } catch (e: Exception) {
@@ -98,10 +119,16 @@ class ManifestAnalyzer(private val packageManager: PackageManager) {
             }
         }
 
+        val mergedRequested = (base.requestedPermissions + parseResult.requestedPermissions).distinct()
+        val mergedProtectionLevels = parseResult.permissionProtectionLevels + base.customPermissionProtectionLevels
+
         return base.copy(
             activities = enrichComponents(base.activities),
             services = enrichComponents(base.services),
-            receivers = enrichComponents(base.receivers)
+            receivers = enrichComponents(base.receivers),
+            targetSdkVersion = if (base.targetSdkVersion > 0) base.targetSdkVersion else parseResult.targetSdkVersion,
+            requestedPermissions = mergedRequested,
+            customPermissionProtectionLevels = mergedProtectionLevels
         )
     }
 

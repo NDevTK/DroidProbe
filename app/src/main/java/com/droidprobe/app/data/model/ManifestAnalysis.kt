@@ -9,7 +9,10 @@ data class ManifestAnalysis(
     val services: List<ExportedComponent>,
     val receivers: List<ExportedComponent>,
     val providers: List<ProviderComponent>,
-    val customPermissions: List<String>
+    val customPermissions: List<String>,
+    val targetSdkVersion: Int = 0,
+    val requestedPermissions: List<String> = emptyList(),
+    val customPermissionProtectionLevels: Map<String, String> = emptyMap()
 )
 
 @Serializable

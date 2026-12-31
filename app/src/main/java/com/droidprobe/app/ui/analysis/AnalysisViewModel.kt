@@ -7,6 +7,7 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.droidprobe.app.analysis.SecurityAnalyzer
 import com.droidprobe.app.data.model.ApiEndpoint
+import com.droidprobe.app.data.model.CrossAppIpcLink
 import com.droidprobe.app.data.model.DexAnalysis
 import com.droidprobe.app.data.model.ManifestAnalysis
 import com.droidprobe.app.data.model.SensitiveString
@@ -39,6 +40,7 @@ data class AnalysisUiState(
     val sourceDir: String = "",
     val manifestAnalysis: ManifestAnalysis? = null,
     val dexAnalysis: DexAnalysis? = null,
+    val crossAppIpcLinks: List<CrossAppIpcLink> = emptyList(),
     val apiSurfaceGroups: List<ApiSurfaceGroup> = emptyList(),
     val unmatchedKeys: List<SensitiveString> = emptyList(),
     val otherSecrets: List<SensitiveString> = emptyList(),
@@ -146,19 +148,24 @@ class AnalysisViewModel(
             val crossAppSummaries = analysisRepository.getCrossAppSummaries(packageName)
             if (crossAppSummaries.isEmpty()) return
 
-            val crossWarnings = SecurityAnalyzer().analyzeCrossApp(manifest, dex, crossAppSummaries)
-            if (crossWarnings.isEmpty()) return
+            val crossResult = SecurityAnalyzer().analyzeCrossApp(manifest, dex, crossAppSummaries)
+            if (crossResult.warnings.isEmpty() && crossResult.ipcLinks.isEmpty()) return
 
             _uiState.update { state ->
                 val currentDex = state.dexAnalysis ?: return@update state
+                val mergedWarnings = if (crossResult.warnings.isNotEmpty()) {
+                    (currentDex.securityWarnings + crossResult.warnings)
+                        .sortedWith(compareBy({ it.severity.ordinal }, { it.category }))
+                } else {
+                    currentDex.securityWarnings
+                }
                 state.copy(
-                    dexAnalysis = currentDex.copy(
-                        securityWarnings = currentDex.securityWarnings + crossWarnings
-                    )
+                    dexAnalysis = currentDex.copy(securityWarnings = mergedWarnings),
+                    crossAppIpcLinks = crossResult.ipcLinks
                 )
             }
         } catch (e: Exception) {
-            Log.w(TAG, "Failed to compute cross-app warnings for $packageName", e)
+            Log.w(TAG, "Failed to compute cross-app analysis for $packageName", e)
         }
     }
 
