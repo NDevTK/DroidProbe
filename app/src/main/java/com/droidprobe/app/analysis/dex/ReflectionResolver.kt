@@ -13,7 +13,6 @@ import com.android.tools.smali.dexlib2.iface.reference.FieldReference
 import com.android.tools.smali.dexlib2.iface.reference.MethodReference
 import com.android.tools.smali.dexlib2.iface.reference.StringReference
 import com.android.tools.smali.dexlib2.iface.reference.TypeReference
-import com.droidprobe.app.analysis.dex.InterproceduralTaintEngine.Companion.getMoveResultAnyRegister
 
 /**
  * CFG-based constant string-expression evaluator and `java.lang.reflect` call resolver.
@@ -23,7 +22,7 @@ import com.droidprobe.app.analysis.dex.InterproceduralTaintEngine.Companion.getM
  * (`getConstructor`/`getDeclaredConstructor`, `getMethod`/`getDeclaredMethod`, `Method.getName()`,
  * `Method.getParameterTypes()`), constant string expressions (`String.concat`, `String.substring`,
  * `StringBuilder`/`StringBuffer` `append` + `reverse`, `Context.getString(resId)` via `resources.arsc`,
- * intraprocedural `this.field` strings), and reflective dispatch (`Method.invoke`, `Constructor.newInstance`)
+ * static/intraprocedural `String` fields), and reflective dispatch (`Method.invoke`, `Constructor.newInstance`)
  * including both inline varargs and pre-built `Object[]` / `Class[]` arrays.
  */
 class ReflectionResolver(private val engine: InterproceduralTaintEngine) {
@@ -77,6 +76,27 @@ class ReflectionResolver(private val engine: InterproceduralTaintEngine) {
         val instanceTypes: Array<Map<Int, String>?>,
         val invokeSites: Map<Int, ResolvedInvokeSite>,
         val ctorSites: Map<Int, ResolvedCtorSite>
+    )
+
+    private data class StringEvalState(
+        val strReg: Map<Int, String> = emptyMap(),
+        val sbKeyOfReg: Map<Int, String> = emptyMap(),
+        val sbContent: Map<String, String> = emptyMap(),
+        val fieldStr: Map<String, String> = emptyMap()
+    ) {
+        fun intersect(other: StringEvalState): StringEvalState = StringEvalState(
+            strReg = intersectMap(strReg, other.strReg),
+            sbKeyOfReg = intersectMap(sbKeyOfReg, other.sbKeyOfReg),
+            sbContent = intersectMap(sbContent, other.sbContent),
+            fieldStr = intersectMap(fieldStr, other.fieldStr)
+        )
+    }
+
+    private data class StringCallOutcome(
+        val handled: Boolean = false,
+        val resStr: String? = null,
+        val resSbKey: String? = null,
+        val hasMoveResultOverride: Boolean = false
     )
 
     private data class RefState(
@@ -134,6 +154,339 @@ class ReflectionResolver(private val engine: InterproceduralTaintEngine) {
             }
         }
         return false
+    }
+
+    /**
+     * Fast O(n) pre-check: true if [instructions] builds or loads dynamic/resource/static-field
+     * strings beyond plain `const-string` (e.g. `StringBuilder`, `String.concat`/`substring`,
+     * `Context.getString(R.string.*)`, or non-framework static/instance `String` fields).
+     */
+    fun containsDynamicStringOps(instructions: List<Instruction>): Boolean {
+        val hasResStrings = engine.resourceStringsById.isNotEmpty()
+        for (ins in instructions) {
+            if (ins !is ReferenceInstruction) continue
+            val op = ins.opcode
+            when (val ref = ins.reference) {
+                is FieldReference -> {
+                    if (ref.type == "Ljava/lang/String;" &&
+                        (op == Opcode.SGET_OBJECT || op == Opcode.IPUT_OBJECT) &&
+                        !DexUtils.isFrameworkClass(ref.definingClass)
+                    ) {
+                        return true
+                    }
+                }
+                is MethodReference -> {
+                    val dc = ref.definingClass
+                    val mn = ref.name
+                    if ((dc == "Ljava/lang/StringBuilder;" || dc == "Ljava/lang/StringBuffer;") &&
+                        mn == "toString"
+                    ) {
+                        return true
+                    }
+                    if (dc == "Ljava/lang/String;" && (mn == "concat" || mn == "substring")) {
+                        return true
+                    }
+                    if (hasResStrings && mn == "getString" && ref.parameterTypes.size == 1 &&
+                        ref.parameterTypes[0].toString() == "I"
+                    ) {
+                        return true
+                    }
+                }
+            }
+        }
+        return false
+    }
+
+    /**
+     * Lean CFG must-agree string evaluator for methods without reflection.
+     * Evaluates `const-string`, `StringBuilder`/`StringBuffer` (`append`/`reverse`/`toString`),
+     * `String.concat`/`substring`, `Context.getString(R.string.*)` via `resources.arsc`,
+     * static `String` fields (`SGET_OBJECT`), and intraprocedural `this.field` strings
+     * strictly over [feasibleFlow] edges.
+     */
+    fun evaluateStrings(
+        instructions: List<Instruction>,
+        cfg: MethodCFG,
+        feasibleFlow: MethodCFG.FeasibleFlowResult
+    ): Array<Map<Int, String>?> {
+        val n = instructions.size
+        if (n == 0) return emptyArray()
+
+        val states = arrayOfNulls<StringEvalState>(n)
+        val visits = IntArray(n)
+        val wl = ArrayDeque<Int>(n)
+        val inWl = BooleanArray(n)
+
+        states[0] = StringEvalState()
+        wl.add(0)
+        inWl[0] = true
+
+        fun enqueue(target: Int, incoming: StringEvalState) {
+            if (target !in 0 until n || !feasibleFlow.reachable[target]) return
+            val old = states[target]
+            val next = if (old == null) incoming else old.intersect(incoming)
+            if (old == null || next != old) {
+                states[target] = next
+                if (!inWl[target] && visits[target] < MAX_VISITS_PER_INSTR) {
+                    wl.add(target)
+                    inWl[target] = true
+                }
+            }
+        }
+
+        while (wl.isNotEmpty()) {
+            val idx = wl.removeFirst()
+            inWl[idx] = false
+            visits[idx]++
+            val pre = states[idx] ?: continue
+            val ins = instructions[idx]
+            val op = ins.opcode
+            val intervals = feasibleFlow.intervals[idx]
+
+            var strReg: HashMap<Int, String>? = null
+            var sbKeyOfReg: HashMap<Int, String>? = null
+            var sbContent: HashMap<String, String>? = null
+            var fieldStr: HashMap<String, String>? = null
+
+            fun mutStr(): HashMap<Int, String> = strReg ?: HashMap(pre.strReg).also { strReg = it }
+            fun mutSbKey(): HashMap<Int, String> = sbKeyOfReg ?: HashMap(pre.sbKeyOfReg).also { sbKeyOfReg = it }
+            fun mutSbContent(): HashMap<String, String> = sbContent ?: HashMap(pre.sbContent).also { sbContent = it }
+            fun mutFieldStr(): HashMap<String, String> = fieldStr ?: HashMap(pre.fieldStr).also { fieldStr = it }
+
+            fun clearReg(r: Int) {
+                if (r in (strReg ?: pre.strReg)) mutStr().remove(r)
+                if (r in (sbKeyOfReg ?: pre.sbKeyOfReg)) mutSbKey().remove(r)
+            }
+
+            var resStr: String? = null
+            var resSbKey: String? = null
+            var hasMoveResultOverride = false
+
+            when {
+                (op == Opcode.CONST_STRING || op == Opcode.CONST_STRING_JUMBO) &&
+                    ins is OneRegisterInstruction && ins is ReferenceInstruction -> {
+                    clearReg(ins.registerA)
+                    (ins.reference as? StringReference)?.string?.let { mutStr()[ins.registerA] = it }
+                }
+                op == Opcode.NEW_INSTANCE && ins is OneRegisterInstruction && ins is ReferenceInstruction -> {
+                    clearReg(ins.registerA)
+                    val type = (ins.reference as? TypeReference)?.type
+                    if (type == "Ljava/lang/StringBuilder;" || type == "Ljava/lang/StringBuffer;") {
+                        val k = "SB:$idx"
+                        mutSbKey()[ins.registerA] = k
+                        mutSbContent()[k] = ""
+                    }
+                }
+                DexUtils.isMoveObject(op) && ins is TwoRegisterInstruction -> {
+                    val src = ins.registerB
+                    val dst = ins.registerA
+                    clearReg(dst)
+                    pre.strReg[src]?.let { mutStr()[dst] = it }
+                    pre.sbKeyOfReg[src]?.let { mutSbKey()[dst] = it }
+                }
+                op == Opcode.CHECK_CAST -> Unit
+                op == Opcode.IPUT_OBJECT && ins is TwoRegisterInstruction && ins is ReferenceInstruction -> {
+                    val fRef = ins.reference as? FieldReference
+                    if (fRef != null && fRef.type == "Ljava/lang/String;" && !DexUtils.isFrameworkClass(fRef.definingClass)) {
+                        val fKey = engine.canonicalFieldKey(fRef.definingClass, fRef.name)
+                        val v = pre.strReg[ins.registerA]
+                        if (v != null) mutFieldStr()[fKey] = v
+                        else if (fKey in (fieldStr ?: pre.fieldStr)) mutFieldStr().remove(fKey)
+                    }
+                }
+                op == Opcode.IGET_OBJECT && ins is TwoRegisterInstruction && ins is ReferenceInstruction -> {
+                    clearReg(ins.registerA)
+                    val fRef = ins.reference as? FieldReference
+                    if (fRef != null && fRef.type == "Ljava/lang/String;" && !DexUtils.isFrameworkClass(fRef.definingClass)) {
+                        val fKey = engine.canonicalFieldKey(fRef.definingClass, fRef.name)
+                        pre.fieldStr[fKey]?.let { mutStr()[ins.registerA] = it }
+                    }
+                }
+                op == Opcode.SGET_OBJECT && ins is OneRegisterInstruction && ins is ReferenceInstruction -> {
+                    clearReg(ins.registerA)
+                    val fRef = ins.reference as? FieldReference
+                    if (fRef != null && fRef.type == "Ljava/lang/String;" && !DexUtils.isFrameworkClass(fRef.definingClass)) {
+                        engine.resolveStaticStringField(fRef)?.let { mutStr()[ins.registerA] = it }
+                    }
+                }
+                ins is ReferenceInstruction && ins.reference is MethodReference -> {
+                    val ref = ins.reference as MethodReference
+                    val outcome = evalStringMethodCall(
+                        idx = idx,
+                        ins = ins,
+                        ref = ref,
+                        instructions = instructions,
+                        cfg = cfg,
+                        intervals = intervals,
+                        preStr = pre.strReg,
+                        preSbKeyOfReg = pre.sbKeyOfReg,
+                        preSbContent = pre.sbContent,
+                        mutSbContent = ::mutSbContent
+                    )
+                    if (outcome.hasMoveResultOverride) {
+                        resStr = outcome.resStr
+                        resSbKey = outcome.resSbKey
+                        hasMoveResultOverride = true
+                    }
+                }
+            }
+
+            val handled = op == Opcode.CONST_STRING || op == Opcode.CONST_STRING_JUMBO ||
+                op == Opcode.NEW_INSTANCE || DexUtils.isMoveObject(op) ||
+                op == Opcode.IGET_OBJECT || op == Opcode.SGET_OBJECT
+            if (!handled && DexUtils.writesNewValue(op) && ins is OneRegisterInstruction) {
+                clearReg(ins.registerA)
+                if (op.setsWideRegister()) clearReg(ins.registerA + 1)
+            }
+
+            val post = if (strReg == null && sbKeyOfReg == null && sbContent == null && fieldStr == null) {
+                pre
+            } else {
+                StringEvalState(
+                    strReg = strReg ?: pre.strReg,
+                    sbKeyOfReg = sbKeyOfReg ?: pre.sbKeyOfReg,
+                    sbContent = sbContent ?: pre.sbContent,
+                    fieldStr = fieldStr ?: pre.fieldStr
+                )
+            }
+
+            val resReg = if (hasMoveResultOverride) DexUtils.getMoveResultRegister(instructions, idx) else null
+            val normalSuccs = feasibleFlow.feasibleNormalSuccessors[idx]
+            if (resReg != null && idx + 2 < n && (idx + 1) in normalSuccs) {
+                val rStr = HashMap(post.strReg).apply { remove(resReg); resStr?.let { put(resReg, it) } }
+                val rSb = HashMap(post.sbKeyOfReg).apply { remove(resReg); resSbKey?.let { put(resReg, it) } }
+                val afterRes = post.copy(strReg = rStr, sbKeyOfReg = rSb)
+                for (afterMove in feasibleFlow.feasibleSuccessors[idx + 1]) {
+                    enqueue(afterMove, afterRes)
+                }
+                for (s in feasibleFlow.feasibleSuccessors[idx]) {
+                    if (s != idx + 1) enqueue(s, pre)
+                }
+            } else {
+                for (s in feasibleFlow.feasibleSuccessors[idx]) {
+                    val isNormal = s in normalSuccs
+                    enqueue(s, if (isNormal) post else pre)
+                }
+            }
+        }
+
+        return Array(n) { states[it]?.strReg }
+    }
+
+    /** Shared transfer function for `StringBuilder`/`StringBuffer`, `String.concat`/`substring`, and `getString(R.string.*)`. */
+    private fun evalStringMethodCall(
+        idx: Int,
+        ins: Instruction,
+        ref: MethodReference,
+        instructions: List<Instruction>,
+        cfg: MethodCFG,
+        intervals: Map<Int, IntInterval>?,
+        preStr: Map<Int, String>,
+        preSbKeyOfReg: Map<Int, String>,
+        preSbContent: Map<String, String>,
+        mutSbContent: () -> MutableMap<String, String>
+    ): StringCallOutcome {
+        val dc = ref.definingClass
+        val mn = ref.name
+        return when {
+            (dc == "Ljava/lang/StringBuilder;" || dc == "Ljava/lang/StringBuffer;") -> {
+                val recv = DexUtils.getArgReg(ins, 0)
+                val sbKey = recv?.let { preSbKeyOfReg[it] }
+                when (mn) {
+                    "<init>" -> {
+                        if (sbKey != null) {
+                            if (ref.parameterTypes.isEmpty()) {
+                                mutSbContent()[sbKey] = ""
+                            } else if (ref.parameterTypes.size == 1 &&
+                                (ref.parameterTypes[0].toString() == "Ljava/lang/String;" ||
+                                    ref.parameterTypes[0].toString() == "Ljava/lang/CharSequence;")
+                            ) {
+                                val s = DexUtils.getArgReg(ins, 1)?.let { preStr[it] }
+                                if (s != null) mutSbContent()[sbKey] = s else mutSbContent().remove(sbKey)
+                            } else {
+                                mutSbContent().remove(sbKey)
+                            }
+                        }
+                        StringCallOutcome(handled = true)
+                    }
+                    "append" -> {
+                        if (sbKey != null) {
+                            val cur = preSbContent[sbKey]
+                            val p0 = ref.parameterTypes.firstOrNull()?.toString()
+                            val appended: String? = when (p0) {
+                                "Ljava/lang/String;", "Ljava/lang/CharSequence;", "Ljava/lang/Object;" ->
+                                    DexUtils.getArgReg(ins, 1)?.let { preStr[it] }
+                                "C" -> DexUtils.getArgReg(ins, 1)?.let { intervals?.get(it)?.constVal()?.toChar()?.toString() }
+                                "I" -> DexUtils.getArgReg(ins, 1)?.let { intervals?.get(it)?.constVal()?.toString() }
+                                else -> null
+                            }
+                            if (cur != null && appended != null) {
+                                mutSbContent()[sbKey] = cur + appended
+                            } else {
+                                mutSbContent().remove(sbKey)
+                            }
+                            StringCallOutcome(handled = true, resSbKey = sbKey, hasMoveResultOverride = true)
+                        } else {
+                            StringCallOutcome(handled = true)
+                        }
+                    }
+                    "reverse" -> {
+                        if (sbKey != null) {
+                            val cur = preSbContent[sbKey]
+                            if (cur != null) mutSbContent()[sbKey] = cur.reversed()
+                            StringCallOutcome(handled = true, resSbKey = sbKey, hasMoveResultOverride = true)
+                        } else {
+                            StringCallOutcome(handled = true)
+                        }
+                    }
+                    "toString" -> {
+                        val s = sbKey?.let { preSbContent[it] }
+                        if (s != null) StringCallOutcome(handled = true, resStr = s, hasMoveResultOverride = true)
+                        else StringCallOutcome(handled = true)
+                    }
+                    else -> StringCallOutcome(handled = true)
+                }
+            }
+            dc == "Ljava/lang/String;" && mn == "concat" && ref.parameterTypes.size == 1 -> {
+                val s0 = DexUtils.getArgReg(ins, 0)?.let { preStr[it] }
+                val s1 = DexUtils.getArgReg(ins, 1)?.let { preStr[it] }
+                if (s0 != null && s1 != null) {
+                    StringCallOutcome(handled = true, resStr = s0 + s1, hasMoveResultOverride = true)
+                } else {
+                    StringCallOutcome(handled = true)
+                }
+            }
+            dc == "Ljava/lang/String;" && mn == "substring" -> {
+                val s0 = DexUtils.getArgReg(ins, 0)?.let { preStr[it] }
+                val start = DexUtils.getArgReg(ins, 1)?.let { intervals?.get(it)?.constVal() }
+                if (s0 != null && start != null) {
+                    val end = if (ref.parameterTypes.size == 2) {
+                        DexUtils.getArgReg(ins, 2)?.let { intervals?.get(it)?.constVal() }
+                    } else s0.length
+                    if (end != null && start >= 0 && end >= start && end <= s0.length) {
+                        StringCallOutcome(handled = true, resStr = s0.substring(start, end), hasMoveResultOverride = true)
+                    } else {
+                        StringCallOutcome(handled = true)
+                    }
+                } else {
+                    StringCallOutcome(handled = true)
+                }
+            }
+            mn == "getString" && ref.parameterTypes.size == 1 &&
+                ref.parameterTypes[0].toString() == "I" && engine.resourceStringsById.isNotEmpty() -> {
+                val idReg = DexUtils.getArgReg(ins, 1)
+                val resId = idReg?.let { r ->
+                    intervals?.get(r)?.constVal() ?: resolveStaticIntForReg(instructions, cfg, idx, r)
+                }
+                val s = resId?.let { engine.resourceStringsById[it] }
+                if (s != null) {
+                    StringCallOutcome(handled = true, resStr = s, hasMoveResultOverride = true)
+                } else {
+                    StringCallOutcome(handled = true)
+                }
+            }
+            else -> StringCallOutcome(handled = false)
+        }
     }
 
     /**
@@ -434,96 +787,25 @@ class ReflectionResolver(private val engine: InterproceduralTaintEngine) {
                     val mn = ref.name
                     val isSt = op == Opcode.INVOKE_STATIC || op == Opcode.INVOKE_STATIC_RANGE
 
-                    when {
-                        // StringBuilder / StringBuffer constant folding (including reverse()!)
-                        (dc == "Ljava/lang/StringBuilder;" || dc == "Ljava/lang/StringBuffer;") -> {
-                            val recv = DexUtils.getArgReg(ins, 0)
-                            val sbKey = recv?.let { pre.sbKeyOfReg[it] }
-                            when (mn) {
-                                "<init>" -> if (sbKey != null) {
-                                    if (ref.parameterTypes.isEmpty()) {
-                                        sbContent[sbKey] = ""
-                                    } else if (ref.parameterTypes.size == 1 &&
-                                        (ref.parameterTypes[0].toString() == "Ljava/lang/String;" ||
-                                            ref.parameterTypes[0].toString() == "Ljava/lang/CharSequence;")
-                                    ) {
-                                        val s = DexUtils.getArgReg(ins, 1)?.let { pre.strReg[it] }
-                                        if (s != null) sbContent[sbKey] = s else sbContent.remove(sbKey)
-                                    } else {
-                                        sbContent.remove(sbKey)
-                                    }
-                                }
-                                "append" -> if (sbKey != null) {
-                                    val cur = pre.sbContent[sbKey]
-                                    val p0 = ref.parameterTypes.firstOrNull()?.toString()
-                                    val appended: String? = when (p0) {
-                                        "Ljava/lang/String;", "Ljava/lang/CharSequence;", "Ljava/lang/Object;" ->
-                                            DexUtils.getArgReg(ins, 1)?.let { pre.strReg[it] }
-                                        "C" -> DexUtils.getArgReg(ins, 1)?.let { intervals?.get(it)?.constVal()?.toChar()?.toString() }
-                                        "I" -> DexUtils.getArgReg(ins, 1)?.let { intervals?.get(it)?.constVal()?.toString() }
-                                        else -> null
-                                    }
-                                    if (cur != null && appended != null) {
-                                        sbContent[sbKey] = cur + appended
-                                    } else {
-                                        sbContent.remove(sbKey)
-                                    }
-                                    resSbKey = sbKey
-                                    hasMoveResultOverride = true
-                                }
-                                "reverse" -> if (sbKey != null) {
-                                    val cur = pre.sbContent[sbKey]
-                                    if (cur != null) sbContent[sbKey] = cur.reversed()
-                                    resSbKey = sbKey
-                                    hasMoveResultOverride = true
-                                }
-                                "toString" -> if (sbKey != null) {
-                                    pre.sbContent[sbKey]?.let {
-                                        resStr = it
-                                        hasMoveResultOverride = true
-                                    }
-                                }
-                            }
+                    val stringOutcome = evalStringMethodCall(
+                        idx = idx,
+                        ins = ins,
+                        ref = ref,
+                        instructions = instructions,
+                        cfg = cfg,
+                        intervals = intervals,
+                        preStr = pre.strReg,
+                        preSbKeyOfReg = pre.sbKeyOfReg,
+                        preSbContent = pre.sbContent,
+                        mutSbContent = { sbContent }
+                    )
+                    if (stringOutcome.handled) {
+                        if (stringOutcome.hasMoveResultOverride) {
+                            resStr = stringOutcome.resStr
+                            resSbKey = stringOutcome.resSbKey
+                            hasMoveResultOverride = true
                         }
-
-                        // String.concat / String.substring
-                        dc == "Ljava/lang/String;" && mn == "concat" && ref.parameterTypes.size == 1 -> {
-                            val s0 = DexUtils.getArgReg(ins, 0)?.let { pre.strReg[it] }
-                            val s1 = DexUtils.getArgReg(ins, 1)?.let { pre.strReg[it] }
-                            if (s0 != null && s1 != null) {
-                                resStr = s0 + s1
-                                hasMoveResultOverride = true
-                            }
-                        }
-                        dc == "Ljava/lang/String;" && mn == "substring" -> {
-                            val s0 = DexUtils.getArgReg(ins, 0)?.let { pre.strReg[it] }
-                            val start = DexUtils.getArgReg(ins, 1)?.let { intervals?.get(it)?.constVal() }
-                            if (s0 != null && start != null) {
-                                val end = if (ref.parameterTypes.size == 2) {
-                                    DexUtils.getArgReg(ins, 2)?.let { intervals?.get(it)?.constVal() }
-                                } else s0.length
-                                if (end != null && start >= 0 && end >= start && end <= s0.length) {
-                                    resStr = s0.substring(start, end)
-                                    hasMoveResultOverride = true
-                                }
-                            }
-                        }
-
-                        // Context.getString(resId) / Resources.getString(resId)
-                        mn == "getString" && ref.parameterTypes.size == 1 &&
-                            ref.parameterTypes[0].toString() == "I" && engine.resourceStringsById.isNotEmpty() -> {
-                            val idReg = DexUtils.getArgReg(ins, 1)
-                            val resId = idReg?.let { r ->
-                                intervals?.get(r)?.constVal() ?: resolveStaticIntForReg(instructions, cfg, idx, r)
-                            }
-                            if (resId != null) {
-                                engine.resourceStringsById[resId]?.let {
-                                    resStr = it
-                                    hasMoveResultOverride = true
-                                }
-                            }
-                        }
-
+                    } else when {
                         // List<Class> add/get (e.g. cl.add(Activity2.class); cl.get(0))
                         dc in LIST_CLASSES && mn == "add" && ref.parameterTypes.size == 1 -> {
                             val lKey = DexUtils.getArgReg(ins, 0)?.let { pre.listKeyOfReg[it] }
@@ -648,7 +930,7 @@ class ReflectionResolver(private val engine: InterproceduralTaintEngine) {
                             if (rc != null) {
                                 val argsArrReg = if (ref.parameterTypes.size >= 1) DexUtils.getArgReg(ins, 1) else null
                                 val slots = unpackArraySlots(argsArrReg)
-                                val resReg = getMoveResultAnyRegister(instructions, idx)
+                                val resReg = DexUtils.getMoveResultRegister(instructions, idx)
                                 ctorSites[idx] = ResolvedCtorSite(
                                     invokeIdx = idx,
                                     moveResultIdx = idx + 1,
@@ -670,7 +952,7 @@ class ReflectionResolver(private val engine: InterproceduralTaintEngine) {
                                 val recvReg = DexUtils.getArgReg(ins, 1)
                                 val argsArrReg = if (ref.parameterTypes.size >= 2) DexUtils.getArgReg(ins, 2) else null
                                 val slots = unpackArraySlots(argsArrReg)
-                                val resReg = getMoveResultAnyRegister(instructions, idx)
+                                val resReg = DexUtils.getMoveResultRegister(instructions, idx)
                                 invokeSites[idx] = ResolvedInvokeSite(
                                     invokeIdx = idx,
                                     moveResultIdx = idx + 1,
@@ -717,7 +999,7 @@ class ReflectionResolver(private val engine: InterproceduralTaintEngine) {
                 fieldCtor = fieldCtor
             )
 
-            val resReg = if (hasMoveResultOverride) getMoveResultAnyRegister(instructions, idx) else null
+            val resReg = if (hasMoveResultOverride) DexUtils.getMoveResultRegister(instructions, idx) else null
             val normalSuccs = feasibleFlow.feasibleNormalSuccessors[idx]
             if (resReg != null && idx + 2 < n && (idx + 1) in normalSuccs) {
                 val rStr = HashMap(strReg).apply { remove(resReg); resStr?.let { put(resReg, it) } }

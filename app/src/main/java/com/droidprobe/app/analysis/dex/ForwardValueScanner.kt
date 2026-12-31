@@ -1,16 +1,13 @@
 package com.droidprobe.app.analysis.dex
 
 import com.android.tools.smali.dexlib2.Opcode
-import com.android.tools.smali.dexlib2.dexbacked.DexBackedClassDef
 import com.android.tools.smali.dexlib2.iface.instruction.Instruction
-import com.android.tools.smali.dexlib2.iface.instruction.NarrowLiteralInstruction
+import com.android.tools.smali.dexlib2.iface.instruction.OffsetInstruction
 import com.android.tools.smali.dexlib2.iface.instruction.OneRegisterInstruction
 import com.android.tools.smali.dexlib2.iface.instruction.ReferenceInstruction
 import com.android.tools.smali.dexlib2.iface.instruction.TwoRegisterInstruction
 import com.android.tools.smali.dexlib2.iface.instruction.formats.Instruction35c
 import com.android.tools.smali.dexlib2.iface.instruction.formats.Instruction3rc
-import com.android.tools.smali.dexlib2.iface.instruction.OffsetInstruction
-import com.android.tools.smali.dexlib2.iface.instruction.WideLiteralInstruction
 import com.android.tools.smali.dexlib2.iface.instruction.formats.PackedSwitchPayload
 import com.android.tools.smali.dexlib2.iface.instruction.formats.SparseSwitchPayload
 import com.android.tools.smali.dexlib2.iface.reference.FieldReference
@@ -19,13 +16,10 @@ import com.android.tools.smali.dexlib2.iface.reference.MethodReference
 /**
  * CFG-aware forward-scanning utility for detecting possible values after API calls.
  *
- * Uses [MethodCFG] successor edges to walk all reachable instructions from a
- * starting point, following actual control flow rather than a fixed instruction
- * window. This eliminates arbitrary window limits and correctly handles branches,
- * loops, and non-linear control flow.
+ * Uses [MethodCFG] feasible successor edges to walk all reachable instructions from a
+ * starting point, following actual control flow rather than a fixed instruction window.
  *
- * Used by both [UriPatternExtractor] (getQueryParameter, Map.get results)
- * and [IntentExtraExtractor] (getXxxExtra results).
+ * Used by [UriPatternExtractor], [IntentExtraExtractor], and [ContentProviderCrudExtractor].
  */
 object ForwardValueScanner {
 
@@ -49,20 +43,17 @@ object ForwardValueScanner {
      * Scan forward from [startIndex] using CFG [successors] edges, tracking [resultReg]
      * through all reachable paths to detect:
      * - String comparisons: equals / equalsIgnoreCase / TextUtils.equals / Objects.equals / Intrinsics.areEqual
-     * - String prefix checks: startsWith
-     * - Type conversions: Integer.parseInt → type="int", Boolean.parseBoolean → type="boolean"
-     * - URI component checks: Uri.getHost/getScheme/getPath → equals (qualified as full URLs)
-     *
-     * Tracks the register through move-object, check-cast, and method call results.
-     * Each CFG path stops when the tracked register is overwritten; terminal
-     * instructions (RETURN/THROW) have no successors and stop naturally.
+     * - String prefix checks: startsWith (and optionally contains/indexOf when [includeContainsChecks] is true)
+     * - Type conversions: Integer.parseInt -> type="int", Boolean.parseBoolean -> type="boolean"
+     * - URI component checks: Uri.getHost/getScheme/getPath -> equals (qualified as full URLs)
      */
     fun scanStringValues(
         instructions: List<Instruction>,
         startIndex: Int,
         resultReg: Int,
         cfgStrings: Array<Map<Int, String>?>,
-        successors: Array<IntArray>
+        successors: Array<IntArray>,
+        includeContainsChecks: Boolean = false
     ): ValueScanResult {
         val values = mutableSetOf<String>()
         var detectedType: String? = null
@@ -82,25 +73,19 @@ object ForwardValueScanner {
         while (queue.isNotEmpty()) {
             val (i, trackedReg) = queue.removeFirst()
             val instr = instructions[i]
-            var nextReg = trackedReg
             var enqueue = true
 
             // Track move-object: handle both aliasing (src == tracked) and overwrite (dst == tracked)
             if (DexUtils.isMoveObject(instr.opcode) && instr is TwoRegisterInstruction) {
                 when {
                     instr.registerB == trackedReg -> {
-                        // Value copied into registerA; both registerA and original trackedReg now hold it
                         enqueueRegSuccessors(queue, visited, successors, i, instr.registerA)
                         if (instr.registerA != trackedReg) {
                             enqueueRegSuccessors(queue, visited, successors, i, trackedReg)
                         }
                     }
-                    instr.registerA == trackedReg -> {
-                        // Tracked register was overwritten with an unrelated register — kill this path
-                    }
-                    else -> {
-                        enqueueRegSuccessors(queue, visited, successors, i, trackedReg)
-                    }
+                    instr.registerA == trackedReg -> Unit
+                    else -> enqueueRegSuccessors(queue, visited, successors, i, trackedReg)
                 }
                 continue
             }
@@ -112,8 +97,6 @@ object ForwardValueScanner {
             }
 
             // Track through move-result-object after method calls on the tracked register.
-            // Skip update if the previous instruction was a Uri component call or hashCode
-            // (we want to keep tracking the original Uri/String register).
             if (instr.opcode == Opcode.MOVE_RESULT_OBJECT && instr is OneRegisterInstruction && i > 0) {
                 val prev = instructions[i - 1]
                 val prevRef = (prev as? ReferenceInstruction)?.reference as? MethodReference
@@ -169,7 +152,7 @@ object ForwardValueScanner {
                             ref.parameterTypes.size == 1 && arg0 == trackedReg
                         ) {
                             detectedType = "int"
-                            val intReg = getMoveResultRegister(instructions, i)
+                            val intReg = DexUtils.getMoveResultRegister(instructions, i)
                             if (intReg != null) {
                                 convertedResultReg = intReg
                                 convertedResultIndex = i + 2
@@ -190,7 +173,7 @@ object ForwardValueScanner {
                             ref.name in URI_COMPONENT_METHODS &&
                             ref.parameterTypes.isEmpty() && arg0 == trackedReg
                         ) {
-                            val componentReg = getMoveResultRegister(instructions, i)
+                            val componentReg = DexUtils.getMoveResultRegister(instructions, i)
                             if (componentReg != null) {
                                 collectUriComponentValues(
                                     values, instructions, i + 2, componentReg, cfgStrings, ref.name, successors
@@ -198,62 +181,38 @@ object ForwardValueScanner {
                             }
                         }
 
-                        // String.hashCode() — compiled string switch: hashCode → switch → equals branches
+                        // String.hashCode() — compiled string switch: hashCode -> switch -> equals branches
                         if (ref.definingClass == "Ljava/lang/String;" && ref.name == "hashCode" &&
                             ref.parameterTypes.isEmpty() && arg0 == trackedReg
                         ) {
                             values.addAll(
                                 scanStringSwitchValues(instructions, i + 1, trackedReg, cfgStrings, successors)
                             )
-                            enqueue = false
+                            if (!includeContainsChecks) enqueue = false
                         }
 
-                        // String.equals / equalsIgnoreCase
-                        if (ref.definingClass == "Ljava/lang/String;" &&
-                            (ref.name == "equals" || ref.name == "equalsIgnoreCase")
-                        ) {
+                        // String equality checks
+                        if (isStringEqualityCall(ref)) {
                             extractComparedValue(arg0, arg1, trackedReg, regStrings)?.let { values.add(it) }
                         }
 
-                        // TextUtils.equals
-                        if (ref.definingClass == "Landroid/text/TextUtils;" && ref.name == "equals") {
-                            extractComparedValue(arg0, arg1, trackedReg, regStrings)?.let { values.add(it) }
-                        }
-
-                        // Objects.equals (desugared j$.util.Objects or java.util.Objects) — 2-param static
-                        if (ref.name == "equals" && ref.parameterTypes.size == 2 &&
-                            ref.definingClass.endsWith("/Objects;")
-                        ) {
-                            extractComparedValue(arg0, arg1, trackedReg, regStrings)?.let { values.add(it) }
-                        }
-
-                        // Kotlin == compiles to Intrinsics.areEqual(Object, Object) — 2-param static
-                        if (ref.name == "areEqual" && ref.parameterTypes.size == 2 &&
-                            ref.definingClass == "Lkotlin/jvm/internal/Intrinsics;"
-                        ) {
-                            extractComparedValue(arg0, arg1, trackedReg, regStrings)?.let { values.add(it) }
-                        }
-
-                        // String.startsWith (Java direct call)
-                        if (ref.definingClass == "Ljava/lang/String;" && ref.name == "startsWith" &&
-                            ref.parameterTypes.size == 1 && arg0 == trackedReg && arg1 != null
-                        ) {
-                            regStrings[arg1]?.let { values.add(it) }
-                        }
-                        // Kotlin StringsKt.startsWith$default(self, prefix, ignoreCase, flags, handler)
-                        if (ref.definingClass == "Lkotlin/text/StringsKt;" &&
-                            ref.name == "startsWith\$default" &&
-                            arg0 == trackedReg && arg1 != null
-                        ) {
-                            regStrings[arg1]?.let { values.add(it) }
+                        // String.startsWith / Kotlin StringsKt.startsWith$default
+                        if (arg0 == trackedReg && arg1 != null) {
+                            if ((ref.definingClass == "Ljava/lang/String;" && ref.name == "startsWith" && ref.parameterTypes.size == 1) ||
+                                (ref.definingClass == "Lkotlin/text/StringsKt;" && ref.name == "startsWith\$default")
+                            ) {
+                                regStrings[arg1]?.let { values.add(it) }
+                            }
+                            if (includeContainsChecks && isStringContainsCall(ref)) {
+                                regStrings[arg1]?.let { values.add(it) }
+                            }
                         }
                     }
                 }
             }
 
-            // Enqueue successors with current tracked register
             if (enqueue) {
-                enqueueRegSuccessors(queue, visited, successors, i, nextReg)
+                enqueueRegSuccessors(queue, visited, successors, i, trackedReg)
             }
         }
 
@@ -263,10 +222,8 @@ object ForwardValueScanner {
     /**
      * Scan forward from [startIndex] using CFG [successors] for integer value
      * comparisons on [resultReg]:
-     * - packed-switch / sparse-switch → extract all case keys
-     * - if-eq / if-ne vs int constant → extract compared value
-     *
-     * Tracks `move` aliases and stops each path when the tracked register is overwritten.
+     * - packed-switch / sparse-switch -> extract all case keys
+     * - if-eq / if-ne vs int constant -> extract compared value
      */
     fun scanIntValues(
         instructions: List<Instruction>,
@@ -289,7 +246,6 @@ object ForwardValueScanner {
             val (i, trackedReg) = queue.removeFirst()
             val instr = instructions[i]
 
-            // Track int move aliases and overwrite kills
             if (DexUtils.isMoveInt(instr.opcode) && instr is TwoRegisterInstruction) {
                 when {
                     instr.registerB == trackedReg -> {
@@ -298,22 +254,16 @@ object ForwardValueScanner {
                             enqueueRegSuccessors(queue, visited, successors, i, trackedReg)
                         }
                     }
-                    instr.registerA == trackedReg -> {
-                        // Overwritten with unrelated value — kill this path
-                    }
-                    else -> {
-                        enqueueRegSuccessors(queue, visited, successors, i, trackedReg)
-                    }
+                    instr.registerA == trackedReg -> Unit
+                    else -> enqueueRegSuccessors(queue, visited, successors, i, trackedReg)
                 }
                 continue
             }
 
-            // Stop this path if tracked register is overwritten (including wide pairs)
             if (DexUtils.overwritesRegister(instr, trackedReg)) {
                 continue
             }
 
-            // packed-switch / sparse-switch on tracked register
             if (instr.opcode == Opcode.PACKED_SWITCH || instr.opcode == Opcode.SPARSE_SWITCH) {
                 if (instr is OneRegisterInstruction && instr.registerA == trackedReg) {
                     findSwitchPayload(instructions, i)?.let { keys ->
@@ -323,7 +273,6 @@ object ForwardValueScanner {
                 }
             }
 
-            // if-eq / if-ne comparisons with CFG-resolved int constants
             if (instr.opcode == Opcode.IF_EQ || instr.opcode == Opcode.IF_NE) {
                 if (instr is TwoRegisterInstruction) {
                     val otherReg = when {
@@ -339,7 +288,6 @@ object ForwardValueScanner {
                 }
             }
 
-            // if-eqz / if-nez: implicit comparison to 0
             if (instr.opcode == Opcode.IF_EQZ || instr.opcode == Opcode.IF_NEZ) {
                 if (instr is OneRegisterInstruction && instr.registerA == trackedReg) {
                     values.add("0")
@@ -351,25 +299,12 @@ object ForwardValueScanner {
         return values.toList()
     }
 
-    /** Get move-result / move-result-object / move-result-wide register after a call. */
-    fun getMoveResultRegister(instructions: List<Instruction>, callIndex: Int): Int? {
-        if (callIndex + 1 >= instructions.size) return null
-        val next = instructions[callIndex + 1]
-        if (next.opcode == Opcode.MOVE_RESULT || next.opcode == Opcode.MOVE_RESULT_OBJECT ||
-            next.opcode == Opcode.MOVE_RESULT_WIDE
-        ) {
-            return (next as? OneRegisterInstruction)?.registerA
-        }
-        return null
-    }
-
     /**
-     * Follow an int register into a called method and scan for int comparisons there.
-     * Detects patterns like: invoke-static {intReg}, Lsome/Enum;->fromValue(I)Lsome/Enum;
-     * and scans the target method for if-eqz/if-eq/switch patterns on the parameter.
+     * Follow an int register into a called method and scan for int comparisons there,
+     * reusing [InterproceduralTaintEngine.getMethodContext] and feasible-flow successors.
      */
     fun resolveEnumValues(
-        classIndex: Map<String, DexBackedClassDef>,
+        taintEngine: InterproceduralTaintEngine,
         instructions: List<Instruction>,
         startIndex: Int,
         intReg: Int,
@@ -411,43 +346,33 @@ object ForwardValueScanner {
                 if (ref is MethodReference && !DexUtils.isFrameworkClass(ref.definingClass)) {
                     val isStatic = instr.opcode == Opcode.INVOKE_STATIC ||
                         instr.opcode == Opcode.INVOKE_STATIC_RANGE
-                    val argCount = when (instr) {
-                        is Instruction35c -> instr.registerCount
-                        is Instruction3rc -> instr.registerCount
-                        else -> 0
-                    }
+                    val argCount = DexUtils.getArgCount(instr)
 
-                    val targetClass = classIndex[ref.definingClass]
-                    val targetMethod = targetClass?.methods?.find { m ->
-                        m.name == ref.name &&
-                            m.returnType == ref.returnType &&
-                            m.parameterTypes.size == ref.parameterTypes.size &&
-                            m.parameterTypes.zip(ref.parameterTypes).all { (a, b) -> a.toString() == b.toString() }
-                    }
-                    val impl = targetMethod?.implementation
-                    if (impl != null) {
-                        val targetIsStatic = targetMethod.accessFlags and 0x0008 != 0
-                        val paramSize = computeParamSize(ref, targetIsStatic)
-                        var targetInstructions: List<Instruction>? = null
-                        var targetCfg: MethodCFG? = null
-                        var targetCfgInts: Array<Map<Int, Int>?>? = null
+                    val targetMethod = taintEngine.resolveMethod(ref.definingClass, ref.name, ref.parameterTypes)
+                    val targetCtx = targetMethod?.let { taintEngine.getMethodContext(it) }
+                    if (targetMethod != null && targetCtx != null && targetCtx.instructions.isNotEmpty()) {
+                        val targetIsStatic = (targetMethod.accessFlags and 0x0008) != 0
+                        val firstReg = DexUtils.firstParamReg(
+                            ref.parameterTypes, targetIsStatic, targetCtx.implementation.registerCount
+                        )
+                        if (firstReg >= 0) {
+                            for (wordPos in 0 until argCount) {
+                                if (DexUtils.getArgReg(instr, wordPos) != trackedReg) continue
+                                val paramIndex = DexUtils.wordPosToParamIndex(ref, isStatic, wordPos) ?: continue
+                                val paramType = ref.parameterTypes[paramIndex].toString()
+                                if (paramType != "I" && paramType != "S" && paramType != "B") continue
 
-                        for (wordPos in 0 until argCount) {
-                            if (DexUtils.getArgReg(instr, wordPos) != trackedReg) continue
-                            val paramIndex = DexUtils.wordPosToParamIndex(ref, isStatic, wordPos) ?: continue
-                            val paramType = ref.parameterTypes[paramIndex].toString()
-                            if (paramType != "I" && paramType != "S" && paramType != "B") continue
-
-                            val regOffset = DexUtils.paramIndexToWordPos(ref.parameterTypes, targetIsStatic, paramIndex)
-                            val paramReg = impl.registerCount - paramSize + regOffset
-
-                            if (targetInstructions == null) {
-                                targetInstructions = impl.instructions.toList()
-                                targetCfg = MethodCFG(targetInstructions, impl.tryBlocks)
-                                targetCfgInts = targetCfg!!.computeIntRegisters()
+                                val regOffset = DexUtils.paramIndexToWordPos(ref.parameterTypes, targetIsStatic, paramIndex)
+                                val paramReg = firstReg + regOffset
+                                val result = scanIntValues(
+                                    targetCtx.instructions,
+                                    0,
+                                    paramReg,
+                                    targetCtx.feasibleSuccessors,
+                                    targetCtx.cfgInts
+                                )
+                                if (result.isNotEmpty()) return result
                             }
-                            val result = scanIntValues(targetInstructions, 0, paramReg, targetCfg!!.successors, targetCfgInts!!)
-                            if (result.isNotEmpty()) return result
                         }
                     }
                 }
@@ -459,16 +384,15 @@ object ForwardValueScanner {
     }
 
     /**
-     * Follow a string register into a called method and scan for string comparisons there.
-     * Mirrors [resolveEnumValues] but for String parameters — detects equals() comparisons
-     * and string switch (hashCode + equals) patterns in the target method.
+     * Follow a string register into a called method and scan for string comparisons there,
+     * reusing [InterproceduralTaintEngine.getMethodContext], feasible-flow successors, and
+     * dynamically resolved strings.
      */
     fun resolveStringEnumValues(
-        classIndex: Map<String, DexBackedClassDef>,
+        taintEngine: InterproceduralTaintEngine,
         instructions: List<Instruction>,
         startIndex: Int,
         stringReg: Int,
-        cfgStrings: Array<Map<Int, String>?>,
         successors: Array<IntArray>
     ): List<String> {
         val visited = mutableSetOf<RegState>()
@@ -507,53 +431,38 @@ object ForwardValueScanner {
                 if (ref is MethodReference && !DexUtils.isFrameworkClass(ref.definingClass)) {
                     val isStatic = instr.opcode == Opcode.INVOKE_STATIC ||
                         instr.opcode == Opcode.INVOKE_STATIC_RANGE
-                    val argCount = when (instr) {
-                        is Instruction35c -> instr.registerCount
-                        is Instruction3rc -> instr.registerCount
-                        else -> 0
-                    }
+                    val argCount = DexUtils.getArgCount(instr)
 
-                    val targetClass = classIndex[ref.definingClass]
-                    val targetMethod = targetClass?.methods?.find { m ->
-                        m.name == ref.name &&
-                            m.returnType == ref.returnType &&
-                            m.parameterTypes.size == ref.parameterTypes.size &&
-                            m.parameterTypes.zip(ref.parameterTypes).all { (a, b) -> a.toString() == b.toString() }
-                    }
-                    val impl = targetMethod?.implementation
-                    if (impl != null) {
-                        val targetIsStatic = targetMethod.accessFlags and 0x0008 != 0
-                        val paramSize = computeParamSize(ref, targetIsStatic)
-                        var targetInstructions: List<Instruction>? = null
-                        var targetCfg: MethodCFG? = null
-                        var targetCfgStrings: Array<Map<Int, String>?>? = null
+                    val targetMethod = taintEngine.resolveMethod(ref.definingClass, ref.name, ref.parameterTypes)
+                    val targetCtx = targetMethod?.let { taintEngine.getMethodContext(it) }
+                    if (targetMethod != null && targetCtx != null && targetCtx.instructions.isNotEmpty()) {
+                        val targetIsStatic = (targetMethod.accessFlags and 0x0008) != 0
+                        val firstReg = DexUtils.firstParamReg(
+                            ref.parameterTypes, targetIsStatic, targetCtx.implementation.registerCount
+                        )
+                        if (firstReg >= 0) {
+                            for (wordPos in 0 until argCount) {
+                                if (DexUtils.getArgReg(instr, wordPos) != trackedReg) continue
+                                val paramIndex = DexUtils.wordPosToParamIndex(ref, isStatic, wordPos) ?: continue
+                                val paramType = ref.parameterTypes[paramIndex].toString()
+                                if (paramType != "Ljava/lang/String;") continue
 
-                        for (wordPos in 0 until argCount) {
-                            if (DexUtils.getArgReg(instr, wordPos) != trackedReg) continue
-                            val paramIndex = DexUtils.wordPosToParamIndex(ref, isStatic, wordPos) ?: continue
-                            val paramType = ref.parameterTypes[paramIndex].toString()
-                            if (paramType != "Ljava/lang/String;") continue
+                                val regOffset = DexUtils.paramIndexToWordPos(ref.parameterTypes, targetIsStatic, paramIndex)
+                                val paramReg = firstReg + regOffset
 
-                            val regOffset = DexUtils.paramIndexToWordPos(ref.parameterTypes, targetIsStatic, paramIndex)
-                            val paramReg = impl.registerCount - paramSize + regOffset
+                                val targetStrings = targetCtx.resolvedStrings
+                                val targetSucc = targetCtx.feasibleSuccessors
 
-                            if (targetInstructions == null) {
-                                targetInstructions = impl.instructions.toList()
-                                targetCfg = MethodCFG(targetInstructions, impl.tryBlocks)
-                                targetCfgStrings = targetCfg.computeStringRegisters()
+                                val switchValues = scanStringSwitchValues(
+                                    targetCtx.instructions, 0, paramReg, targetStrings, targetSucc
+                                )
+                                if (switchValues.isNotEmpty()) return switchValues
+
+                                val scanResult = scanStringValues(
+                                    targetCtx.instructions, 0, paramReg, targetStrings, targetSucc
+                                )
+                                if (scanResult.values.isNotEmpty()) return scanResult.values
                             }
-
-                            // First try: CFG-aware scan for string switch (hashCode + equals)
-                            val switchValues = scanStringSwitchValues(
-                                targetInstructions, 0, paramReg, targetCfgStrings!!, targetCfg!!.successors
-                            )
-                            if (switchValues.isNotEmpty()) return switchValues
-
-                            // Fallback: CFG-aware scan for direct equals comparisons
-                            val scanResult = scanStringValues(
-                                targetInstructions, 0, paramReg, targetCfgStrings, targetCfg.successors
-                            )
-                            if (scanResult.values.isNotEmpty()) return scanResult.values
                         }
                     }
                 }
@@ -566,7 +475,6 @@ object ForwardValueScanner {
 
     // --- Private helpers ---
 
-    /** Enqueue CFG successors with a tracked register into the BFS queue. */
     private fun enqueueRegSuccessors(
         queue: ArrayDeque<RegState>,
         visited: MutableSet<RegState>,
@@ -580,10 +488,6 @@ object ForwardValueScanner {
         }
     }
 
-    /**
-     * CFG-aware scan for equals() comparisons on [stringReg] across reachable switch targets.
-     * Follows move-object aliases and stops each path when [stringReg] is overwritten.
-     */
     private fun scanStringSwitchValues(
         instructions: List<Instruction>,
         startIndex: Int,
@@ -652,7 +556,12 @@ object ForwardValueScanner {
         return false
     }
 
-    /** Extract the string constant being compared to [trackedReg] in an equals call. */
+    private fun isStringContainsCall(ref: MethodReference): Boolean =
+        (ref.definingClass == "Ljava/lang/String;" &&
+            (ref.name == "contains" || ref.name == "indexOf")) ||
+            (ref.definingClass == "Lkotlin/text/StringsKt;" &&
+                (ref.name == "contains" || ref.name == "contains\$default"))
+
     private fun extractComparedValue(
         arg0: Int?,
         arg1: Int?,
@@ -666,11 +575,6 @@ object ForwardValueScanner {
         }
     }
 
-    /**
-     * CFG-aware mini-scan for equals comparisons on a Uri component register
-     * (from getHost/getScheme/getPath). Walks reachable instructions via [successors],
-     * qualifies values based on the component type, and adds to [values].
-     */
     private fun collectUriComponentValues(
         values: MutableSet<String>,
         instructions: List<Instruction>,
@@ -729,7 +633,6 @@ object ForwardValueScanner {
         }
     }
 
-    /** Qualify a raw comparison value based on which Uri component it came from. */
     private fun qualifyUriComponent(value: String, componentName: String): String {
         return when (componentName) {
             "getHost" -> "https://$value/"
@@ -738,7 +641,6 @@ object ForwardValueScanner {
         }
     }
 
-    /** Find switch payload values for a packed-switch or sparse-switch instruction. */
     private fun findSwitchPayload(instructions: List<Instruction>, switchIndex: Int): List<Int>? {
         val switchInstr = instructions[switchIndex]
         if (switchInstr !is OffsetInstruction) return null
@@ -764,14 +666,4 @@ object ForwardValueScanner {
     }
 
     private val URI_COMPONENT_METHODS = setOf("getHost", "getScheme", "getPath")
-
-    /** Compute total parameter register slots for a method reference (including 'this' for virtual). */
-    private fun computeParamSize(ref: MethodReference, isStatic: Boolean): Int {
-        var size = if (isStatic) 0 else 1
-        for (pType in ref.parameterTypes) {
-            val t = pType.toString()
-            size += if (t == "J" || t == "D") 2 else 1
-        }
-        return size
-    }
 }

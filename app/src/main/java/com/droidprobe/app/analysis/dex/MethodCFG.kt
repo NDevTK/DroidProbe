@@ -23,13 +23,25 @@ import com.android.tools.smali.dexlib2.iface.reference.StringReference
 import com.android.tools.smali.dexlib2.iface.reference.TypeReference
 
 /**
- * Per-method shared instruction list with lazily computed CFG and string register map.
- * Constructed once per method and shared across all Pass 2 extractors so MethodCFG +
- * computeStringRegisters() executes at most once per method.
+ * Per-method R8 discriminant context for instance methods on horizontally-merged leaf classes.
+ */
+data class ThisDiscriminantContext(
+    val discInfo: InterproceduralTaintEngine.DiscriminantFieldInfo,
+    val thisReg: Int,
+    val thisAliases: Array<Set<Int>?>,
+    val thisTagAtInstr: Array<Int?>
+)
+
+/**
+ * Per-method shared instruction list with lazily computed CFG, feasible-flow intervals,
+ * dynamic/resource string values, reflection resolution, and R8 discriminant context.
+ * Constructed once per method and shared across all Pass 2 extractors and [InterproceduralTaintEngine]
+ * so each analysis executes at most once per method.
  */
 class MethodContext(
     val method: DexBackedMethod,
     val implementation: MethodImplementation,
+    val engine: InterproceduralTaintEngine? = null,
     val instructions: List<Instruction> = implementation.instructions.toList()
 ) {
     val cfg: MethodCFG by lazy(LazyThreadSafetyMode.NONE) {
@@ -48,18 +60,87 @@ class MethodContext(
         cfg.computeClassRegisters()
     }
 
+    /** Pruned CFG with interval abstract interpretation, dead branch/switch/catch pruning. */
+    val feasibleFlow: MethodCFG.FeasibleFlowResult by lazy(LazyThreadSafetyMode.NONE) {
+        engine?.computeFeasibleFlow(instructions, cfg) ?: cfg.computeFeasibleFlow()
+    }
+
+    /** Reflective call/class/string resolution (only runs when Java reflection APIs appear). */
+    val reflectionInfo: ReflectionResolver.MethodReflectionInfo? by lazy(LazyThreadSafetyMode.NONE) {
+        val eng = engine ?: return@lazy null
+        if (!eng.reflectionResolver.containsReflection(instructions)) return@lazy null
+        eng.reflectionResolver.analyze(
+            classType = method.definingClass,
+            method = method,
+            impl = implementation,
+            instructions = instructions,
+            cfg = cfg,
+            feasibleFlow = feasibleFlow
+        )
+    }
+
+    /**
+     * Unified CFG-resolved strings combining `const-string`, `StringBuilder`/`StringBuffer`
+     * (`append`/`reverse`/`toString`), `String.concat`/`substring`, `Context.getString(R.string.*)`
+     * via `resources.arsc`, static `String` fields, intraprocedural `this.field` strings, and
+     * feasible-flow dead-branch pruning. Falls back to [cfgStrings] in O(1) for plain methods.
+     */
+    val resolvedStrings: Array<Map<Int, String>?> by lazy(LazyThreadSafetyMode.NONE) {
+        reflectionInfo?.let { return@lazy it.resolvedStrings }
+        val eng = engine
+        if (eng != null && eng.reflectionResolver.containsDynamicStringOps(instructions)) {
+            eng.reflectionResolver.evaluateStrings(instructions, cfg, feasibleFlow)
+        } else if (feasibleFlow.hasPrunedEdges) {
+            cfg.computeStringRegisters(feasibleFlow)
+        } else {
+            cfgStrings
+        }
+    }
+
+    /** Unified CFG-resolved `Class<?>` descriptors (including `Class.forName` / dead-branch pruning). */
+    val resolvedClasses: Array<Map<Int, String>?> by lazy(LazyThreadSafetyMode.NONE) {
+        reflectionInfo?.let { return@lazy it.classObjTypes }
+        if (feasibleFlow.hasPrunedEdges) cfg.computeClassRegisters(feasibleFlow) else cfgClasses
+    }
+
+    /** Resolve constant `int` register value at [idx] using feasible-flow intervals + static int fields. */
+    fun resolveIntAt(idx: Int, reg: Int): Int? {
+        feasibleFlow.intervals.getOrNull(idx)?.get(reg)?.constVal()?.let { return it }
+        cfgInts.getOrNull(idx)?.get(reg)?.let { return it }
+        return engine?.resolveIntAt(instructions, cfg, cfgInts, idx, reg)
+    }
+
+    /** Lazily computed R8 horizontal-merging discriminant context for non-static non-`<init>` methods. */
+    val thisDiscriminant: ThisDiscriminantContext? by lazy(LazyThreadSafetyMode.NONE) {
+        val eng = engine ?: return@lazy null
+        if ((method.accessFlags and 0x0008) != 0 || method.name == "<init>") return@lazy null
+        val discInfo = eng.getDiscriminantField(method.definingClass) ?: return@lazy null
+        val thisReg = DexUtils.parameterWordToReg(method, implementation)[0] ?: return@lazy null
+        val thisAliases = cfg.computeRegisterMoveAliases(thisReg)
+        val thisTagAt = cfg.computeThisTagAtInstructions(
+            thisReg, discInfo.definingClass, discInfo.fieldName, cfgInts, discInfo.knownTags, thisAliases
+        )
+        ThisDiscriminantContext(discInfo, thisReg, thisAliases, thisTagAt)
+    }
+
     val successors: Array<IntArray>
         get() = cfg.successors
+
+    val feasibleSuccessors: Array<IntArray>
+        get() = feasibleFlow.feasibleSuccessors
 
     companion object {
         fun keyFor(method: Method): String =
             "${method.name}(${method.parameterTypes.joinToString("")})${method.returnType}"
 
-        fun buildForClass(classDef: DexBackedClassDef): Map<String, MethodContext> {
+        fun buildForClass(
+            classDef: DexBackedClassDef,
+            engine: InterproceduralTaintEngine? = null
+        ): Map<String, MethodContext> {
             val map = HashMap<String, MethodContext>()
             for (method in classDef.methods) {
                 val impl = method.implementation ?: continue
-                map[keyFor(method)] = MethodContext(method, impl)
+                map[keyFor(method)] = MethodContext(method, impl, engine)
             }
             return map
         }
@@ -116,7 +197,8 @@ class MethodCFG(
         val intervals: Array<Map<Int, IntInterval>?>,
         val reachable: BooleanArray,
         val feasibleSuccessors: Array<IntArray>,
-        val feasibleNormalSuccessors: Array<IntArray>
+        val feasibleNormalSuccessors: Array<IntArray>,
+        val hasPrunedEdges: Boolean = false
     )
 
     /** For each instruction index → array of successor indices (including implicit exception-handler edges). */
@@ -298,11 +380,13 @@ class MethodCFG(
      */
     private fun <T> runMustAgreeDataflow(
         initialEntry: Map<Int, T> = emptyMap(),
+        feasibleFlow: FeasibleFlowResult? = null,
         transfer: (Instruction, Map<Int, T>) -> Map<Int, T>
     ): Array<Map<Int, T>?> {
         val n = instructions.size
         if (n == 0) return emptyArray()
 
+        val edgeSuccessors = feasibleFlow?.feasibleSuccessors ?: successors
         val preState = arrayOfNulls<MutableMap<Int, T>>(n)
         preState[0] = initialEntry.toMutableMap()
 
@@ -324,7 +408,7 @@ class MethodCFG(
             if (oldPost != null && oldPost == post) continue
             postState[i] = post.toMap()
 
-            for (s in successors[i]) {
+            for (s in edgeSuccessors[i]) {
                 val oldPre = preState[s]
                 if (oldPre == null) {
                     preState[s] = post.toMutableMap()
@@ -351,8 +435,8 @@ class MethodCFG(
         return Array(n) { preState[it]?.toMap() }
     }
 
-    fun computeStringRegisters(): Array<Map<Int, String>?> =
-        runMustAgreeDataflow(transfer = ::applyTransfer)
+    fun computeStringRegisters(feasibleFlow: FeasibleFlowResult? = null): Array<Map<Int, String>?> =
+        runMustAgreeDataflow(feasibleFlow = feasibleFlow, transfer = ::applyTransfer)
 
     /**
      * Apply the transfer function for a single instruction (string constants).
@@ -415,8 +499,8 @@ class MethodCFG(
      * Forward dataflow analysis: compute which `const-class` type descriptor each register
      * provably holds at every reachable instruction (must-agree intersection merge).
      */
-    fun computeClassRegisters(): Array<Map<Int, String>?> =
-        runMustAgreeDataflow(transfer = ::applyClassTransfer)
+    fun computeClassRegisters(feasibleFlow: FeasibleFlowResult? = null): Array<Map<Int, String>?> =
+        runMustAgreeDataflow(feasibleFlow = feasibleFlow, transfer = ::applyClassTransfer)
 
     private fun applyClassTransfer(
         instr: Instruction,
@@ -530,6 +614,7 @@ class MethodCFG(
     fun computeObjectIds(
         initialSeedRegs: Set<Int> = emptySet(),
         allocateUnknownCallResults: Boolean = false,
+        feasibleFlow: FeasibleFlowResult? = null,
         resolveFieldLoad: (
             instrIdx: Int,
             fieldRef: FieldReference
@@ -544,6 +629,7 @@ class MethodCFG(
         val n = instructions.size
         if (n == 0) return emptyArray()
 
+        val edgeSuccessors = feasibleFlow?.feasibleSuccessors ?: successors
         val regObjectsAt = arrayOfNulls<MutableMap<Int, MutableSet<Int>>>(n)
         val initialState = HashMap<Int, MutableSet<Int>>(initialSeedRegs.size)
         for (r in initialSeedRegs) {
@@ -627,7 +713,7 @@ class MethodCFG(
                 else -> pre
             }
 
-            for (s in successors[i]) {
+            for (s in edgeSuccessors[i]) {
                 val target = regObjectsAt[s]
                 if (target == null) {
                     val copy = HashMap<Int, MutableSet<Int>>(post.size)
@@ -1035,11 +1121,20 @@ class MethodCFG(
             }
         }
 
+        var hasPrunedEdges = false
+        for (i in 0 until n) {
+            if (!reachable[i] || feasSucc[i].size < successors[i].size) {
+                hasPrunedEdges = true
+                break
+            }
+        }
+
         return FeasibleFlowResult(
             intervals = Array(n) { intervalsAt[it] },
             reachable = reachable,
             feasibleSuccessors = Array(n) { feasSucc[it].toIntArray() },
-            feasibleNormalSuccessors = Array(n) { feasNormSucc[it].toIntArray() }
+            feasibleNormalSuccessors = Array(n) { feasNormSucc[it].toIntArray() },
+            hasPrunedEdges = hasPrunedEdges
         )
     }
 
@@ -1111,12 +1206,13 @@ class MethodCFG(
         tagFieldDefiningClass: String,
         tagFieldName: String,
         cfgInts: Array<Map<Int, Int>?>,
-        knownTags: Set<Int> = emptySet()
+        knownTags: Set<Int> = emptySet(),
+        precomputedThisAliases: Array<Set<Int>?>? = null
     ): Array<Int?> {
         val n = instructions.size
         if (n == 0 || thisReg < 0) return arrayOfNulls(n)
 
-        val thisAliases = computeRegisterMoveAliases(thisReg)
+        val thisAliases = precomputedThisAliases ?: computeRegisterMoveAliases(thisReg)
 
         // 1. Track registers holding `this.<tagField>` across moves
         val tagRegsAt = arrayOfNulls<MutableSet<Int>>(n)

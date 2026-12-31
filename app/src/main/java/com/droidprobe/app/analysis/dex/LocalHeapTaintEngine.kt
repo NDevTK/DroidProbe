@@ -12,16 +12,16 @@ import com.android.tools.smali.dexlib2.iface.instruction.VariableRegisterInstruc
 import com.android.tools.smali.dexlib2.iface.reference.FieldReference
 import com.android.tools.smali.dexlib2.iface.reference.MethodReference
 import com.android.tools.smali.dexlib2.iface.reference.TypeReference
-import com.droidprobe.app.analysis.dex.InterproceduralTaintEngine.Companion.getMoveResultAnyRegister
-import com.droidprobe.app.analysis.dex.InterproceduralTaintEngine.Companion.hasAnyRegIn
-import com.droidprobe.app.analysis.dex.InterproceduralTaintEngine.Companion.isAgetOpcode
-import com.droidprobe.app.analysis.dex.InterproceduralTaintEngine.Companion.isAputOpcode
-import com.droidprobe.app.analysis.dex.InterproceduralTaintEngine.Companion.isIgetOpcode
-import com.droidprobe.app.analysis.dex.InterproceduralTaintEngine.Companion.isIputOpcode
-import com.droidprobe.app.analysis.dex.InterproceduralTaintEngine.Companion.isMoveWide
-import com.droidprobe.app.analysis.dex.InterproceduralTaintEngine.Companion.isNumericCastOpcode
-import com.droidprobe.app.analysis.dex.InterproceduralTaintEngine.Companion.isSgetOpcode
-import com.droidprobe.app.analysis.dex.InterproceduralTaintEngine.Companion.isSputOpcode
+import com.droidprobe.app.analysis.dex.DexUtils.getMoveResultRegister
+import com.droidprobe.app.analysis.dex.DexUtils.hasAnyRegIn
+import com.droidprobe.app.analysis.dex.DexUtils.isAgetOpcode
+import com.droidprobe.app.analysis.dex.DexUtils.isAputOpcode
+import com.droidprobe.app.analysis.dex.DexUtils.isIgetOpcode
+import com.droidprobe.app.analysis.dex.DexUtils.isIputOpcode
+import com.droidprobe.app.analysis.dex.DexUtils.isMoveWide
+import com.droidprobe.app.analysis.dex.DexUtils.isNumericCastOpcode
+import com.droidprobe.app.analysis.dex.DexUtils.isSgetOpcode
+import com.droidprobe.app.analysis.dex.DexUtils.isSputOpcode
 
 /**
  * Flow-, object-, field-, index-, and key-sensitive intraprocedural heap taint engine with
@@ -730,7 +730,15 @@ class LocalHeapTaintEngine(private val engine: InterproceduralTaintEngine) {
                         if (isMoveWide(op)) removePts(ins.registerA + 1)
                     }
                     op == Opcode.CHECK_CAST -> {
-                        // Preserve pts and taint across upcasts/downcasts
+                        if (config.killOnCheckCastNotIn.isNotEmpty() &&
+                            ins is OneRegisterInstruction && ins is ReferenceInstruction &&
+                            ins.registerA in pre.taintedRegs
+                        ) {
+                            val targetType = (ins.reference as? TypeReference)?.type
+                            if (targetType != null && targetType !in config.killOnCheckCastNotIn) {
+                                removeTaint(ins.registerA)
+                            }
+                        }
                     }
 
                     // Numeric primitive casts
@@ -1024,7 +1032,7 @@ class LocalHeapTaintEngine(private val engine: InterproceduralTaintEngine) {
                     // FILLED_NEW_ARRAY -> initialize array element taint & pts for following MOVE_RESULT_OBJECT
                     (op == Opcode.FILLED_NEW_ARRAY || op == Opcode.FILLED_NEW_ARRAY_RANGE) &&
                         ins is VariableRegisterInstruction -> {
-                        val resReg = getMoveResultAnyRegister(instructions, idx)
+                        val resReg = getMoveResultRegister(instructions, idx)
                         if (resReg != null && idx + 2 < n) {
                             val arrId = idx + 1
                             var idxTaint = IndexTaint()
@@ -1050,12 +1058,48 @@ class LocalHeapTaintEngine(private val engine: InterproceduralTaintEngine) {
 
                         var propagatedResult = callbackTaintedMoveResult
 
+                        // Domain-configured receiver taint kill (e.g. Intent.setComponent/setClass/setPackage)
+                        val killMethods = config.killReceiverOnMethods[dc]
+                        if (killMethods != null && mn in killMethods && !isSt) {
+                            val recv = DexUtils.getArgReg(ins, 0)
+                            if (recv != null) {
+                                removeTaint(recv)
+                                val rIds = pre.pts[recv]
+                                if (rIds != null && rIds.size == 1) {
+                                    val targetOid = rIds.first()
+                                    for (r in curTaint().toList()) {
+                                        if (pre.pts[r] == setOf(targetOid)) removeTaint(r)
+                                    }
+                                }
+                            }
+                        }
+
+                        // Standard null-check passthrough helpers (Objects.requireNonNull*, Preconditions.checkNotNull)
+                        if (!propagatedResult &&
+                            ((dc == "Ljava/util/Objects;" && (mn == "requireNonNull" || mn == "requireNonNullElseGet" || mn == "requireNonNullElse")) ||
+                                ((dc == "Lcom/google/common/base/Preconditions;" || dc == "Lcom/google/android/gms/common/internal/Preconditions;") && mn == "checkNotNull"))
+                        ) {
+                            val a0 = DexUtils.getArgReg(ins, 0)
+                            val a1 = if (mn == "requireNonNullElse") DexUtils.getArgReg(ins, 1) else null
+                            if ((a0 != null && a0 in pre.taintedRegs) || (a1 != null && a1 in pre.taintedRegs)) {
+                                propagatedResult = true
+                            }
+                            val p0 = a0?.let { pre.pts[it] }
+                            val p1 = a1?.let { pre.pts[it] }
+                            val mergedPts = when {
+                                p0 != null && p1 != null -> p0 + p1
+                                p0 != null -> p0
+                                else -> p1
+                            }
+                            if (!mergedPts.isNullOrEmpty()) moveResultPtsOverride = mergedPts
+                        }
+
                         // Reflective fresh allocations: Array.newInstance / Class.newInstance / Constructor.newInstance
                         if ((dc == "Ljava/lang/reflect/Array;" && mn == "newInstance") ||
                             (dc == "Ljava/lang/Class;" && mn == "newInstance") ||
                             (dc == "Ljava/lang/reflect/Constructor;" && mn == "newInstance")
                         ) {
-                            val resReg = getMoveResultAnyRegister(instructions, idx)
+                            val resReg = getMoveResultRegister(instructions, idx)
                             if (resReg != null) {
                                 moveResultPtsOverride = setOf(idx + 1)
                                 moveResultTaintOverride = false
@@ -1351,6 +1395,12 @@ class LocalHeapTaintEngine(private val engine: InterproceduralTaintEngine) {
                                 dc == "Ljava/lang/String;" && mn in InterproceduralTaintEngine.STRING_PROPAGATING_METHODS -> {
                                     if (hasAnyRegIn(ins, pre.taintedRegs, 0)) propagatedResult = true
                                 }
+                                ((dc == "Landroid/net/Uri;" || dc == "Ljava/net/URLDecoder;") && mn == "decode") -> {
+                                    if (hasAnyRegIn(ins, pre.taintedRegs, 0)) propagatedResult = true
+                                }
+                                dc == "Lkotlin/text/StringsKt;" && ref.returnType == "Ljava/lang/String;" -> {
+                                    if (hasAnyRegIn(ins, pre.taintedRegs, 0)) propagatedResult = true
+                                }
                                 (dc == "Ljava/lang/CharSequence;" || dc == "Landroid/text/Editable;" ||
                                     dc == "Landroid/text/SpannableStringBuilder;") &&
                                     (mn == "toString" || mn == "subSequence") -> {
@@ -1536,6 +1586,15 @@ class LocalHeapTaintEngine(private val engine: InterproceduralTaintEngine) {
                                 dc == "Ljava/util/Iterator;" && mn == "next" -> {
                                     if (DexUtils.getArgReg(ins, 0)?.let { it in pre.taintedRegs } == true) propagatedResult = true
                                 }
+                                dc == "Landroid/content/Intent;" && mn == "<init>" &&
+                                    ref.parameterTypes.size == 1 && ref.parameterTypes[0].toString() == "Landroid/content/Intent;" -> {
+                                    val recv = DexUtils.getArgReg(ins, 0)
+                                    val src = DexUtils.getArgReg(ins, 1)
+                                    if (recv != null && src != null && src in pre.taintedRegs) addTaint(recv)
+                                }
+                                dc == "Landroid/content/Intent;" && (mn == "cloneFilter" || mn == "createChooser") -> {
+                                    if (DexUtils.getArgReg(ins, 0)?.let { it in pre.taintedRegs } == true) propagatedResult = true
+                                }
                                 dc == "Landroid/content/Intent;" &&
                                     (mn == "setAction" || mn == "setData" || mn == "setType" || mn == "setDataAndType" || mn == "putExtra" || mn == "putExtras") -> {
                                     val recv = DexUtils.getArgReg(ins, 0)
@@ -1614,15 +1673,85 @@ class LocalHeapTaintEngine(private val engine: InterproceduralTaintEngine) {
                             }
                         }
 
-                        // File / Uri wrappers
-                        if (!propagatedResult && config.propagateFilesAndUris && pre.taintedRegs.isNotEmpty()) {
+                        // File / Path / Uri wrappers + optional canonical-path prefix sanitization
+                        if (config.propagateFilesAndUris) {
                             when {
-                                dc == "Ljava/io/File;" && mn == "<init>" -> {
+                                config.killOnCanonicalPathCheck &&
+                                    ((dc == "Ljava/io/File;" && (mn == "getCanonicalPath" || mn == "getCanonicalFile")) ||
+                                        (dc == "Ljava/nio/file/Path;" && (mn == "normalize" || mn == "toRealPath"))) -> {
+                                    val recv = DexUtils.getArgReg(ins, 0)
+                                    if (recv != null && recv in pre.taintedRegs) {
+                                        val resId = idx + 1
+                                        val origins = pre.pts[recv]?.takeIf { it.isNotEmpty() } ?: setOf(CANON_REG_BASE - recv)
+                                        setFieldPts(resId to CANON_ORIGIN_SLOT, origins)
+                                        moveResultPtsOverride = setOf(resId)
+                                        propagatedResult = true
+                                    }
+                                }
+                                config.killOnCanonicalPathCheck &&
+                                    ((dc == "Ljava/io/File;" && (mn == "getPath" || mn == "getAbsolutePath" || mn == "toString")) ||
+                                        (dc == "Ljava/nio/file/Path;" && mn == "toString")) -> {
+                                    val recv = DexUtils.getArgReg(ins, 0)
+                                    val origins = recv?.let { r ->
+                                        pre.pts[r].orEmpty().flatMap { oid -> pre.fieldPts[oid to CANON_ORIGIN_SLOT].orEmpty() }.toSet()
+                                    }.orEmpty()
+                                    if (origins.isNotEmpty()) {
+                                        val resId = idx + 1
+                                        setFieldPts(resId to CANON_ORIGIN_SLOT, origins)
+                                        moveResultPtsOverride = setOf(resId)
+                                        propagatedResult = true
+                                    } else if (recv != null && recv in pre.taintedRegs) {
+                                        propagatedResult = true
+                                    }
+                                }
+                                config.killOnCanonicalPathCheck &&
+                                    ((dc == "Ljava/lang/String;" && (mn == "startsWith" || mn == "regionMatches")) ||
+                                        (dc == "Ljava/nio/file/Path;" && mn == "startsWith") ||
+                                        (dc == "Lkotlin/text/StringsKt;" && (mn == "startsWith" || mn == "startsWith\$default")) ||
+                                        (!DexUtils.isFrameworkClass(dc) && ref.returnType == "Z" &&
+                                            pre.fieldPts.isNotEmpty() &&
+                                            engine.summarizeStringPrefixCheckParams(ref, depth + 1).isNotEmpty())) -> {
+                                    val checkedWords = if (DexUtils.isFrameworkClass(dc)) {
+                                        listOf(0)
+                                    } else {
+                                        engine.summarizeStringPrefixCheckParams(ref, depth + 1).toList()
+                                    }
+                                    for (cw in checkedWords) {
+                                        val cReg = DexUtils.getArgReg(ins, cw) ?: continue
+                                        val originIds = pre.pts[cReg].orEmpty()
+                                            .flatMap { oid -> pre.fieldPts[oid to CANON_ORIGIN_SLOT].orEmpty() }
+                                            .toSet()
+                                        if (originIds.isNotEmpty()) {
+                                            removeTaint(cReg)
+                                            for (r in curTaint().toList()) {
+                                                if ((CANON_REG_BASE - r) in originIds ||
+                                                    pre.pts[r]?.any { it in originIds } == true
+                                                ) {
+                                                    removeTaint(r)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                !propagatedResult && pre.taintedRegs.isNotEmpty() && dc == "Ljava/io/File;" && mn == "<init>" -> {
                                     val recv = DexUtils.getArgReg(ins, 0)
                                     if (recv != null && hasAnyRegIn(ins, pre.taintedRegs, 1)) addTaint(recv)
                                 }
-                                (dc == "Ljava/io/File;" && mn in FILE_PROP_METHODS) ||
-                                    (dc == "Landroid/net/Uri;" && mn in URI_PROP_METHODS) -> {
+                                !propagatedResult && pre.taintedRegs.isNotEmpty() &&
+                                    ((dc == "Ljava/nio/file/Paths;" && mn == "get") ||
+                                        (dc == "Ljava/nio/file/Path;" && mn == "resolve") ||
+                                        (dc == "Lkotlin/io/FilesKt;" && mn == "resolve") ||
+                                        (dc == "Ljava/io/File;" && mn == "getAbsoluteFile")) -> {
+                                    if (hasAnyRegIn(ins, pre.taintedRegs, 0)) {
+                                        propagatedResult = true
+                                        if (config.killOnCanonicalPathCheck) {
+                                            moveResultPtsOverride = setOf(idx + 1)
+                                        }
+                                    }
+                                }
+                                !propagatedResult && pre.taintedRegs.isNotEmpty() &&
+                                    ((dc == "Ljava/io/File;" && mn in FILE_PROP_METHODS) ||
+                                        (dc == "Landroid/net/Uri;" && mn in URI_PROP_METHODS)) -> {
                                     if (hasAnyRegIn(ins, pre.taintedRegs, 0)) propagatedResult = true
                                 }
                             }
@@ -2022,7 +2151,7 @@ class LocalHeapTaintEngine(private val engine: InterproceduralTaintEngine) {
                 // If this invoke/filled-new-array produced a taint or points-to result for its immediate MOVE_RESULT*,
                 // apply it directly across the MOVE_RESULT* into idx + 2 so we don't also push an untainted ghost state.
                 val resReg = if (moveResultTaintOverride != null || moveResultPtsOverride != null) {
-                    getMoveResultAnyRegister(instructions, idx)
+                    getMoveResultRegister(instructions, idx)
                 } else null
 
                 val normalSuccs = feasibleFlow.feasibleNormalSuccessors[idx]
@@ -2088,12 +2217,16 @@ class LocalHeapTaintEngine(private val engine: InterproceduralTaintEngine) {
         private const val LAZY_ID_START = -100_000
         private const val FORMATTER_OUT_SLOT = "<formatter_out>"
         private const val BUFFER_TAINT_SLOT = "<buf_taint>"
+        private const val CANON_ORIGIN_SLOT = "<canon_origin>"
+        private const val CANON_REG_BASE = -50_000
 
         private val EMPTY_PTS_KEY = PtsKey(emptyMap())
 
         private val FILE_PROP_METHODS = setOf("getPath", "getAbsolutePath", "getCanonicalPath", "toString")
         private val URI_PROP_METHODS = setOf(
-            "fromFile", "parse", "toString", "getPath", "getEncodedPath", "getLastPathSegment", "getQueryParameter"
+            "fromFile", "parse", "decode", "toString",
+            "getPath", "getEncodedPath", "getLastPathSegment",
+            "getQueryParameter", "getFragment", "getSchemeSpecificPart"
         )
 
         private val MEMORY_WRITER_STREAM_CLASSES = setOf(

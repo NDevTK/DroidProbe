@@ -11,27 +11,15 @@ import com.droidprobe.app.data.model.OrderedBroadcastInfo
  * Detects ordered broadcast patterns in BroadcastReceiver subclasses:
  * - `setResultCode()` / `setResultData()` / `setResultExtras(Bundle)` / `setResult(...)`
  * - `abortBroadcast()`
- * - `Bundle`/`BaseBundle`/`PersistableBundle` `put*` keys scoped via CFG object-identity tracking
- *   specifically to `Bundle` instances returned by `getResultExtras()` or flowing into
- *   `setResultExtras()` / `setResult()` (including `Bundle(Bundle)` / `putAll` / `deepCopy`)
+ * - `Bundle`/`BaseBundle`/`PersistableBundle` `put*` keys scoped via feasible-flow CFG
+ *   object-identity tracking specifically to `Bundle` instances returned by `getResultExtras()`
+ *   or flowing into `setResultExtras()` / `setResult()`.
  */
 class OrderedBroadcastExtractor(
-    private val classHierarchy: Map<String, String>
+    private val taintEngine: InterproceduralTaintEngine
 ) {
+    private val classHierarchy: Map<String, String> get() = taintEngine.classHierarchy
     private val results = mutableListOf<OrderedBroadcastInfo>()
-
-    private val RECEIVER_BASE_CLASSES = setOf(
-        "Landroid/content/BroadcastReceiver;",
-        "Landroid/appwidget/AppWidgetProvider;",
-        "Landroid/app/admin/DeviceAdminReceiver;",
-        "Landroidx/legacy/content/WakefulBroadcastReceiver;"
-    )
-
-    private val BUNDLE_CLASSES = setOf(
-        "Landroid/os/Bundle;",
-        "Landroid/os/BaseBundle;",
-        "Landroid/os/PersistableBundle;"
-    )
 
     fun process(
         classDef: DexBackedClassDef,
@@ -46,15 +34,25 @@ class OrderedBroadcastExtractor(
         val resultExtrasKeys = mutableSetOf<String>()
 
         for (method in classDef.methods) {
-            val impl = method.implementation ?: continue
+            if (method.implementation == null) continue
             val ctx = methodContexts[MethodContext.keyFor(method)]
-            val instructions = ctx?.instructions ?: impl.instructions.toList()
+                ?: taintEngine.getMethodContext(method)
+                ?: continue
+            val instructions = ctx.instructions
             if (instructions.isEmpty()) continue
 
-            // First pass: check ordered-broadcast methods in this method
+            // Fast syntactic pre-check before touching feasibleFlow
+            val hasOrderedSyntax = instructions.any { instr ->
+                val ref = (instr as? ReferenceInstruction)?.reference as? MethodReference ?: return@any false
+                ref.name in ORDERED_METHODS && isBroadcastReceiverClass(ref.definingClass)
+            }
+            if (!hasOrderedSyntax) continue
+
+            val feasibleFlow = ctx.feasibleFlow
             var methodHasResultExtras = false
             var methodHasOrderedCall = false
-            for (instr in instructions) {
+            for ((idx, instr) in instructions.withIndex()) {
+                if (!feasibleFlow.reachable[idx]) continue
                 val ref = (instr as? ReferenceInstruction)?.reference as? MethodReference ?: continue
                 if (!isBroadcastReceiverClass(ref.definingClass)) continue
                 when (ref.name) {
@@ -82,9 +80,9 @@ class OrderedBroadcastExtractor(
 
             if (!methodHasOrderedCall || !methodHasResultExtras) continue
 
-            val cfg = ctx?.cfg ?: MethodCFG(instructions, impl.tryBlocks)
-            val cfgStrings = ctx?.cfgStrings ?: cfg.computeStringRegisters()
-            resultExtrasKeys.addAll(extractResultBundleKeys(instructions, cfg, cfgStrings))
+            resultExtrasKeys.addAll(
+                extractResultBundleKeys(instructions, ctx.cfg, ctx.resolvedStrings, feasibleFlow)
+            )
         }
 
         val isOrdered = setsResultCode || setsResultData || setsResultExtras || abortsBroadcast
@@ -105,7 +103,8 @@ class OrderedBroadcastExtractor(
     internal fun extractResultBundleKeys(
         instructions: List<Instruction>,
         cfg: MethodCFG,
-        cfgStrings: Array<Map<Int, String>?>
+        cfgStrings: Array<Map<Int, String>?>,
+        feasibleFlow: MethodCFG.FeasibleFlowResult? = null
     ): Set<String> {
         val seedRegs = mutableSetOf<Int>()
         for (instr in instructions) {
@@ -116,7 +115,7 @@ class OrderedBroadcastExtractor(
                 instr is ReferenceInstruction && instr.reference is MethodReference -> {
                     val ref = instr.reference as MethodReference
                     when {
-                        ref.definingClass in BUNDLE_CLASSES -> {
+                        ref.definingClass in DexUtils.BUNDLE_CLASSES -> {
                             DexUtils.getArgReg(instr, 0)?.let { seedRegs.add(it) }
                             DexUtils.getArgReg(instr, 1)?.let { seedRegs.add(it) }
                         }
@@ -133,13 +132,14 @@ class OrderedBroadcastExtractor(
 
         val regObjectsAt = cfg.computeObjectIds(
             initialSeedRegs = seedRegs,
-            allocateUnknownCallResults = true
+            allocateUnknownCallResults = true,
+            feasibleFlow = feasibleFlow
         ) { invokeIdx, prev, prevRef, pre ->
             when {
                 isBroadcastReceiverClass(prevRef.definingClass) && prevRef.name == "getResultExtras" -> {
                     setOf(invokeIdx)
                 }
-                prevRef.definingClass in BUNDLE_CLASSES && prevRef.name == "deepCopy" -> {
+                prevRef.definingClass in DexUtils.BUNDLE_CLASSES && prevRef.name == "deepCopy" -> {
                     DexUtils.getArgReg(prev, 0)?.let { pre[it] }
                 }
                 else -> null
@@ -151,6 +151,7 @@ class OrderedBroadcastExtractor(
         val keysByBundle = mutableMapOf<Int, MutableSet<String>>()
 
         for ((i, instr) in instructions.withIndex()) {
+            if (feasibleFlow != null && !feasibleFlow.reachable[i]) continue
             val pre = regObjectsAt[i] ?: continue
             val ref = (instr as? ReferenceInstruction)?.reference as? MethodReference ?: continue
 
@@ -165,23 +166,25 @@ class OrderedBroadcastExtractor(
                     ref.parameterTypes.size >= 3 -> {
                     DexUtils.getArgReg(instr, 3)?.let { pre[it] }?.let { resultBundleIds.addAll(it) }
                 }
-                ref.definingClass in BUNDLE_CLASSES &&
+                ref.definingClass in DexUtils.BUNDLE_CLASSES &&
                     (ref.name == "putAll" || ref.name == "<init>") &&
                     ref.parameterTypes.size == 1 &&
-                    ref.parameterTypes[0].toString() in BUNDLE_CLASSES -> {
+                    ref.parameterTypes[0].toString() in DexUtils.BUNDLE_CLASSES -> {
                     val dstIds = DexUtils.getArgReg(instr, 0)?.let { pre[it] } ?: continue
                     val srcIds = DexUtils.getArgReg(instr, 1)?.let { pre[it] } ?: continue
                     for (dstId in dstIds) {
                         copiedFromEdges.getOrPut(dstId) { mutableSetOf() }.addAll(srcIds)
                     }
                 }
-                ref.definingClass in BUNDLE_CLASSES &&
+                ref.definingClass in DexUtils.BUNDLE_CLASSES &&
                     ref.name.startsWith("put") &&
                     ref.parameterTypes.isNotEmpty() &&
                     ref.parameterTypes[0].toString() == "Ljava/lang/String;" -> {
                     val recvIds = DexUtils.getArgReg(instr, 0)?.let { pre[it] } ?: continue
                     val keyReg = DexUtils.getArgReg(instr, 1) ?: continue
-                    val key = cfgStrings[i]?.get(keyReg) ?: continue
+                    val key = cfgStrings[i]?.get(keyReg) ?: DexUtils.resolveStringOrStaticField(
+                        instructions, cfg, cfgStrings, i, keyReg, taintEngine::resolveStaticStringField
+                    ) ?: continue
                     for (id in recvIds) {
                         keysByBundle.getOrPut(id) { mutableSetOf() }.add(key)
                     }
@@ -189,7 +192,6 @@ class OrderedBroadcastExtractor(
             }
         }
 
-        // Propagate result-extras membership backward across Bundle(src) / dst.putAll(src)
         val queue = ArrayDeque(resultBundleIds)
         while (queue.isNotEmpty()) {
             val dstId = queue.removeFirst()
@@ -209,13 +211,13 @@ class OrderedBroadcastExtractor(
 
     fun getResults(): List<OrderedBroadcastInfo> = results.toList()
 
-    private fun isBroadcastReceiverClass(className: String): Boolean {
-        var current: String? = className
-        val visited = mutableSetOf<String>()
-        while (current != null && visited.add(current)) {
-            if (current in RECEIVER_BASE_CLASSES) return true
-            current = classHierarchy[current]
-        }
-        return false
+    private fun isBroadcastReceiverClass(className: String): Boolean =
+        DexUtils.isSubclassOfAny(className, DexUtils.RECEIVER_BASE_CLASSES, classHierarchy)
+
+    companion object {
+        private val ORDERED_METHODS = setOf(
+            "setResultCode", "setResultData", "setResultExtras",
+            "setResult", "getResultExtras", "abortBroadcast"
+        )
     }
 }

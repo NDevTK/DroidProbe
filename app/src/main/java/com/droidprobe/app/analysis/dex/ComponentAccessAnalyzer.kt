@@ -21,21 +21,19 @@ import com.droidprobe.app.data.model.ProviderComponent
  *
  * - **Exported `ContentProvider`**: Checks each overridden non-stub IPC entry point (`query`,
  *   `insert`, `bulkInsert`, `update`, `delete`, `openFile`, `openAssetFile`, `openTypedAssetFile`,
- *   `call`) against both non-normal manifest permissions and DEX runtime authorization checks
- *   (`checkCallingPermission`, `enforceCallingPermission`, `Binder.getCallingUid()` /
- *   `getCallingPackage()` + signature/UID verification).
+ *   `call`) against both non-normal manifest permissions and DEX runtime authorization checks.
  * - **Exported `Service`**: Checks overridden start entry points (`onStartCommand`, `onStart`,
  *   `onHandleIntent`, `onHandleWork`) and traces `onBind()` returned `IBinder` / delegate objects
- *   (including fields populated via builders/factories in `onCreate`/`<init>`) for runtime
- *   caller/permission/signature enforcement.
- * - **Dynamic `BroadcastReceiver`**: Inspects `onReceive(Context, Intent)` to distinguish
- *   payload-reading receivers (`get*Extra`/`getExtras`/`getData`/`getClipData`) from action-only
- *   UI/media triggers and detects runtime caller guards.
+ *   for runtime caller/permission/signature enforcement.
+ * - **Dynamic `BroadcastReceiver`**: Inspects `onReceive(Context, Intent)` using feasible-flow
+ *   R8 discriminant isolation to distinguish payload-reading receivers from action-only triggers
+ *   and detect runtime caller guards.
  */
 class ComponentAccessAnalyzer(
-    private val classIndex: Map<String, DexBackedClassDef>,
-    private val classHierarchy: Map<String, String>
+    private val taintEngine: InterproceduralTaintEngine
 ) {
+    private val classIndex: Map<String, DexBackedClassDef> get() = taintEngine.classIndex
+    private val classHierarchy: Map<String, String> get() = taintEngine.classHierarchy
 
     data class ProviderAccessProfile(
         val implementedMethods: Set<String> = emptySet(),
@@ -71,7 +69,7 @@ class ComponentAccessAnalyzer(
         provider: ProviderComponent,
         manifest: ManifestAnalysis
     ): ProviderAccessProfile? {
-        val smali = javaToSmali(provider.name)
+        val smali = DexUtils.javaToSmali(provider.name)
         if (smali !in classIndex) return null
 
         val overridden = findOverriddenMethods(smali, PROVIDER_IPC_METHODS, PROVIDER_STOP_TYPES)
@@ -115,7 +113,7 @@ class ComponentAccessAnalyzer(
         service: ExportedComponent,
         manifest: ManifestAnalysis
     ): ServiceAccessProfile? {
-        val smali = javaToSmali(service.name)
+        val smali = DexUtils.javaToSmali(service.name)
         if (smali !in classIndex) return null
 
         val startOverrides = findOverriddenMethods(smali, SERVICE_START_METHODS, SERVICE_STOP_TYPES)
@@ -170,8 +168,8 @@ class ComponentAccessAnalyzer(
         val onReceive = findOverriddenMethods(recvSmali, setOf("onReceive"), RECEIVER_STOP_TYPES)["onReceive"]
             ?: return null
 
-        // For R8 horizontally-merged BroadcastReceiver classes (e.g. $r8$classId / a:I),
-        // isolate only the onReceive branch belonging to this registration's receiverClassId.
+        // For R8 horizontally-merged BroadcastReceiver classes, isolate only the feasible onReceive
+        // instructions belonging to this registration's receiverClassId.
         val scopedIndices = receiver.receiverClassId?.let { classId ->
             resolveMergedOnReceiveBranch(recvSmali, onReceive, classId)
         }
@@ -188,15 +186,17 @@ class ComponentAccessAnalyzer(
         val visited = mutableSetOf<String>()
         val queue = ArrayDeque<Pair<DexBackedMethod, Int>>()
         queue.add(onReceive to 0)
-        visited.add(methodKey(onReceive))
+        visited.add(DexUtils.methodSignatureKey(onReceive.definingClass, onReceive.name, onReceive.parameterTypes))
 
         var processed = 0
         while (queue.isNotEmpty() && processed < 24) {
             val (method, depth) = queue.removeFirst()
             processed++
-            val impl = method.implementation ?: continue
-            val instrs = impl.instructions.toList()
+            val ctx = taintEngine.getMethodContext(method) ?: continue
+            val instrs = ctx.instructions
+            val reachable = ctx.feasibleFlow.reachable
             for ((idx, instr) in instrs.withIndex()) {
+                if (!reachable[idx]) continue
                 if (depth == 0 && scopedIndices != null && idx !in scopedIndices) continue
                 val ref = (instr as? ReferenceInstruction)?.reference as? MethodReference ?: continue
                 val dc = ref.definingClass
@@ -212,8 +212,8 @@ class ComponentAccessAnalyzer(
                     launchesComponents = true
                 }
                 if (depth < 2 && !DexUtils.isFrameworkClass(dc)) {
-                    val target = resolveMethod(dc, mn, ref.parameterTypes)
-                    if (target != null && visited.add(methodKey(target))) {
+                    val target = taintEngine.resolveMethod(dc, mn, ref.parameterTypes)
+                    if (target != null && visited.add(DexUtils.methodSignatureKey(target.definingClass, target.name, target.parameterTypes))) {
                         queue.add(target to depth + 1)
                     }
                 }
@@ -228,52 +228,26 @@ class ComponentAccessAnalyzer(
     }
 
     /**
-     * Resolve the exclusive instruction indices inside an R8 horizontally-merged
-     * `BroadcastReceiver.onReceive` belonging to [classId].
+     * Resolve the feasible instruction indices inside an R8 horizontally-merged
+     * `BroadcastReceiver.onReceive` when its immutable discriminant field equals [classId].
      */
     private fun resolveMergedOnReceiveBranch(
         recvSmali: String,
         onReceive: DexBackedMethod,
         classId: Int
     ): Set<Int>? {
-        val impl = onReceive.implementation ?: return null
-        val instrs = impl.instructions.toList()
-        if (instrs.isEmpty()) return null
-
-        val cls = classIndex[recvSmali] ?: return null
-        // Identify I/B/S fields on recvSmali written in <init> (R8 discriminator field)
-        val initDiscFields = mutableSetOf<String>()
-        for (m in cls.methods) {
-            if (m.name != "<init>") continue
-            val mImpl = m.implementation ?: continue
-            for (ins in mImpl.instructions) {
-                if ((ins.opcode == Opcode.IPUT || ins.opcode == Opcode.IPUT_BYTE || ins.opcode == Opcode.IPUT_SHORT) &&
-                    ins is ReferenceInstruction
-                ) {
-                    val fRef = ins.reference as? FieldReference ?: continue
-                    if (fRef.definingClass == recvSmali && fRef.type in DISCRIMINATOR_TYPES) {
-                        initDiscFields.add(fRef.name)
-                    }
-                }
-            }
-        }
-        if (initDiscFields.isEmpty()) return null
-
-        val cfg = MethodCFG(instrs, impl.tryBlocks)
-        val cfgInts = cfg.computeIntRegisters()
-        for ((i, ins) in instrs.withIndex()) {
-            if ((ins.opcode == Opcode.IGET || ins.opcode == Opcode.IGET_BYTE || ins.opcode == Opcode.IGET_SHORT) &&
-                ins is OneRegisterInstruction && ins is ReferenceInstruction
-            ) {
-                val fRef = ins.reference as? FieldReference ?: continue
-                if (fRef.definingClass == recvSmali && fRef.name in initDiscFields) {
-                    val dispatch = DexUtils.resolveIntDispatchBranches(instrs, cfg, i + 1, ins.registerA, cfgInts)
-                    val branch = dispatch?.branchFor(classId)
-                    if (!branch.isNullOrEmpty()) return branch
-                }
-            }
-        }
-        return null
+        val discInfo = taintEngine.getDiscriminantField(recvSmali, allowAnyTwoWay = true) ?: return null
+        val ctx = taintEngine.getMethodContext(onReceive) ?: return null
+        if (ctx.instructions.isEmpty()) return null
+        val thisReg = DexUtils.parameterWordToReg(onReceive, ctx.implementation)[0] ?: return null
+        val flow = taintEngine.computeFeasibleFlow(
+            instructions = ctx.instructions,
+            cfg = ctx.cfg,
+            thisReg = thisReg,
+            thisTagFieldOverride = discInfo.fieldKey to classId
+        )
+        if (!flow.hasPrunedEdges) return null
+        return ctx.instructions.indices.filterTo(HashSet()) { flow.reachable[it] }
     }
 
     // ==================== Call-Graph Runtime Guard Analysis ====================
@@ -285,16 +259,19 @@ class ComponentAccessAnalyzer(
         rootAllowedIndices: Set<Int>? = null
     ): RuntimeGuardResult {
         val useCache = roots.size == 1 && rootAllowedIndices == null
-        if (useCache) {
-            val cacheKey = "${methodKey(roots[0])}|$maxDepth"
-            methodGuardCache[cacheKey]?.let { return it }
+        val rootCacheKey = if (useCache) {
+            "${DexUtils.methodSignatureKey(roots[0].definingClass, roots[0].name, roots[0].parameterTypes)}|$maxDepth"
+        } else null
+        if (rootCacheKey != null) {
+            methodGuardCache[rootCacheKey]?.let { return it }
         }
 
         val rootClasses = roots.map { it.definingClass }.toSet()
         val visited = mutableSetOf<String>()
         val queue = ArrayDeque<Pair<DexBackedMethod, Int>>()
         for (r in roots) {
-            if (visited.add(methodKey(r))) queue.add(r to 0)
+            val k = DexUtils.methodSignatureKey(r.definingClass, r.name, r.parameterTypes)
+            if (visited.add(k)) queue.add(r to 0)
         }
 
         val checkedPerms = linkedSetOf<String>()
@@ -307,20 +284,16 @@ class ComponentAccessAnalyzer(
         while (queue.isNotEmpty() && processed < MAX_VISITED_METHODS) {
             val (method, depth) = queue.removeFirst()
             processed++
-            val impl = method.implementation ?: continue
-            val instrs = impl.instructions.toList()
+            val ctx = taintEngine.getMethodContext(method) ?: continue
+            val instrs = ctx.instructions
             if (instrs.isEmpty()) continue
-
-            var cfgStringsLazy: Array<Map<Int, String>?>? = null
-            fun getCfgStrings(): Array<Map<Int, String>?> {
-                cfgStringsLazy?.let { return it }
-                return MethodCFG(instrs, impl.tryBlocks).computeStringRegisters().also { cfgStringsLazy = it }
-            }
+            val reachable = ctx.feasibleFlow.reachable
 
             val sameClassCallees = mutableListOf<DexBackedMethod>()
             val externalCallees = mutableListOf<DexBackedMethod>()
 
             for ((idx, instr) in instrs.withIndex()) {
+                if (!reachable[idx]) continue
                 if (depth == 0 && rootAllowedIndices != null && idx !in rootAllowedIndices) continue
                 if (instr !is ReferenceInstruction) continue
                 when (val ref = instr.reference) {
@@ -328,9 +301,8 @@ class ComponentAccessAnalyzer(
                         val dc = ref.definingClass
                         val mn = ref.name
 
-                        // 1a. Unconditional IPC caller permission checks (checkCallingPermission / enforceCallingPermission)
                         if (isDirectCallerPermissionCheck(dc, mn)) {
-                            val permName = extractPermissionArg(idx, instr, ref, ::getCfgStrings)
+                            val permName = extractPermissionArg(idx, instr, ref, ctx)
                             if (permName != null) {
                                 checkedPerms.add(permName)
                                 if (!isNormalPermission(permName, manifest)) {
@@ -340,9 +312,7 @@ class ComponentAccessAnalyzer(
                                 hasDirectCallerNonNormalPerm = true
                             }
                         } else if (isUidPidPermissionCheck(dc, mn)) {
-                            // 1b. Explicit pid/uid or package permission checks: only guard callers when paired
-                            // with a caller-identity source (so checkSelfPermission / myUid checks are excluded)
-                            val permName = extractPermissionArg(idx, instr, ref, ::getCfgStrings)
+                            val permName = extractPermissionArg(idx, instr, ref, ctx)
                             if (permName != null) {
                                 checkedPerms.add(permName)
                                 if (!isNormalPermission(permName, manifest)) {
@@ -353,20 +323,17 @@ class ComponentAccessAnalyzer(
                             }
                         }
 
-                        // 2. Caller identity sources
                         if (isCallerIdentitySource(dc, mn)) {
                             hasCallerIdentitySource = true
                         }
 
-                        // 3. Caller identity / certificate / UID verification APIs
                         if (isCallerVerificationApi(dc, mn)) {
                             hasCallerVerificationApi = true
                         }
 
-                        // 4. Collect intra-APK callees (prioritizing same-class helpers over large utility call graphs)
                         if (depth < maxDepth && !isAndroidPlatformClass(dc)) {
-                            val target = resolveMethod(dc, mn, ref.parameterTypes)
-                            if (target != null && visited.add(methodKey(target))) {
+                            val target = taintEngine.resolveMethod(dc, mn, ref.parameterTypes)
+                            if (target != null && visited.add(DexUtils.methodSignatureKey(target.definingClass, target.name, target.parameterTypes))) {
                                 if (target.definingClass == method.definingClass || target.definingClass in rootClasses) {
                                     sameClassCallees.add(target)
                                 } else if (visited.size <= MAX_ENQUEUED_METHODS) {
@@ -376,7 +343,6 @@ class ComponentAccessAnalyzer(
                         }
                     }
                     is FieldReference -> {
-                        // PackageInfo.signingInfo / PackageInfo.signatures used for cert verification
                         if (ref.definingClass == "Landroid/content/pm/PackageInfo;" &&
                             (ref.name == "signingInfo" || ref.name == "signatures")
                         ) {
@@ -386,7 +352,6 @@ class ComponentAccessAnalyzer(
                 }
             }
 
-            // Enqueue same-class helpers ahead of external callees so guard helpers in huge methods are never starved
             for (t in sameClassCallees) queue.add(t to depth + 1)
             for (t in externalCallees) queue.add(t to depth + 1)
         }
@@ -399,8 +364,8 @@ class ComponentAccessAnalyzer(
             checkedPermissions = checkedPerms,
             hasIdentityCheck = hasIdentityGuard
         )
-        if (useCache) {
-            methodGuardCache["${methodKey(roots[0])}|$maxDepth"] = result
+        if (rootCacheKey != null) {
+            methodGuardCache[rootCacheKey] = result
         }
         return result
     }
@@ -409,7 +374,7 @@ class ComponentAccessAnalyzer(
         idx: Int,
         instr: Instruction,
         ref: MethodReference,
-        getCfgStrings: () -> Array<Map<Int, String>?>
+        ctx: MethodContext
     ): String? {
         val isStatic = instr.opcode == Opcode.INVOKE_STATIC ||
             instr.opcode == Opcode.INVOKE_STATIC_RANGE
@@ -417,25 +382,29 @@ class ComponentAccessAnalyzer(
         if (permParamIdx < 0) return null
         val word = DexUtils.paramIndexToWordPos(ref.parameterTypes, isStatic, permParamIdx)
         val reg = DexUtils.getArgReg(instr, word) ?: return null
-        return getCfgStrings()[idx]?.get(reg)
+        return ctx.resolvedStrings[idx]?.get(reg) ?: DexUtils.resolveStringOrStaticField(
+            ctx.instructions, ctx.cfg, ctx.resolvedStrings, idx, reg, taintEngine::resolveStaticStringField
+        )
     }
 
     /**
      * Trace the concrete `IBinder` / delegate / `Messenger` handler classes returned by
      * `Service.onBind(Intent)` (following field writes in `onCreate`/`<init>` and builder/factory
-     * `build()` methods such as GMS `CommissioningService$Builder.build()`).
+     * `build()` methods).
      */
     private fun collectBinderDelegateEntryMethods(
         serviceSmali: String,
         onBind: DexBackedMethod
     ): List<DexBackedMethod> {
-        val impl = onBind.implementation ?: return emptyList()
-        val instrs = impl.instructions.toList()
+        val onBindCtx = taintEngine.getMethodContext(onBind) ?: return emptyList()
+        val instrs = onBindCtx.instructions
+        val reachable = onBindCtx.feasibleFlow.reachable
 
         val delegateClasses = linkedSetOf<String>()
         val readFields = linkedSetOf<String>() // "Lclass;->fieldName"
 
-        for (instr in instrs) {
+        for ((idx, instr) in instrs.withIndex()) {
+            if (!reachable[idx]) continue
             if (instr !is ReferenceInstruction) continue
             when (val ref = instr.reference) {
                 is TypeReference -> {
@@ -450,21 +419,19 @@ class ComponentAccessAnalyzer(
                 }
                 is MethodReference -> {
                     if (ref.definingClass == "Landroid/os/Messenger;" && ref.name == "<init>") {
-                        // Messenger(Handler) constructed directly inside onBind
                         collectNewInstancesInMethod(onBind, delegateClasses)
                     }
                 }
             }
         }
 
-        // For each field read in onBind, inspect writes to that field across the Service hierarchy
         if (readFields.isNotEmpty()) {
             val factoryMethods = mutableListOf<DexBackedMethod>()
             for (clsSmali in hierarchyUpTo(serviceSmali, SERVICE_STOP_TYPES)) {
                 val cls = classIndex[clsSmali] ?: continue
                 for (m in cls.methods) {
-                    val mImpl = m.implementation ?: continue
-                    val mInstrs = mImpl.instructions.toList()
+                    val mCtx = taintEngine.getMethodContext(m) ?: continue
+                    val mInstrs = mCtx.instructions
                     val writesTarget = mInstrs.any { ins ->
                         (ins.opcode == Opcode.IPUT_OBJECT || ins.opcode == Opcode.SPUT_OBJECT) &&
                             ins is ReferenceInstruction &&
@@ -472,8 +439,10 @@ class ComponentAccessAnalyzer(
                     }
                     if (!writesTarget) continue
 
-                    val cfg = MethodCFG(mInstrs, mImpl.tryBlocks)
+                    val cfg = mCtx.cfg
+                    val mReachable = mCtx.feasibleFlow.reachable
                     for ((idx, ins) in mInstrs.withIndex()) {
+                        if (!mReachable[idx]) continue
                         if ((ins.opcode == Opcode.IPUT_OBJECT || ins.opcode == Opcode.SPUT_OBJECT) &&
                             ins is OneRegisterInstruction && ins is ReferenceInstruction
                         ) {
@@ -496,7 +465,7 @@ class ComponentAccessAnalyzer(
                                         val prevRef = (mInstrs[defIdx - 1] as? ReferenceInstruction)
                                             ?.reference as? MethodReference ?: continue
                                         if (!isAndroidPlatformClass(prevRef.definingClass)) {
-                                            resolveMethod(prevRef.definingClass, prevRef.name, prevRef.parameterTypes)
+                                            taintEngine.resolveMethod(prevRef.definingClass, prevRef.name, prevRef.parameterTypes)
                                                 ?.let { factoryMethods.add(it) }
                                         }
                                     }
@@ -507,13 +476,11 @@ class ComponentAccessAnalyzer(
                 }
             }
 
-            // Inspect factory / builder methods (e.g. CommissioningService$Builder.build()) for concrete Binder classes
             for (factory in factoryMethods) {
                 collectNewInstancesInMethod(factory, delegateClasses)
             }
         }
 
-        // Collect all non-constructor methods on the resolved binder/delegate classes (and their Binder superclasses)
         val entryMethods = mutableListOf<DexBackedMethod>()
         val seenKeys = mutableSetOf<String>()
         for (clsType in delegateClasses) {
@@ -521,7 +488,7 @@ class ComponentAccessAnalyzer(
                 val cls = classIndex[cSmali] ?: continue
                 for (m in cls.methods) {
                     if (m.name == "<init>" || m.name == "<clinit>" || m.implementation == null) continue
-                    if (seenKeys.add(methodKey(m))) {
+                    if (seenKeys.add(DexUtils.methodSignatureKey(m.definingClass, m.name, m.parameterTypes))) {
                         entryMethods.add(m)
                     }
                 }
@@ -531,8 +498,10 @@ class ComponentAccessAnalyzer(
     }
 
     private fun collectNewInstancesInMethod(method: DexBackedMethod, out: MutableSet<String>) {
-        val impl = method.implementation ?: return
-        for (ins in impl.instructions) {
+        val ctx = taintEngine.getMethodContext(method) ?: return
+        val reachable = ctx.feasibleFlow.reachable
+        for ((idx, ins) in ctx.instructions.withIndex()) {
+            if (!reachable[idx]) continue
             if (ins.opcode == Opcode.NEW_INSTANCE && ins is ReferenceInstruction) {
                 val type = (ins.reference as? TypeReference)?.type ?: continue
                 if (!isAndroidPlatformClass(type)) out.add(type)
@@ -544,19 +513,19 @@ class ComponentAccessAnalyzer(
 
     /**
      * Returns true if a component lifecycle / IPC method is an unimplemented stub:
-     * - Contains no `RETURN*` instruction at all (unconditionally throws `UnsupportedOperationException`
-     *   / `SecurityException`), OR
-     * - Trivially returns constant `0`/`null` with only null-check boilerplate (`Intrinsics.check*`,
-     *   `Object.getClass()`).
+     * - Contains no reachable `RETURN*` instruction (unconditionally throws), OR
+     * - Trivially returns constant `0`/`null` with only null-check boilerplate.
      */
     internal fun isStubMethod(method: DexBackedMethod): Boolean {
-        val impl = method.implementation ?: return true
-        val instrs = impl.instructions.toList()
+        val ctx = taintEngine.getMethodContext(method) ?: return true
+        val instrs = ctx.instructions
         if (instrs.isEmpty()) return true
+        val reachable = ctx.feasibleFlow.reachable
 
         var hasReturn = false
         var hasNonTrivialWork = false
-        for (ins in instrs) {
+        for ((idx, ins) in instrs.withIndex()) {
+            if (!reachable[idx]) continue
             val op = ins.opcode
             when {
                 op == Opcode.RETURN || op == Opcode.RETURN_OBJECT ||
@@ -568,7 +537,6 @@ class ComponentAccessAnalyzer(
                     op == Opcode.CONST_4 || op == Opcode.CONST_16 || op == Opcode.CONST ||
                     op == Opcode.CONST_STRING || op == Opcode.CONST_STRING_JUMBO ||
                     op == Opcode.THROW || op == Opcode.NEW_INSTANCE -> {
-                    // Check below: non-zero int constant or non-exception new-instance counts as work
                     if (ins is NarrowLiteralInstruction && ins.narrowLiteral != 0) {
                         hasNonTrivialWork = true
                     }
@@ -592,9 +560,7 @@ class ComponentAccessAnalyzer(
             }
         }
 
-        // Unconditionally throws (no return path at all) -> stub
         if (!hasReturn) return true
-        // Trivially returns 0 / null with no real logic -> stub
         return !hasNonTrivialWork
     }
 
@@ -621,9 +587,8 @@ class ComponentAccessAnalyzer(
     }
 
     private fun isContextOrPermissionChecker(definingClass: String): Boolean =
-        definingClass in CONTEXT_PERMISSION_CLASSES ||
-            definingClass in PERMISSION_CHECKER_CLASSES ||
-            isSubclassOf(definingClass, "Landroid/content/Context;")
+        definingClass in PERMISSION_CHECKER_CLASSES ||
+            DexUtils.isSubclassOfAny(definingClass, DexUtils.CONTEXT_CLASSES, classHierarchy)
 
     private fun isDirectCallerPermissionCheck(definingClass: String, methodName: String): Boolean =
         isContextOrPermissionChecker(definingClass) &&
@@ -637,9 +602,9 @@ class ComponentAccessAnalyzer(
     private fun isCallerIdentitySource(definingClass: String, methodName: String): Boolean =
         (definingClass == "Landroid/os/Binder;" &&
             (methodName == "getCallingUid" || methodName == "getCallingUidOrThrow" || methodName == "getCallingPid")) ||
-            ((definingClass == "Landroid/content/ContentProvider;" || isSubclassOf(definingClass, "Landroid/content/ContentProvider;")) &&
+            (DexUtils.isSubclassOf(definingClass, "Landroid/content/ContentProvider;", classHierarchy) &&
                 (methodName == "getCallingPackage" || methodName == "getCallingPackageUnchecked" || methodName == "getCallingAttributionSource")) ||
-            ((definingClass == "Landroid/content/BroadcastReceiver;" || isSubclassOf(definingClass, "Landroid/content/BroadcastReceiver;")) &&
+            (DexUtils.isSubclassOf(definingClass, "Landroid/content/BroadcastReceiver;", classHierarchy) &&
                 (methodName == "getSentFromUid" || methodName == "getSentFromPackage")) ||
             (methodName == "getCallingUid" || methodName == "getCallingUidOrThrow")
 
@@ -684,38 +649,6 @@ class ComponentAccessAnalyzer(
         return chain
     }
 
-    private fun resolveMethod(
-        definingClass: String,
-        name: String,
-        paramTypes: List<CharSequence>
-    ): DexBackedMethod? {
-        var cur: String? = definingClass
-        val visited = mutableSetOf<String>()
-        while (cur != null && visited.add(cur)) {
-            val cls = classIndex[cur]
-            if (cls != null) {
-                val match = cls.methods.firstOrNull { m ->
-                    m.name == name &&
-                        m.parameterTypes.size == paramTypes.size &&
-                        m.parameterTypes.zip(paramTypes).all { (a, b) -> a.toString() == b.toString() }
-                }
-                if (match != null) return match
-            }
-            cur = classHierarchy[cur]
-        }
-        return null
-    }
-
-    private fun isSubclassOf(className: String, ancestor: String): Boolean {
-        var cur: String? = className
-        val visited = mutableSetOf<String>()
-        while (cur != null && visited.add(cur)) {
-            if (cur == ancestor) return true
-            cur = classHierarchy[cur]
-        }
-        return false
-    }
-
     private fun isAndroidPlatformClass(type: String): Boolean =
         type.startsWith("Ljava/") ||
             type.startsWith("Ljavax/") ||
@@ -723,13 +656,6 @@ class ComponentAccessAnalyzer(
             type.startsWith("Lkotlin/") ||
             type.startsWith("Lkotlinx/") ||
             type.startsWith("Ldalvik/")
-
-    private fun methodKey(m: DexBackedMethod): String =
-        "${m.definingClass}->${m.name}(${m.parameterTypes.joinToString("")})"
-
-    private fun javaToSmali(javaName: String): String =
-        if (javaName.startsWith("L") && javaName.endsWith(";")) javaName
-        else "L${javaName.replace('.', '/')};"
 
     companion object {
         private const val MAX_VISITED_METHODS = 64
@@ -741,26 +667,11 @@ class ComponentAccessAnalyzer(
                 if (rec.receiverClassId != null) "$cls#${rec.receiverClassId}" else cls
             }
 
-        private val DISCRIMINATOR_TYPES = setOf("I", "B", "S")
-
         private val DIRECT_CALLER_PERMISSION_METHODS = setOf(
             "checkCallingPermission",
             "checkCallingOrSelfPermission",
             "enforceCallingPermission",
             "enforceCallingOrSelfPermission"
-        )
-
-        private val CONTEXT_PERMISSION_CLASSES = setOf(
-            "Landroid/content/Context;",
-            "Landroid/content/ContextWrapper;",
-            "Landroid/view/ContextThemeWrapper;",
-            "Landroid/app/Activity;",
-            "Landroid/app/Service;",
-            "Landroid/app/Application;",
-            "Landroid/app/IntentService;",
-            "Landroidx/appcompat/app/AppCompatActivity;",
-            "Landroidx/fragment/app/FragmentActivity;",
-            "Landroidx/activity/ComponentActivity;"
         )
 
         private val PROVIDER_IPC_METHODS = setOf(

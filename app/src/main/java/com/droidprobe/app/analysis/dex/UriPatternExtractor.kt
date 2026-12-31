@@ -15,6 +15,9 @@ import com.android.tools.smali.dexlib2.iface.instruction.TwoRegisterInstruction
 import com.android.tools.smali.dexlib2.iface.reference.FieldReference
 import com.android.tools.smali.dexlib2.iface.reference.MethodReference
 import com.android.tools.smali.dexlib2.iface.value.StringEncodedValue
+import com.droidprobe.app.analysis.dex.DexUtils.firstParamReg
+import com.droidprobe.app.analysis.dex.DexUtils.getMoveResultRegister
+import com.droidprobe.app.analysis.dex.DexUtils.methodRefKey
 import com.droidprobe.app.data.model.ContentProviderInfo
 import com.droidprobe.app.data.model.DeepLinkInfo
 import com.droidprobe.app.data.model.ManifestAnalysis
@@ -32,9 +35,10 @@ import com.droidprobe.app.data.model.ManifestAnalysis
  */
 class UriPatternExtractor(
     private val manifestAnalysis: ManifestAnalysis,
-    private val classIndex: Map<String, DexBackedClassDef> = emptyMap(),
-    private val staticUriFields: MutableMap<String, String> = mutableMapOf()
+    private val taintEngine: InterproceduralTaintEngine
 ) {
+    private val classIndex: Map<String, DexBackedClassDef> get() = taintEngine.classIndex
+    private val staticUriFields: MutableMap<String, String> get() = taintEngine.staticUriFields
 
     private val results = mutableListOf<ContentProviderInfo>()
     private val seenUris = mutableSetOf<String>()
@@ -43,9 +47,6 @@ class UriPatternExtractor(
     private val knownAuthorities: Set<String> = manifestAnalysis.providers
         .flatMap { it.authority?.split(";")?.map { a -> a.trim() }?.filter { a -> a.isNotEmpty() }.orEmpty() }
         .toSet()
-
-    // Static final String fields collected during Pass 1.5 (for resolving UriMatcher authority fields)
-    private val staticStringFields = mutableMapOf<String, String>()
 
     // Unscoped: params from methods without UriMatcher dispatch (helper methods)
     private val queryParamsByClass = mutableMapOf<String, MutableSet<String>>()
@@ -105,55 +106,37 @@ class UriPatternExtractor(
     // targetClass -> field keys ("Lcls;->name:type") storing a query-param Map
     private val paramMapReceiverFields = mutableMapOf<String, MutableSet<String>>()
 
-    fun getStaticUriFields(): Map<String, String> = staticUriFields
-
     /**
-     * Pass 1.5a: Pre-scan static `Uri` fields (`CONTENT_URI`, `*_URI`, etc.) and static `String`
-     * fields initialized in `<clinit>` or via encoded initializers.
+     * Pass 1.5a: Pre-scan static `Uri` fields (`CONTENT_URI`, `*_URI`, etc.) initialized in `<clinit>`.
+     * Static `String` fields are resolved on demand via [InterproceduralTaintEngine.resolveStaticStringField].
      */
     fun preScanStaticUris(classDef: DexBackedClassDef) {
-        var hasStaticUriField = false
-        var hasStaticStringField = false
-        for (field in classDef.staticFields) {
-            when (field.type) {
-                "Landroid/net/Uri;" -> hasStaticUriField = true
-                "Ljava/lang/String;" -> {
-                    hasStaticStringField = true
-                    val init = field.initialValue as? StringEncodedValue
-                    if (init != null) {
-                        staticStringFields["${classDef.type}->${field.name}"] = init.value
-                    }
-                }
-            }
-        }
-        if (!hasStaticUriField && !hasStaticStringField) return
+        val hasStaticUriField = classDef.staticFields.any { it.type == "Landroid/net/Uri;" }
+        if (!hasStaticUriField) return
 
         val clinit = classDef.methods.find { it.name == "<clinit>" } ?: return
         val impl = clinit.implementation ?: return
-        val instructions = impl.instructions.toList()
-        if (instructions.isEmpty()) return
 
         // Fast check: must have SPUT_OBJECT
-        if (instructions.none { it.opcode == Opcode.SPUT_OBJECT }) return
+        if (impl.instructions.none { it.opcode == Opcode.SPUT_OBJECT }) return
 
-        val cfg = MethodCFG(instructions, impl.tryBlocks)
-        val cfgStrings = cfg.computeStringRegisters()
+        val ctx = taintEngine.getMethodContext(clinit) ?: return
+        val instructions = ctx.instructions
+        if (instructions.isEmpty()) return
+        val feasible = ctx.feasibleFlow
+        val cfgStrings = ctx.resolvedStrings
 
         for ((i, instr) in instructions.withIndex()) {
+            if (!feasible.reachable[i]) continue
             if (instr.opcode != Opcode.SPUT_OBJECT) continue
             if (instr !is OneRegisterInstruction || instr !is ReferenceInstruction) continue
             val fRef = instr.reference as? FieldReference ?: continue
+            if (fRef.type != "Landroid/net/Uri;") continue
             val fieldKey = "${fRef.definingClass}->${fRef.name}"
-            when (fRef.type) {
-                "Ljava/lang/String;" -> {
-                    cfgStrings[i]?.get(instr.registerA)?.let { staticStringFields.putIfAbsent(fieldKey, it) }
-                }
-                "Landroid/net/Uri;" -> {
-                    DexUtils.resolveUriString(instructions, cfg, cfgStrings, i, instr.registerA, staticUriFields)
-                        ?.takeIf { it.contains("://") }
-                        ?.let { staticUriFields[fieldKey] = it }
-                }
-            }
+            DexUtils.resolveUriString(
+                instructions, ctx.cfg, cfgStrings, i, instr.registerA,
+                staticUriFields, taintEngine::resolveStaticStringField
+            )?.takeIf { it.contains("://") }?.let { staticUriFields[fieldKey] = it }
         }
     }
 
@@ -167,12 +150,9 @@ class UriPatternExtractor(
             val paramTypes = method.parameterTypes
             if (paramTypes.none { it.toString() == "Ljava/lang/String;" }) continue
 
-            val instructions = impl.instructions.toList()
-            if (instructions.isEmpty()) continue
-
             // Fast pre-check: must call UriMatcher.addURI
             var hasAddUri = false
-            for (instr in instructions) {
+            for (instr in impl.instructions) {
                 val ref = (instr as? ReferenceInstruction)?.reference as? MethodReference ?: continue
                 if (isUriMatcherAddUri(ref)) {
                     hasAddUri = true
@@ -182,14 +162,16 @@ class UriPatternExtractor(
             if (!hasAddUri) continue
 
             val isStatic = (method.accessFlags and AccessFlags.STATIC.value) != 0
-            val initialParams = buildParamRegisterMap(isStatic, paramTypes, impl.registerCount)
-
-            val cfg = MethodCFG(instructions, impl.tryBlocks)
-            val cfgParams = cfg.computeParamRegisters(initialParams)
-            val cfgStrings = cfg.computeStringRegisters()
-            val cfgInts by lazy(LazyThreadSafetyMode.NONE) { cfg.computeIntRegisters() }
+            val initialParams = buildExplicitParamIndexMap(method, impl)
+            val ctx = taintEngine.getMethodContext(method) ?: continue
+            val instructions = ctx.instructions
+            if (instructions.isEmpty()) continue
+            val feasible = ctx.feasibleFlow
+            val cfgParams = ctx.cfg.computeParamRegisters(initialParams)
+            val cfgStrings = ctx.resolvedStrings
 
             for ((i, instr) in instructions.withIndex()) {
+                if (!feasible.reachable[i]) continue
                 if (instr !is ReferenceInstruction) continue
                 val ref = instr.reference as? MethodReference ?: continue
                 if (!isUriMatcherAddUri(ref)) continue
@@ -205,14 +187,16 @@ class UriPatternExtractor(
                 val authParamIdx = paramsAt[authReg]
                 val authWordPos = authParamIdx?.let { DexUtils.paramIndexToWordPos(paramTypes, isStatic, it) }
                 val hardcodedAuth = if (authWordPos == null) {
-                    DexUtils.resolveStringOrStaticField(instructions, cfg, cfgStrings, i, authReg, ::resolveStaticStringField)
+                    DexUtils.resolveStringOrStaticField(
+                        instructions, ctx.cfg, cfgStrings, i, authReg, taintEngine::resolveStaticStringField
+                    )
                 } else null
 
                 val codeParamIdx = codeReg?.let { paramsAt[it] }
                 val codeWordPos = codeParamIdx?.let { DexUtils.paramIndexToWordPos(paramTypes, isStatic, it) }
-                val hardcodedCode = if (codeWordPos == null && codeReg != null) cfgInts[i]?.get(codeReg) else null
+                val hardcodedCode = if (codeWordPos == null && codeReg != null) ctx.resolveIntAt(i, codeReg) else null
 
-                val sig = buildMethodSignature(method)
+                val sig = methodRefKey(method)
                 uriMatcherWrappers[sig] = UriMatcherWrapperSummary(
                     authorityArgWordPos = authWordPos,
                     hardcodedAuthority = hardcodedAuth,
@@ -227,16 +211,6 @@ class UriPatternExtractor(
         }
     }
 
-    private fun resolveStaticStringField(fRef: FieldReference): String? {
-        val key = "${fRef.definingClass}->${fRef.name}"
-        staticStringFields[key]?.let { return it }
-        val def = classIndex[fRef.definingClass] ?: return null
-        val field = def.staticFields.find { it.name == fRef.name && it.type == "Ljava/lang/String;" } ?: return null
-        val init = (field.initialValue as? StringEncodedValue)?.value ?: return null
-        staticStringFields[key] = init
-        return init
-    }
-
     /**
      * Pre-scan pass: detect methods that are wrappers around getQueryParameter /
      * getBooleanQueryParameter and record which argument carries the param key.
@@ -248,11 +222,8 @@ class UriPatternExtractor(
             val paramTypes = method.parameterTypes.toList()
             if (!paramTypes.contains("Landroid/net/Uri;")) continue
 
-            val instructions = impl.instructions.toList()
-            if (instructions.isEmpty()) continue
-
             var hasQueryParamCall = false
-            for (instr in instructions) {
+            for (instr in impl.instructions) {
                 val ref = (instr as? ReferenceInstruction)?.reference as? MethodReference ?: continue
                 if (ref.definingClass == "Landroid/net/Uri;" &&
                     (ref.name == "getQueryParameter" ||
@@ -266,11 +237,15 @@ class UriPatternExtractor(
             if (!hasQueryParamCall) continue
 
             val isStatic = (method.accessFlags and AccessFlags.STATIC.value) != 0
-            val initialParams = buildParamRegisterMap(isStatic, paramTypes, impl.registerCount)
-            val cfg = MethodCFG(instructions, impl.tryBlocks)
-            val cfgParams = cfg.computeParamRegisters(initialParams)
+            val initialParams = buildExplicitParamIndexMap(method, impl)
+            val ctx = taintEngine.getMethodContext(method) ?: continue
+            val instructions = ctx.instructions
+            if (instructions.isEmpty()) continue
+            val feasible = ctx.feasibleFlow
+            val cfgParams = ctx.cfg.computeParamRegisters(initialParams)
 
             for ((i, instr) in instructions.withIndex()) {
+                if (!feasible.reachable[i]) continue
                 if (instr !is ReferenceInstruction) continue
                 val ref = instr.reference as? MethodReference ?: continue
 
@@ -304,7 +279,7 @@ class UriPatternExtractor(
                     }
                 }
 
-                val sig = buildMethodSignature(method)
+                val sig = methodRefKey(method)
                 wrapperSummaries[sig] = WrapperSummary(argWord, defaultArgWord, isBooleanWrapper)
                 DexDebugLog.log("[WrapperSummary] ${classDef.type}->${method.name}: " +
                     "param[$paramIndex] is query key → argWord=$argWord, " +
@@ -319,7 +294,7 @@ class UriPatternExtractor(
      * query parameters into a `Map` before reading individual keys via `Map.get("key")`
      * (either in the same method or in a downstream class/field receiving that exact `Map`).
      *
-     * Uses CFG register taint from `getQueryParameterNames()` / `getQueryParameter()` combined
+     * Uses [LocalHeapTaintEngine] from `getQueryParameterNames()` / `getQueryParameter()` combined
      * with [MethodCFG.computeObjectIds] so unrelated `Map`s and unrelated class instantiations
      * in the same method are ignored.
      *
@@ -328,12 +303,10 @@ class UriPatternExtractor(
     fun preScanForBulkParamReaders(classDef: DexBackedClassDef) {
         for (method in classDef.methods) {
             val impl = method.implementation ?: continue
-            val instructions = impl.instructions.toList()
-            if (instructions.isEmpty()) continue
 
             // Check for getQueryParameterNames() call
             var hasGetQueryParamNames = false
-            for (instr in instructions) {
+            for (instr in impl.instructions) {
                 if (instr !is ReferenceInstruction) continue
                 val ref = instr.reference
                 if (ref is MethodReference &&
@@ -346,11 +319,15 @@ class UriPatternExtractor(
             }
             if (!hasGetQueryParamNames) continue
 
-            // Build CFG, string registers, lazy int registers, and tracked query-param Map IDs
-            val cfg = MethodCFG(instructions, impl.tryBlocks)
-            val cfgStrings = cfg.computeStringRegisters()
-            val cfgInts by lazy(LazyThreadSafetyMode.NONE) { cfg.computeIntRegisters() }
-            val (regObjectsAt, paramMapIds) = findQueryParamMapIds(instructions, cfg)
+            val ctx = taintEngine.getMethodContext(method) ?: continue
+            val instructions = ctx.instructions
+            if (instructions.isEmpty()) continue
+            val cfg = ctx.cfg
+            val feasibleFlow = ctx.feasibleFlow
+            val cfgStrings = ctx.resolvedStrings
+            val cfgInts by lazy(LazyThreadSafetyMode.NONE) { ctx.cfgInts }
+            val successors = feasibleFlow.feasibleSuccessors
+            val (regObjectsAt, paramMapIds) = findQueryParamMapIds(instructions, cfg, feasibleFlow, cfgStrings, method, impl)
 
             // Detect URI validation: getScheme/getHost/getPath → equals comparison
             var detectedScheme: String? = null
@@ -363,6 +340,7 @@ class UriPatternExtractor(
             val associatedClasses = mutableSetOf<String>()
 
             for ((i, instr) in instructions.withIndex()) {
+                if (!feasibleFlow.reachable[i]) continue
                 if (instr !is ReferenceInstruction) continue
                 val regStrings = cfgStrings[i] ?: emptyMap()
                 val preObjects = regObjectsAt[i]
@@ -393,7 +371,7 @@ class UriPatternExtractor(
                     val resultReg = getMoveResultRegister(instructions, i)
                     val compared = if (resultReg != null) {
                         ForwardValueScanner.scanStringValues(
-                            instructions, i + 2, resultReg, cfgStrings, cfg.successors
+                            instructions, i + 2, resultReg, cfgStrings, successors
                         ).values.firstOrNull()
                     } else null
                     if (compared != null) {
@@ -418,15 +396,15 @@ class UriPatternExtractor(
                         val key = keyReg?.let { regStrings[it] }
                         if (key != null && key.isNotBlank() && !key.contains("://") && key.length < 50) {
                             mapGetKeys.add(key)
-                            val resultReg = ForwardValueScanner.getMoveResultRegister(instructions, i)
+                            val resultReg = getMoveResultRegister(instructions, i)
                             if (resultReg != null) {
-                                val scan = ForwardValueScanner.scanStringValues(instructions, i + 2, resultReg, cfgStrings, cfg.successors)
+                                val scan = ForwardValueScanner.scanStringValues(instructions, i + 2, resultReg, cfgStrings, successors)
                                 if (scan.detectedType != null) mapGetParamTypes[key] = scan.detectedType
                                 if (scan.values.isNotEmpty()) mapGetParamValues.getOrPut(key) { mutableSetOf() }.addAll(scan.values)
                                 if (scan.detectedType == "int" && scan.convertedResultReg != null && scan.convertedResultIndex != null) {
                                     val vals = mapGetParamValues.getOrPut(key) { mutableSetOf() }
-                                    vals.addAll(ForwardValueScanner.scanIntValues(instructions, scan.convertedResultIndex, scan.convertedResultReg, cfg.successors, cfgInts))
-                                    vals.addAll(ForwardValueScanner.resolveEnumValues(classIndex, instructions, scan.convertedResultIndex, scan.convertedResultReg, cfg.successors))
+                                    vals.addAll(ForwardValueScanner.scanIntValues(instructions, scan.convertedResultIndex, scan.convertedResultReg, successors, cfgInts))
+                                    vals.addAll(ForwardValueScanner.resolveEnumValues(taintEngine, instructions, scan.convertedResultIndex, scan.convertedResultReg, successors))
                                 }
                                 if (scan.storedToField != null) {
                                     mapGetFieldMap[scan.storedToField] = key
@@ -459,7 +437,7 @@ class UriPatternExtractor(
                 }
             }
 
-            scanFieldReadsForValues(instructions, cfgStrings, mapGetFieldMap, mapGetParamValues, mapGetParamTypes, cfg.successors)
+            scanFieldReadsForValues(instructions, feasibleFlow, cfgStrings, mapGetFieldMap, mapGetParamValues, mapGetParamTypes, successors)
 
             val reconstructedUri = if (detectedScheme != null && detectedHost != null) {
                 val path = detectedPath ?: ""
@@ -487,25 +465,48 @@ class UriPatternExtractor(
 
     /**
      * Identify logical object IDs of `Map` instances populated from `Uri.getQueryParameterNames()`
-     * or `Uri.getQueryParameter*()` using forward CFG register taint + [MethodCFG.computeObjectIds].
+     * or `Uri.getQueryParameter*()` using [LocalHeapTaintEngine] + [MethodCFG.computeObjectIds].
      */
     internal fun findQueryParamMapIds(
         instructions: List<Instruction>,
-        cfg: MethodCFG
+        cfg: MethodCFG,
+        feasibleFlow: MethodCFG.FeasibleFlowResult = taintEngine.computeFeasibleFlow(instructions, cfg),
+        cfgStrings: Array<Map<Int, String>?> = cfg.computeStringRegisters(feasibleFlow),
+        method: DexBackedMethod? = null,
+        impl: MethodImplementation? = null
     ): Pair<Array<Map<Int, Set<Int>>?>, Set<Int>> {
         val n = instructions.size
         val seedRegs = mutableSetOf<Int>()
-        for (instr in instructions) {
+        val querySeeds = mutableListOf<Pair<Int, Int>>()
+        for ((i, instr) in instructions.withIndex()) {
+            if (!feasibleFlow.reachable[i]) continue
             if (DexUtils.isMoveObject(instr.opcode) && instr is TwoRegisterInstruction) {
                 seedRegs.add(instr.registerB)
             } else if (instr is ReferenceInstruction && instr.reference is MethodReference) {
+                val ref = instr.reference as MethodReference
                 DexUtils.getArgReg(instr, 0)?.let { seedRegs.add(it) }
+                if (ref.definingClass == "Landroid/net/Uri;" &&
+                    (ref.name == "getQueryParameterNames" ||
+                        ref.name == "getQueryParameter" ||
+                        ref.name == "getQueryParameters")
+                ) {
+                    val resReg = getMoveResultRegister(instructions, i)
+                    if (resReg != null) {
+                        val succs = feasibleFlow.feasibleNormalSuccessors.getOrNull(i + 1)
+                        if (succs != null) {
+                            for (s in succs) {
+                                querySeeds.add(s to resReg)
+                            }
+                        }
+                    }
+                }
             }
         }
 
         val regObjectsAt = cfg.computeObjectIds(
             initialSeedRegs = seedRegs,
-            allocateUnknownCallResults = true
+            allocateUnknownCallResults = true,
+            feasibleFlow = feasibleFlow
         ) { _, prev, prevRef, pre ->
             if (isMapWrapperPassThrough(prevRef)) {
                 val isStatic = prev.opcode == Opcode.INVOKE_STATIC || prev.opcode == Opcode.INVOKE_STATIC_RANGE
@@ -513,80 +514,25 @@ class UriPatternExtractor(
             } else null
         }
 
-        // Forward CFG register taint from Uri.getQueryParameterNames / getQueryParameter(s)
-        val taintedAt = arrayOfNulls<MutableSet<Int>>(n)
-        val worklist = ArrayDeque<Int>(n)
-        val inWorklist = BooleanArray(n)
-        taintedAt[0] = mutableSetOf()
-        worklist.add(0)
-        inWorklist[0] = true
+        if (querySeeds.isEmpty()) return regObjectsAt to emptySet()
 
-        while (worklist.isNotEmpty()) {
-            val i = worklist.removeFirst()
-            inWorklist[i] = false
-            val pre = taintedAt[i] ?: continue
-            val instr = instructions[i]
-            val op = instr.opcode
-            val post = pre.toMutableSet()
-
-            when {
-                DexUtils.isMoveObject(op) && instr is TwoRegisterInstruction -> {
-                    if (instr.registerB in pre) post.add(instr.registerA)
-                    else post.remove(instr.registerA)
-                }
-                op == Opcode.MOVE_RESULT_OBJECT && instr is OneRegisterInstruction -> {
-                    var taintedResult = false
-                    if (i > 0) {
-                        val prev = instructions[i - 1]
-                        val prevRef = (prev as? ReferenceInstruction)?.reference as? MethodReference
-                        if (prevRef != null) {
-                            val isDirectUriQuerySource = prevRef.definingClass == "Landroid/net/Uri;" &&
-                                (prevRef.name == "getQueryParameterNames" ||
-                                    prevRef.name == "getQueryParameter" ||
-                                    prevRef.name == "getQueryParameters")
-                            val isCollectionTraversal = (prevRef.name == "iterator" && prevRef.parameterTypes.isEmpty()) ||
-                                (prevRef.name == "next" && prevRef.parameterTypes.isEmpty()) ||
-                                (prevRef.name == "toArray" && prevRef.parameterTypes.isEmpty()) ||
-                                (prevRef.definingClass == "Ljava/lang/String;" &&
-                                    prevRef.name in setOf("trim", "toLowerCase", "toUpperCase", "toString"))
-                            if (isDirectUriQuerySource) {
-                                taintedResult = true
-                            } else if (isCollectionTraversal) {
-                                val recv = DexUtils.getArgReg(prev, 0)
-                                if (recv != null && recv in pre) taintedResult = true
-                            }
-                        }
-                    }
-                    if (taintedResult) post.add(instr.registerA) else post.remove(instr.registerA)
-                }
-                op == Opcode.AGET_OBJECT && instr is com.android.tools.smali.dexlib2.iface.instruction.ThreeRegisterInstruction -> {
-                    if (instr.registerB in pre) post.add(instr.registerA) else post.remove(instr.registerA)
-                }
-                DexUtils.writesNewValue(op) && instr is OneRegisterInstruction -> {
-                    post.remove(instr.registerA)
-                    if (op.setsWideRegister()) post.remove(instr.registerA + 1)
-                }
-            }
-
-            for (s in cfg.successors[i]) {
-                val target = taintedAt[s]
-                if (target == null) {
-                    taintedAt[s] = post.toMutableSet()
-                    if (!inWorklist[s]) {
-                        worklist.add(s)
-                        inWorklist[s] = true
-                    }
-                } else if (target.addAll(post) && !inWorklist[s]) {
-                    worklist.add(s)
-                    inWorklist[s] = true
-                }
-            }
-        }
+        val heapRes = taintEngine.heapEngine.propagate(
+            method = method,
+            impl = impl,
+            instructions = instructions,
+            cfg = cfg,
+            cfgStrings = cfgStrings,
+            feasibleFlow = feasibleFlow,
+            initialSeeds = querySeeds,
+            config = QUERY_PARAM_TAINT_CONFIG
+        )
+        val taintedAt = heapRes.taintedRegsAt
 
         val paramMapIds = mutableSetOf<Int>()
         val mapCopyEdges = mutableMapOf<Int, MutableSet<Int>>() // srcMapId -> dstMapIds
 
         for ((i, instr) in instructions.withIndex()) {
+            if (!feasibleFlow.reachable[i]) continue
             val preObjects = regObjectsAt[i] ?: continue
             val preTainted = taintedAt[i].orEmpty()
             val ref = (instr as? ReferenceInstruction)?.reference as? MethodReference ?: continue
@@ -613,9 +559,7 @@ class UriPatternExtractor(
                 }
                 // Helper returning a Map when passed a tainted query-param value/set
                 isMapClass(ref.returnType) && i + 1 < n && instructions[i + 1].opcode == Opcode.MOVE_RESULT_OBJECT -> {
-                    val isStaticCall = instr.opcode == Opcode.INVOKE_STATIC ||
-                        instr.opcode == Opcode.INVOKE_STATIC_RANGE
-                    val argCount = (if (isStaticCall) 0 else 1) + ref.parameterTypes.size
+                    val argCount = DexUtils.getArgCount(instr)
                     var hasTaintedArg = false
                     for (pos in 0 until argCount) {
                         val reg = DexUtils.getArgReg(instr, pos)
@@ -671,38 +615,20 @@ class UriPatternExtractor(
                 (ref.name == "toMap" || ref.name == "toMutableMap"))
 
     /** Maps register number → explicit parameter index (0-based, not counting `this`). */
-    private fun buildParamRegisterMap(
-        isStatic: Boolean,
-        paramTypes: List<CharSequence>,
-        registerCount: Int
+    private fun buildExplicitParamIndexMap(
+        method: DexBackedMethod,
+        impl: MethodImplementation
     ): Map<Int, Int> {
-        var totalParamWords = if (isStatic) 0 else 1
-        for (type in paramTypes) {
-            totalParamWords += if (type == "J" || type == "D") 2 else 1
-        }
-
-        val firstParamReg = registerCount - totalParamWords
+        val isStatic = (method.accessFlags and AccessFlags.STATIC.value) != 0
+        var reg = firstParamReg(method, impl)
+        if (reg < 0) return emptyMap()
+        if (!isStatic) reg++
         val map = mutableMapOf<Int, Int>()
-
-        var reg = firstParamReg
-        if (!isStatic) reg++ // skip `this`
-
-        for (i in paramTypes.indices) {
+        for ((i, pt) in method.parameterTypes.withIndex()) {
             map[reg] = i
-            reg += if (paramTypes[i] == "J" || paramTypes[i] == "D") 2 else 1
+            reg += if (pt.toString() == "J" || pt.toString() == "D") 2 else 1
         }
-
         return map
-    }
-
-    private fun buildMethodSignature(method: DexBackedMethod): String {
-        val params = method.parameterTypes.joinToString("")
-        return "${method.definingClass}->${method.name}($params)${method.returnType}"
-    }
-
-    private fun buildMethodSignatureFromRef(ref: MethodReference): String {
-        val params = ref.parameterTypes.joinToString("")
-        return "${ref.definingClass}->${ref.name}($params)${ref.returnType}"
     }
 
     fun process(
@@ -740,7 +666,7 @@ class UriPatternExtractor(
                 return true
             }
             if (wrapperSummaries.isNotEmpty() || uriMatcherWrappers.isNotEmpty()) {
-                val sig = buildMethodSignatureFromRef(ref)
+                val sig = methodRefKey(ref)
                 if (sig in wrapperSummaries || sig in uriMatcherWrappers) return true
             }
         }
@@ -749,6 +675,7 @@ class UriPatternExtractor(
 
     private fun scanFieldReadsForValues(
         instructions: List<Instruction>,
+        feasibleFlow: MethodCFG.FeasibleFlowResult,
         cfgStrings: Array<Map<Int, String>?>,
         fieldParamMap: Map<String, String>,
         paramValues: MutableMap<String, MutableSet<String>>,
@@ -757,6 +684,7 @@ class UriPatternExtractor(
     ) {
         if (fieldParamMap.isEmpty()) return
         for ((i, instr) in instructions.withIndex()) {
+            if (!feasibleFlow.reachable[i]) continue
             if (instr.opcode != Opcode.IGET_OBJECT) continue
             if (instr !is TwoRegisterInstruction || instr !is ReferenceInstruction) continue
             val ref = instr.reference
@@ -800,20 +728,21 @@ class UriPatternExtractor(
             allowedFields: Set<String>
         ) {
             val impl = method.implementation ?: return
-            val ctx = methodContexts[MethodContext.keyFor(method)]
-            val instructions = ctx?.instructions ?: impl.instructions.toList()
+            val ctx = methodContexts[MethodContext.keyFor(method)] ?: taintEngine.getMethodContext(method) ?: return
+            val instructions = ctx.instructions
             if (instructions.isEmpty()) return
 
-            val isStatic = (method.accessFlags and AccessFlags.STATIC.value) != 0
-            val paramRegToIndex = buildParamRegisterMap(isStatic, method.parameterTypes.toList(), impl.registerCount)
+            val paramRegToIndex = buildExplicitParamIndexMap(method, impl)
             val seededParamRegs = paramRegToIndex.entries
                 .filter { (_, pIdx) -> pIdx in seedParamIndices }
                 .map { it.key }
                 .toSet()
 
-            val cfg = ctx?.cfg ?: MethodCFG(instructions, impl.tryBlocks)
-            val cfgStrings = ctx?.cfgStrings ?: cfg.computeStringRegisters()
-            val cfgInts by lazy(LazyThreadSafetyMode.NONE) { ctx?.cfgInts ?: cfg.computeIntRegisters() }
+            val cfg = ctx.cfg
+            val feasibleFlow = ctx.feasibleFlow
+            val cfgStrings = ctx.resolvedStrings
+            val cfgInts by lazy(LazyThreadSafetyMode.NONE) { ctx.cfgInts }
+            val successors = feasibleFlow.feasibleSuccessors
 
             val paramMapIds = mutableSetOf<Int>()
             for (r in seededParamRegs) paramMapIds.add(-(r + 1))
@@ -834,12 +763,14 @@ class UriPatternExtractor(
                         paramMapIds.add(idx)
                         setOf(idx)
                     } else null
-                }
+                },
+                feasibleFlow = feasibleFlow
             )
 
             // Propagate param-map membership across Map.<init>(Map) / Map.putAll(Map)
             val mapCopyEdges = mutableMapOf<Int, MutableSet<Int>>()
             for ((i, instr) in instructions.withIndex()) {
+                if (!feasibleFlow.reachable[i]) continue
                 val pre = regObjectsAt[i] ?: continue
                 val ref = (instr as? ReferenceInstruction)?.reference as? MethodReference ?: continue
                 if (isMapClass(ref.definingClass) &&
@@ -859,6 +790,7 @@ class UriPatternExtractor(
 
             val fieldParamMap = mutableMapOf<String, String>()
             for ((i, instr) in instructions.withIndex()) {
+                if (!feasibleFlow.reachable[i]) continue
                 if (instr !is ReferenceInstruction) continue
                 val pre = regObjectsAt[i] ?: continue
 
@@ -905,15 +837,15 @@ class UriPatternExtractor(
                     val key = regStrings[keyReg]
                     if (key != null && key.isNotBlank() && !key.contains("://") && key.length < 50) {
                         keys.add(key)
-                        val resultReg = ForwardValueScanner.getMoveResultRegister(instructions, i)
+                        val resultReg = getMoveResultRegister(instructions, i)
                         if (resultReg != null) {
-                            val scan = ForwardValueScanner.scanStringValues(instructions, i + 2, resultReg, cfgStrings, cfg.successors)
+                            val scan = ForwardValueScanner.scanStringValues(instructions, i + 2, resultReg, cfgStrings, successors)
                             if (scan.detectedType != null) detectedParamTypes[key] = scan.detectedType
                             if (scan.values.isNotEmpty()) detectedParamValues.getOrPut(key) { mutableSetOf() }.addAll(scan.values)
                             if (scan.detectedType == "int" && scan.convertedResultReg != null && scan.convertedResultIndex != null) {
                                 val vals = detectedParamValues.getOrPut(key) { mutableSetOf() }
-                                vals.addAll(ForwardValueScanner.scanIntValues(instructions, scan.convertedResultIndex, scan.convertedResultReg, cfg.successors, cfgInts))
-                                vals.addAll(ForwardValueScanner.resolveEnumValues(classIndex, instructions, scan.convertedResultIndex, scan.convertedResultReg, cfg.successors))
+                                vals.addAll(ForwardValueScanner.scanIntValues(instructions, scan.convertedResultIndex, scan.convertedResultReg, successors, cfgInts))
+                                vals.addAll(ForwardValueScanner.resolveEnumValues(taintEngine, instructions, scan.convertedResultIndex, scan.convertedResultReg, successors))
                             }
                             if (scan.storedToField != null) {
                                 fieldParamMap[scan.storedToField] = key
@@ -923,7 +855,7 @@ class UriPatternExtractor(
                 }
             }
 
-            scanFieldReadsForValues(instructions, cfgStrings, fieldParamMap, detectedParamValues, detectedParamTypes, cfg.successors)
+            scanFieldReadsForValues(instructions, feasibleFlow, cfgStrings, fieldParamMap, detectedParamValues, detectedParamTypes, successors)
         }
 
         // Pass 1: Trace methods receiving the query-param Map as an argument (plus intra-class delegation)
@@ -942,9 +874,9 @@ class UriPatternExtractor(
             for (method in classDef.methods) {
                 val impl = method.implementation ?: continue
                 val ctx = methodContexts[MethodContext.keyFor(method)]
-                val instructions = ctx?.instructions ?: impl.instructions.toList()
+                val rawInstrs: Iterable<Instruction> = ctx?.instructions ?: impl.instructions
                 var loadsTrackedField = false
-                for (instr in instructions) {
+                for (instr in rawInstrs) {
                     if (instr.opcode != Opcode.IGET_OBJECT && instr.opcode != Opcode.SGET_OBJECT) continue
                     val fRef = (instr as? ReferenceInstruction)?.reference as? FieldReference ?: continue
                     if ("${fRef.definingClass}->${fRef.name}:${fRef.type}" in trackedFields) {
@@ -1148,15 +1080,16 @@ class UriPatternExtractor(
         methodContexts: Map<String, MethodContext>
     ) {
         val clinit = classDef.methods.find { it.name == "<clinit>" } ?: return
-        val impl = clinit.implementation ?: return
-        val ctx = methodContexts[MethodContext.keyFor(clinit)]
-        val instructions = ctx?.instructions ?: impl.instructions.toList()
+        val ctx = methodContexts[MethodContext.keyFor(clinit)] ?: taintEngine.getMethodContext(clinit) ?: return
+        val instructions = ctx.instructions
         if (instructions.isEmpty()) return
 
-        val cfg = ctx?.cfg ?: MethodCFG(instructions, impl.tryBlocks)
-        val cfgStrings = ctx?.cfgStrings ?: cfg.computeStringRegisters()
+        val cfg = ctx.cfg
+        val feasibleFlow = ctx.feasibleFlow
+        val cfgStrings = ctx.resolvedStrings
 
         for ((i, instr) in instructions.withIndex()) {
+            if (!feasibleFlow.reachable[i]) continue
             if (instr !is ReferenceInstruction) continue
             val ref = instr.reference as? MethodReference ?: continue
             if (ref.definingClass == "Landroid/net/Uri;" && ref.name == "parse" &&
@@ -1172,7 +1105,10 @@ class UriPatternExtractor(
             ) {
                 val baseReg = DexUtils.getArgReg(instr, 0) ?: continue
                 val segReg = DexUtils.getArgReg(instr, 1) ?: continue
-                val base = DexUtils.resolveUriString(instructions, cfg, cfgStrings, i, baseReg, staticUriFields)
+                val base = DexUtils.resolveUriString(
+                    instructions, cfg, cfgStrings, i, baseReg,
+                    staticUriFields, taintEngine::resolveStaticStringField
+                )
                 val seg = cfgStrings[i]?.get(segReg)
                 if (base != null && seg != null && base.contains("://")) {
                     addResultWithInlineParams("${base.trimEnd('/')}/${seg.trimStart('/')}", classDef, "<clinit>")
@@ -1188,9 +1124,12 @@ class UriPatternExtractor(
         instructions: List<Instruction>,
         ctx: MethodContext?
     ) {
-        val cfg = ctx?.cfg ?: MethodCFG(instructions, impl.tryBlocks)
-        val cfgStrings = ctx?.cfgStrings ?: cfg.computeStringRegisters()
-        val cfgInts by lazy(LazyThreadSafetyMode.NONE) { ctx?.cfgInts ?: cfg.computeIntRegisters() }
+        val effectiveCtx = ctx ?: taintEngine.getMethodContext(method) ?: MethodContext(method, impl, taintEngine, instructions)
+        val cfg = effectiveCtx.cfg
+        val feasibleFlow = effectiveCtx.feasibleFlow
+        val cfgStrings = effectiveCtx.resolvedStrings
+        val cfgInts by lazy(LazyThreadSafetyMode.NONE) { effectiveCtx.cfgInts }
+        val successors = feasibleFlow.feasibleSuccessors
 
         val matchDispatch = DexUtils.detectUriMatcherDispatch(instructions, cfg, cfgInts)
 
@@ -1203,6 +1142,7 @@ class UriPatternExtractor(
         val deepLinkPaths = mutableListOf<DeepLinkComponent>()
 
         for ((i, instr) in instructions.withIndex()) {
+            if (!feasibleFlow.reachable[i]) continue
             if (instr !is ReferenceInstruction) continue
             val ref = instr.reference as? MethodReference ?: continue
 
@@ -1210,25 +1150,24 @@ class UriPatternExtractor(
 
             when {
                 isUriMatcherAddUri(ref) -> handleAddUri(
-                    instructions, i, cfg, cfgStrings, cfgInts[i] ?: emptyMap(), instr, classDef, method
+                    instructions, i, cfg, cfgStrings, effectiveCtx, instr, classDef, method
                 )
                 isUriParse(ref) -> handleUriParse(regStrings, instr, classDef, method)
                 isUriWithAppendedPath(ref) -> handleUriWithAppendedPath(instructions, i, regStrings, cfg, cfgStrings, instr, classDef, method)
                 isContentUrisWithAppendedId(ref) -> handleContentUris(instructions, i, cfg, cfgStrings, instr, classDef, method)
                 isGetQueryParameter(ref) -> handleGetQueryParameter(
-                    ref, regStrings, instr, instructions, i, classDef, cfgStrings,
-                    matchDispatch, cfg.successors, methodParamCallIndices
+                    ref, regStrings, instr, instructions, i, classDef, method, impl,
+                    cfg, feasibleFlow, cfgStrings, matchDispatch, successors, methodParamCallIndices
                 )
                 isGetBooleanQueryParameter(ref) -> handleGetBooleanQueryParameter(
-                    regStrings, cfgInts[i] ?: emptyMap(), instr, i, classDef, matchDispatch, methodParamCallIndices
+                    regStrings, effectiveCtx, instr, i, classDef, matchDispatch, methodParamCallIndices
                 )
                 else -> {
                     val hasWrapper = uriMatcherWrappers.isNotEmpty() || wrapperSummaries.isNotEmpty()
                     if (hasWrapper) {
-                        val regIntsAt = cfgInts[i] ?: emptyMap()
-                        if (!handleUriMatcherWrapperCallSite(ref, instructions, i, cfg, cfgStrings, regIntsAt, instr, classDef, method)) {
+                        if (!handleUriMatcherWrapperCallSite(ref, instructions, i, cfg, cfgStrings, effectiveCtx, instr, classDef, method)) {
                             handleWrapperCallSite(
-                                ref, regStrings, regIntsAt, instr, i, classDef, matchDispatch, methodParamCallIndices
+                                ref, regStrings, effectiveCtx, instr, i, classDef, matchDispatch, methodParamCallIndices
                             )
                         }
                     }
@@ -1239,9 +1178,9 @@ class UriPatternExtractor(
             if (ref.definingClass == "Landroid/net/Uri;" &&
                 ref.name in DEEP_LINK_COMPONENT_METHODS && ref.parameterTypes.isEmpty()
             ) {
-                val resultReg = ForwardValueScanner.getMoveResultRegister(instructions, i)
+                val resultReg = getMoveResultRegister(instructions, i)
                 if (resultReg != null) {
-                    val components = collectDeepLinkComponents(instructions, i + 2, resultReg, cfgStrings, cfg.successors)
+                    val components = collectDeepLinkComponents(instructions, i + 2, resultReg, cfgStrings, successors)
                     when (ref.name) {
                         "getPath" -> deepLinkPaths.addAll(components)
                         "getHost" -> {
@@ -1257,9 +1196,9 @@ class UriPatternExtractor(
             if (ref.definingClass == "Landroid/net/Uri;" &&
                 ref.name == "getPathSegments" && ref.parameterTypes.isEmpty()
             ) {
-                val listReg = ForwardValueScanner.getMoveResultRegister(instructions, i)
+                val listReg = getMoveResultRegister(instructions, i)
                 if (listReg != null) {
-                    collectPathSegmentComponents(instructions, i + 2, listReg, cfgStrings, cfgInts, cfg.successors, deepLinkPaths)
+                    collectPathSegmentComponents(instructions, i + 2, listReg, cfgStrings, cfgInts, feasibleFlow, successors, deepLinkPaths)
                 }
             }
 
@@ -1282,7 +1221,7 @@ class UriPatternExtractor(
         }
 
         // Strategy 8: Uri.Builder chain detection
-        detectUriBuilderChains(instructions, cfg.successors, cfgStrings, classDef, method)
+        detectUriBuilderChains(instructions, feasibleFlow, cfgStrings, classDef, method)
 
         // Construct deep link URIs from detected scheme/host/path validation.
         // For scheme→host and host→path pairing, block entering any competing scheme/host's
@@ -1312,7 +1251,7 @@ class UriPatternExtractor(
                         bfsAvoidingBranches(
                             scheme.matchedContinuation,
                             host.comparisonIndex,
-                            cfg.successors,
+                            successors,
                             otherSchemeBlocked
                         )
                     }.ifEmpty { deepLinkHosts }
@@ -1334,7 +1273,7 @@ class UriPatternExtractor(
                             bfsAvoidingBranches(
                                 host.matchedContinuation,
                                 path.comparisonIndex,
-                                cfg.successors,
+                                successors,
                                 otherSchemeAndHostBlocked
                             )
                         }.ifEmpty { deepLinkPaths }
@@ -1362,7 +1301,7 @@ class UriPatternExtractor(
                     if (matchingUris.isEmpty()) continue
                     for ((paramName, callIndices) in methodParamCallIndices) {
                         for (callIdx in callIndices) {
-                            if (gatedBfsReachable(path.matchedContinuation, callIdx, cfg.successors, allGatingMap)) {
+                            if (gatedBfsReachable(path.matchedContinuation, callIdx, successors, allGatingMap)) {
                                 for (uri in matchingUris) {
                                     queryParamsByDeepLinkUri.getOrPut(uri.uriPattern) { mutableSetOf() }.add(paramName)
                                     queryParamValuesByClass[classDef.type]?.get(paramName)?.let { vals ->
@@ -1448,14 +1387,16 @@ class UriPatternExtractor(
 
     internal fun detectUriBuilderChains(
         instructions: List<Instruction>,
-        successors: Array<IntArray>,
+        feasibleFlow: MethodCFG.FeasibleFlowResult,
         cfgStrings: Array<Map<Int, String>?>,
         classDef: DexBackedClassDef,
         method: DexBackedMethod
     ) {
+        val successors = feasibleFlow.feasibleSuccessors
         // Fast pre-check: only run CFG builder analysis when Uri$Builder is referenced
         var hasBuilder = false
-        for (instr in instructions) {
+        for ((i, instr) in instructions.withIndex()) {
+            if (!feasibleFlow.reachable[i]) continue
             val ref = (instr as? ReferenceInstruction)?.reference
             if (ref is MethodReference && ref.definingClass == "Landroid/net/Uri\$Builder;") {
                 hasBuilder = true
@@ -1463,13 +1404,6 @@ class UriPatternExtractor(
             }
         }
         if (!hasBuilder) return
-
-        fun commonPrefix(a: List<String>, b: List<String>): List<String> {
-            val minLen = minOf(a.size, b.size)
-            var k = 0
-            while (k < minLen && a[k] == b[k]) k++
-            return if (k == a.size) a else a.subList(0, k)
-        }
 
         fun joinState(a: UriBuilderState, b: UriBuilderState): UriBuilderState {
             if (a == b) return a
@@ -1479,7 +1413,7 @@ class UriPatternExtractor(
             val mergedConflicted: Boolean
             when {
                 a.pathConflicted || b.pathConflicted -> {
-                    mergedPaths = commonPrefix(a.pathSegments, b.pathSegments)
+                    mergedPaths = DexUtils.commonPrefix(a.pathSegments, b.pathSegments)
                     mergedConflicted = true
                 }
                 a.pathSegments == b.pathSegments -> {
@@ -1495,7 +1429,7 @@ class UriPatternExtractor(
                     mergedConflicted = false
                 }
                 else -> {
-                    mergedPaths = commonPrefix(a.pathSegments, b.pathSegments)
+                    mergedPaths = DexUtils.commonPrefix(a.pathSegments, b.pathSegments)
                     mergedConflicted = true
                 }
             }
@@ -1645,8 +1579,9 @@ class UriPatternExtractor(
             }
         }
 
-        // Emit at Uri.Builder.build() call sites from converged CFG states
+        // Emit at reachable Uri.Builder.build() call sites from converged CFG states
         for ((i, instr) in instructions.withIndex()) {
+            if (!feasibleFlow.reachable[i]) continue
             if (instr !is ReferenceInstruction) continue
             val ref = instr.reference as? MethodReference ?: continue
             if (ref.definingClass != "Landroid/net/Uri\$Builder;" || ref.name != "build") continue
@@ -1696,6 +1631,7 @@ class UriPatternExtractor(
         listReg: Int,
         cfgStrings: Array<Map<Int, String>?>,
         cfgInts: Array<Map<Int, Int>?>,
+        feasibleFlow: MethodCFG.FeasibleFlowResult,
         successors: Array<IntArray>,
         outPaths: MutableList<DeepLinkComponent>
     ) {
@@ -1736,9 +1672,9 @@ class UriPatternExtractor(
                     val recv = DexUtils.getArgReg(instr, 0)
                     val idxReg = DexUtils.getArgReg(instr, 1)
                     if (recv == curListReg && idxReg != null) {
-                        val segIndex = cfgInts[i]?.get(idxReg)
+                        val segIndex = feasibleFlow.intervals.getOrNull(i)?.get(idxReg)?.constVal() ?: cfgInts[i]?.get(idxReg)
                         if (segIndex == 0) {
-                            val segReg = ForwardValueScanner.getMoveResultRegister(instructions, i)
+                            val segReg = getMoveResultRegister(instructions, i)
                             if (segReg != null) {
                                 val comps = collectDeepLinkComponents(instructions, i + 2, segReg, cfgStrings, successors)
                                 for (c in comps) {
@@ -1917,7 +1853,7 @@ class UriPatternExtractor(
         callIdx: Int,
         cfg: MethodCFG,
         cfgStrings: Array<Map<Int, String>?>,
-        regInts: Map<Int, Int>,
+        ctx: MethodContext,
         instr: Instruction,
         classDef: DexBackedClassDef,
         method: DexBackedMethod
@@ -1927,12 +1863,12 @@ class UriPatternExtractor(
         val codeReg = DexUtils.getArgReg(instr, 3)
 
         val authority = authReg?.let {
-            DexUtils.resolveStringOrStaticField(instructions, cfg, cfgStrings, callIdx, it, ::resolveStaticStringField)
+            DexUtils.resolveStringOrStaticField(instructions, cfg, cfgStrings, callIdx, it, taintEngine::resolveStaticStringField)
         }
         val path = pathReg?.let {
-            DexUtils.resolveStringOrStaticField(instructions, cfg, cfgStrings, callIdx, it, ::resolveStaticStringField)
+            DexUtils.resolveStringOrStaticField(instructions, cfg, cfgStrings, callIdx, it, taintEngine::resolveStaticStringField)
         }
-        val code = codeReg?.let { regInts[it] }
+        val code = codeReg?.let { ctx.resolveIntAt(callIdx, it) }
 
         emitAddUriResult(authority, path, code, classDef, method.name)
     }
@@ -1943,27 +1879,27 @@ class UriPatternExtractor(
         callIdx: Int,
         cfg: MethodCFG,
         cfgStrings: Array<Map<Int, String>?>,
-        regInts: Map<Int, Int>,
+        ctx: MethodContext,
         instr: Instruction,
         classDef: DexBackedClassDef,
         method: DexBackedMethod
     ): Boolean {
         if (uriMatcherWrappers.isEmpty()) return false
-        val summary = uriMatcherWrappers[buildMethodSignatureFromRef(ref)] ?: return false
+        val summary = uriMatcherWrappers[methodRefKey(ref)] ?: return false
 
         val pathReg = DexUtils.getArgReg(instr, summary.pathArgWordPos) ?: return true
         val path = DexUtils.resolveStringOrStaticField(
-            instructions, cfg, cfgStrings, callIdx, pathReg, ::resolveStaticStringField
+            instructions, cfg, cfgStrings, callIdx, pathReg, taintEngine::resolveStaticStringField
         ) ?: return true
 
         val authority = summary.authorityArgWordPos?.let { pos ->
             DexUtils.getArgReg(instr, pos)?.let {
-                DexUtils.resolveStringOrStaticField(instructions, cfg, cfgStrings, callIdx, it, ::resolveStaticStringField)
+                DexUtils.resolveStringOrStaticField(instructions, cfg, cfgStrings, callIdx, it, taintEngine::resolveStaticStringField)
             }
         } ?: summary.hardcodedAuthority
 
         val code = summary.codeArgWordPos?.let { pos ->
-            DexUtils.getArgReg(instr, pos)?.let { regInts[it] }
+            DexUtils.getArgReg(instr, pos)?.let { ctx.resolveIntAt(callIdx, it) }
         } ?: summary.hardcodedCode
 
         emitAddUriResult(authority, path, code, classDef, method.name)
@@ -2029,7 +1965,10 @@ class UriPatternExtractor(
         val baseReg = DexUtils.getArgReg(instr, 0) ?: return
         val segReg = DexUtils.getArgReg(instr, 1) ?: return
         val seg = regStrings[segReg] ?: return
-        val base = DexUtils.resolveUriString(instructions, cfg, cfgStrings, callIndex, baseReg, staticUriFields) ?: return
+        val base = DexUtils.resolveUriString(
+            instructions, cfg, cfgStrings, callIndex, baseReg,
+            staticUriFields, taintEngine::resolveStaticStringField
+        ) ?: return
         if (base.contains("://")) {
             val combined = "${base.trimEnd('/')}/${seg.trimStart('/')}"
             addResultWithInlineParams(combined, classDef, method.name)
@@ -2072,7 +2011,10 @@ class UriPatternExtractor(
     ) {
         val uriReg = DexUtils.getArgReg(instr, 0) ?: return
         val uri = cfgStrings[callIndex]?.get(uriReg)
-            ?: DexUtils.resolveUriString(instructions, cfg, cfgStrings, callIndex, uriReg, staticUriFields)
+            ?: DexUtils.resolveUriString(
+                instructions, cfg, cfgStrings, callIndex, uriReg,
+                staticUriFields, taintEngine::resolveStaticStringField
+            )
             ?: return
         if (uri.contains("://")) {
             addResult("${uri.trimEnd('/')}/#", null, classDef, method.name)
@@ -2095,6 +2037,10 @@ class UriPatternExtractor(
         instructions: List<Instruction>,
         callIndex: Int,
         classDef: DexBackedClassDef,
+        method: DexBackedMethod,
+        impl: MethodImplementation,
+        cfg: MethodCFG,
+        feasibleFlow: MethodCFG.FeasibleFlowResult,
         cfgStrings: Array<Map<Int, String>?>,
         matchDispatch: DexUtils.UriMatcherDispatch?,
         successors: Array<IntArray>,
@@ -2114,7 +2060,7 @@ class UriPatternExtractor(
             "resultReg=v$resultReg plural=$isPlural matchCodes=$matchCodes class=${classDef.type}")
 
         val values = if (isPlural) {
-            scanForwardForListElementValues(instructions, callIndex + 2, resultReg, cfgStrings, successors)
+            scanForwardForListElementValues(method, impl, instructions, cfg, feasibleFlow, callIndex + 2, resultReg, cfgStrings)
         } else {
             scanForwardForStringValues(instructions, callIndex + 2, resultReg, cfgStrings, successors).values
         }
@@ -2149,7 +2095,7 @@ class UriPatternExtractor(
 
     private fun handleGetBooleanQueryParameter(
         regStrings: Map<Int, String>,
-        regInts: Map<Int, Int>,
+        ctx: MethodContext,
         instr: Instruction,
         callIndex: Int,
         classDef: DexBackedClassDef,
@@ -2161,7 +2107,7 @@ class UriPatternExtractor(
         if (paramName.isBlank()) return
 
         val defReg = DexUtils.getArgReg(instr, 2)
-        val defaultInt = defReg?.let { regInts[it] }
+        val defaultInt = defReg?.let { ctx.resolveIntAt(callIndex, it) }
         val defaultStr = if (defaultInt != null) (defaultInt != 0).toString() else null
 
         val matchCodes = matchDispatch?.matchCodesAt(callIndex) ?: emptySet()
@@ -2194,7 +2140,7 @@ class UriPatternExtractor(
     private fun handleWrapperCallSite(
         ref: MethodReference,
         regStrings: Map<Int, String>,
-        regInts: Map<Int, Int>,
+        ctx: MethodContext,
         instr: Instruction,
         callIndex: Int,
         classDef: DexBackedClassDef,
@@ -2202,7 +2148,7 @@ class UriPatternExtractor(
         methodParamCallIndices: MutableMap<String, MutableSet<Int>>
     ) {
         if (wrapperSummaries.isEmpty()) return
-        val sig = buildMethodSignatureFromRef(ref)
+        val sig = methodRefKey(ref)
         val summary = wrapperSummaries[sig] ?: return
 
         val keyReg = DexUtils.getArgReg(instr, summary.keyArgWordPos) ?: return
@@ -2215,7 +2161,7 @@ class UriPatternExtractor(
             if (defaultReg != null) {
                 defaultStr = regStrings[defaultReg]
                 if (defaultStr == null) {
-                    val intVal = regInts[defaultReg]
+                    val intVal = ctx.resolveIntAt(callIndex, defaultReg)
                     if (intVal != null) {
                         defaultStr = if (summary.isBooleanWrapper) (intVal != 0).toString() else intVal.toString()
                     }
@@ -2248,9 +2194,6 @@ class UriPatternExtractor(
         }
     }
 
-    private fun getMoveResultRegister(instructions: List<Instruction>, callIndex: Int): Int? =
-        ForwardValueScanner.getMoveResultRegister(instructions, callIndex)
-
     private fun scanForwardForStringValues(
         instructions: List<Instruction>,
         startIndex: Int,
@@ -2261,137 +2204,55 @@ class UriPatternExtractor(
         ForwardValueScanner.scanStringValues(instructions, startIndex, resultReg, cfgStrings, successors)
 
     /**
-     * CFG forward dataflow tracking `List<String>` elements extracted from `getQueryParameters()`
-     * through `List.get`, `Iterable.iterator` → `Iterator.next`, `move-object`, and `check-cast`
-     * into string equality comparisons.
+     * Track `List<String>` elements extracted from `getQueryParameters()` through `List.get`,
+     * `Iterable.iterator` → `Iterator.next`, `move-object`, `check-cast`, arrays, and helpers into
+     * string equality comparisons using [LocalHeapTaintEngine].
      */
     private fun scanForwardForListElementValues(
+        method: DexBackedMethod,
+        impl: MethodImplementation,
         instructions: List<Instruction>,
+        cfg: MethodCFG,
+        feasibleFlow: MethodCFG.FeasibleFlowResult,
         startIndex: Int,
         listReg: Int,
-        cfgStrings: Array<Map<Int, String>?>,
-        successors: Array<IntArray>
+        cfgStrings: Array<Map<Int, String>?>
     ): List<String> {
-        val n = instructions.size
-        if (startIndex !in 0 until n) return emptyList()
+        if (startIndex !in instructions.indices || !feasibleFlow.reachable[startIndex]) return emptyList()
 
-        val values = mutableSetOf<String>()
-        val listAt = arrayOfNulls<MutableSet<Int>>(n)
-        val iterAt = arrayOfNulls<MutableSet<Int>>(n)
-        val elemAt = arrayOfNulls<MutableSet<Int>>(n)
+        val heapRes = taintEngine.heapEngine.propagate(
+            method = method,
+            impl = impl,
+            instructions = instructions,
+            cfg = cfg,
+            cfgStrings = cfgStrings,
+            feasibleFlow = feasibleFlow,
+            initialSeeds = listOf(startIndex to listReg),
+            config = QUERY_PARAM_TAINT_CONFIG
+        )
 
-        listAt[startIndex] = mutableSetOf(listReg)
-        val worklist = ArrayDeque<Int>()
-        worklist.add(startIndex)
-        val inWorklist = BooleanArray(n)
-        inWorklist[startIndex] = true
+        val values = linkedSetOf<String>()
+        for ((idx, instr) in instructions.withIndex()) {
+            if (!feasibleFlow.reachable[idx]) continue
+            val tainted = heapRes.taintedRegsAt[idx] ?: continue
+            val ref = (instr as? ReferenceInstruction)?.reference as? MethodReference ?: continue
+            val isEquals = (ref.definingClass == "Ljava/lang/String;" &&
+                (ref.name == "equals" || ref.name == "equalsIgnoreCase")) ||
+                (ref.definingClass == "Landroid/text/TextUtils;" && ref.name == "equals") ||
+                (ref.name == "equals" && ref.parameterTypes.size == 2 && ref.definingClass.endsWith("/Objects;")) ||
+                (ref.name == "areEqual" && ref.parameterTypes.size == 2 &&
+                    ref.definingClass == "Lkotlin/jvm/internal/Intrinsics;")
+            if (!isEquals) continue
 
-        fun mergeState(target: Int, lSet: Set<Int>, iSet: Set<Int>, eSet: Set<Int>) {
-            if (lSet.isEmpty() && iSet.isEmpty() && eSet.isEmpty()) return
-            var changed = false
-            if (lSet.isNotEmpty()) {
-                val cur = listAt[target]
-                if (cur == null) { listAt[target] = lSet.toMutableSet(); changed = true }
-                else if (cur.addAll(lSet)) changed = true
-            }
-            if (iSet.isNotEmpty()) {
-                val cur = iterAt[target]
-                if (cur == null) { iterAt[target] = iSet.toMutableSet(); changed = true }
-                else if (cur.addAll(iSet)) changed = true
-            }
-            if (eSet.isNotEmpty()) {
-                val cur = elemAt[target]
-                if (cur == null) { elemAt[target] = eSet.toMutableSet(); changed = true }
-                else if (cur.addAll(eSet)) changed = true
-            }
-            if (changed && !inWorklist[target]) {
-                worklist.add(target)
-                inWorklist[target] = true
+            val strings = cfgStrings[idx] ?: continue
+            val arg0 = DexUtils.getArgReg(instr, 0)
+            val arg1 = DexUtils.getArgReg(instr, 1)
+            if (arg0 != null && arg0 in tainted && arg1 != null) {
+                strings[arg1]?.let { values.add(it) }
+            } else if (arg1 != null && arg1 in tainted && arg0 != null) {
+                strings[arg0]?.let { values.add(it) }
             }
         }
-
-        while (worklist.isNotEmpty()) {
-            val idx = worklist.removeFirst()
-            inWorklist[idx] = false
-
-            val preList = listAt[idx] ?: emptySet()
-            val preIter = iterAt[idx] ?: emptySet()
-            val preElem = elemAt[idx] ?: emptySet()
-            if (preList.isEmpty() && preIter.isEmpty() && preElem.isEmpty()) continue
-
-            val instr = instructions[idx]
-            val op = instr.opcode
-            val postList = preList.toMutableSet()
-            val postIter = preIter.toMutableSet()
-            val postElem = preElem.toMutableSet()
-
-            if (DexUtils.isMoveObject(op) && instr is TwoRegisterInstruction) {
-                val src = instr.registerB
-                val dst = instr.registerA
-                if (src in preList) postList.add(dst) else postList.remove(dst)
-                if (src in preIter) postIter.add(dst) else postIter.remove(dst)
-                if (src in preElem) postElem.add(dst) else postElem.remove(dst)
-            } else if (instr is ReferenceInstruction) {
-                val ref = instr.reference as? MethodReference
-                if (ref != null) {
-                    val arg0 = DexUtils.getArgReg(instr, 0)
-                    val arg1 = DexUtils.getArgReg(instr, 1)
-
-                    if (ref.name == "get" && ref.definingClass == "Ljava/util/List;" &&
-                        arg0 != null && arg0 in preList
-                    ) {
-                        val resReg = getMoveResultRegister(instructions, idx)
-                        if (resReg != null && idx + 2 < n) {
-                            mergeState(idx + 2, postList, postIter, postElem + resReg)
-                        }
-                    } else if (ref.name == "iterator" && arg0 != null && arg0 in preList) {
-                        val resReg = getMoveResultRegister(instructions, idx)
-                        if (resReg != null && idx + 2 < n) {
-                            mergeState(idx + 2, postList, postIter + resReg, postElem)
-                        }
-                    } else if (ref.name == "next" && arg0 != null && arg0 in preIter) {
-                        val resReg = getMoveResultRegister(instructions, idx)
-                        if (resReg != null && idx + 2 < n) {
-                            mergeState(idx + 2, postList, postIter, postElem + resReg)
-                        }
-                    } else if (preElem.isNotEmpty()) {
-                        val isEquals = (ref.definingClass == "Ljava/lang/String;" &&
-                            (ref.name == "equals" || ref.name == "equalsIgnoreCase")) ||
-                            (ref.definingClass == "Landroid/text/TextUtils;" && ref.name == "equals") ||
-                            (ref.name == "equals" && ref.parameterTypes.size == 2 && ref.definingClass.endsWith("/Objects;")) ||
-                            (ref.name == "areEqual" && ref.parameterTypes.size == 2 &&
-                                ref.definingClass == "Lkotlin/jvm/internal/Intrinsics;")
-                        if (isEquals) {
-                            val strings = cfgStrings[idx]
-                            if (strings != null) {
-                                if (arg0 != null && arg0 in preElem && arg1 != null) {
-                                    strings[arg1]?.let { values.add(it) }
-                                } else if (arg1 != null && arg1 in preElem && arg0 != null) {
-                                    strings[arg0]?.let { values.add(it) }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            if (!DexUtils.isMoveObject(op) && DexUtils.writesNewValue(op) && instr is OneRegisterInstruction) {
-                val a = instr.registerA
-                postList.remove(a)
-                postIter.remove(a)
-                postElem.remove(a)
-                if (op.setsWideRegister()) {
-                    postList.remove(a + 1)
-                    postIter.remove(a + 1)
-                    postElem.remove(a + 1)
-                }
-            }
-
-            for (s in successors[idx]) {
-                mergeState(s, postList, postIter, postElem)
-            }
-        }
-
         return values.toList()
     }
 
@@ -2509,4 +2370,19 @@ class UriPatternExtractor(
     private fun decodeUrlComponent(s: String): String = try {
         java.net.URLDecoder.decode(s, "UTF-8")
     } catch (_: IllegalArgumentException) { s }
+
+    companion object {
+        private val QUERY_PARAM_TAINT_CONFIG = InterproceduralTaintEngine.TaintConfig(
+            propagateStringsAndBuilders = true,
+            propagateNumericToString = false,
+            propagateArraysAndCollections = true,
+            propagateFilesAndUris = false,
+            propagateJsonSerialization = false,
+            propagateConstructorsToInstance = false,
+            propagateFieldReadsFromTaintedReceiver = false,
+            propagateViewGetText = false,
+            propagateMultiHopHelpers = true,
+            excludeImplicitExceptionEdges = false
+        )
+    }
 }

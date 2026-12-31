@@ -15,6 +15,9 @@ import com.android.tools.smali.dexlib2.iface.reference.StringReference
 import com.android.tools.smali.dexlib2.iface.reference.TypeReference
 import com.android.tools.smali.dexlib2.iface.value.ArrayEncodedValue
 import com.android.tools.smali.dexlib2.iface.value.StringEncodedValue
+import com.droidprobe.app.analysis.dex.DexUtils.firstParamReg
+import com.droidprobe.app.analysis.dex.DexUtils.methodSignatureKey
+import com.droidprobe.app.analysis.dex.DexUtils.parameterWordToReg
 import com.droidprobe.app.data.model.ApiEndpoint
 import com.droidprobe.app.data.model.SensitiveString
 
@@ -31,8 +34,10 @@ private val PRINTF_SPECIFIER_REGEX = Regex("""%(?:\d+\$)?(?:[-+# 0,(]*\d*(?:\.\d
  * 6. Literal URL strings (fallback via StringConstantCollector)
  */
 class UrlExtractor(
-    private val classIndex: Map<String, DexBackedClassDef>
+    private val taintEngine: InterproceduralTaintEngine
 ) {
+    private val classIndex: Map<String, DexBackedClassDef> get() = taintEngine.classIndex
+
     private sealed class UriPathSegment {
         data class Literal(val value: String) : UriPathSegment()
         data class MethodCall(val methodRef: MethodReference) : UriPathSegment()
@@ -87,18 +92,6 @@ class UrlExtractor(
         val sourceClass: String,
         val associatedUrls: MutableSet<String> = linkedSetOf()
     )
-
-    // Pre-indexed superclass/interface -> direct subclasses/implementors (avoids O(|classIndex|) scans)
-    private val subclassesBySuper: Map<String, List<DexBackedClassDef>> by lazy(LazyThreadSafetyMode.NONE) {
-        val map = mutableMapOf<String, MutableList<DexBackedClassDef>>()
-        for (cls in classIndex.values) {
-            cls.superclass?.let { map.getOrPut(it) { mutableListOf() }.add(cls) }
-            for (iface in cls.interfaces) {
-                map.getOrPut(iface) { mutableListOf() }.add(cls)
-            }
-        }
-        map
-    }
 
     // Retrofit base URLs discovered in Pass 1.5 (builder class → baseUrl)
     private val retrofitBaseUrls = mutableMapOf<String, String>()
@@ -286,8 +279,8 @@ class UrlExtractor(
         }
 
         // Step B: Analyze fingerprinted Retrofit parse methods to recover obfuscated annotation types
-        for ((_, impl) in retrofitParseMethods) {
-            fingerprintRetrofitAnnotationsFromMethod(impl)
+        for ((method, impl) in retrofitParseMethods) {
+            fingerprintRetrofitAnnotationsFromMethod(impl, taintEngine.getMethodContext(method))
         }
 
         // Step C: Detect app-defined Retrofit factory wrappers (e.g. createApi(Builder, String baseUrl, Class iface))
@@ -301,12 +294,9 @@ class UrlExtractor(
                 val hasClass = params.any { it.toString() == "Ljava/lang/Class;" }
                 if (!hasString || !hasClass) continue
 
-                val instructions = impl.instructions.toList()
-                if (instructions.isEmpty()) continue
-
-                // Fast pre-check before building CFG
+                // Fast pre-check before building MethodContext / CFG
                 var callsBaseUrl = false
-                for (instr in instructions) {
+                for (instr in impl.instructions) {
                     val ref = (instr as? ReferenceInstruction)?.reference as? MethodReference ?: continue
                     if ("${ref.definingClass}->${ref.name}" in retrofitBaseUrlMethods) {
                         callsBaseUrl = true
@@ -315,22 +305,16 @@ class UrlExtractor(
                 }
                 if (!callsBaseUrl) continue
 
-                val isStatic = (method.accessFlags and 0x0008) != 0
-                var totalWords = if (isStatic) 0 else 1
-                for (pt in params) {
-                    val s = pt.toString()
-                    totalWords += if (s == "J" || s == "D") 2 else 1
-                }
-                val firstParamReg = impl.registerCount - totalWords
-                if (firstParamReg < 0) continue
+                val firstReg = firstParamReg(method, impl)
+                if (firstReg < 0) continue
 
-                // Encode word offset with distinct sign/tag? Simply keep two separate initial maps for String vs Class params
+                val isStatic = (method.accessFlags and 0x0008) != 0
                 val initialStringParams = mutableMapOf<Int, Int>()
                 val initialClassParams = mutableMapOf<Int, Int>()
                 var wordOff = if (isStatic) 0 else 1
                 for (pt in params) {
                     val s = pt.toString()
-                    val reg = firstParamReg + wordOff
+                    val reg = firstReg + wordOff
                     when (s) {
                         "Ljava/lang/String;" -> initialStringParams[reg] = wordOff
                         "Ljava/lang/Class;" -> initialClassParams[reg] = wordOff
@@ -338,14 +322,18 @@ class UrlExtractor(
                     wordOff += if (s == "J" || s == "D") 2 else 1
                 }
 
-                val cfg = MethodCFG(instructions, impl.tryBlocks)
-                val cfgStringParams = cfg.computeParamRegisters(initialStringParams)
-                val cfgClassParams = cfg.computeParamRegisters(initialClassParams)
+                val ctx = taintEngine.getMethodContext(method) ?: continue
+                val instructions = ctx.instructions
+                if (instructions.isEmpty()) continue
+                val feasibleFlow = ctx.feasibleFlow
+                val cfgStringParams = ctx.cfg.computeParamRegisters(initialStringParams)
+                val cfgClassParams = ctx.cfg.computeParamRegisters(initialClassParams)
 
                 var matchedUrlWordOff: Int? = null
                 var matchedClassWordOff: Int? = null
 
                 for ((i, instr) in instructions.withIndex()) {
+                    if (!feasibleFlow.reachable[i]) continue
                     if (instr !is ReferenceInstruction) continue
                     val ref = instr.reference as? MethodReference ?: continue
                     val key = "${ref.definingClass}->${ref.name}"
@@ -402,11 +390,14 @@ class UrlExtractor(
      */
     internal fun getRetrofitAnnotationsSnapshot(): Map<String, String?> = retrofitAnnotations.toMap()
 
-    internal fun fingerprintRetrofitAnnotationsFromMethod(impl: MethodImplementation) {
-        val instructions = impl.instructions.toList()
+    internal fun fingerprintRetrofitAnnotationsFromMethod(
+        impl: MethodImplementation,
+        ctx: MethodContext? = null
+    ) {
+        val instructions = ctx?.instructions ?: impl.instructions.toList()
         if (instructions.isEmpty()) return
 
-        val cfg by lazy(LazyThreadSafetyMode.NONE) { MethodCFG(instructions, impl.tryBlocks) }
+        val cfg by lazy(LazyThreadSafetyMode.NONE) { ctx?.cfg ?: MethodCFG(instructions, impl.tryBlocks) }
 
         // Build code-unit address -> instruction index lookup for branch target resolution
         val addrToIdx = HashMap<Int, Int>(instructions.size)
@@ -643,7 +634,7 @@ class UrlExtractor(
         //    validation error strings in parseParameterAnnotation). Inspects the instantiated
         //    ParameterHandler subclass — including R8 horizontal class merges switching on an
         //    int/byte $r8$classId discriminator — and follows its RequestBuilder call 1 hop.
-        val cfgInts by lazy(LazyThreadSafetyMode.NONE) { cfg.computeIntRegisters() }
+        val cfgInts by lazy(LazyThreadSafetyMode.NONE) { ctx?.cfgInts ?: cfg.computeIntRegisters() }
         for (check in annoChecks) {
             val annoType = check.annoType
             if (annoType in retrofitParamAnnotations || annoType in retrofitAnnotations || annoType in headersAnnotationTypes) {
@@ -679,45 +670,32 @@ class UrlExtractor(
             if (ref.name != "<init>" || DexUtils.isFrameworkClass(ref.definingClass)) continue
 
             val handlerClass = classIndex[ref.definingClass] ?: continue
-            val initMethod = handlerClass.methods.firstOrNull { m ->
-                m.name == "<init>" &&
-                    m.parameterTypes.size == ref.parameterTypes.size &&
-                    m.parameterTypes.zip(ref.parameterTypes).all { (a, b) -> a.toString() == b.toString() }
-            } ?: continue
-            val initImpl = initMethod.implementation ?: continue
-            val initInstrs = initImpl.instructions.toList()
 
-            // Detect R8 horizontal-merge discriminator field stored in <init> from an int/byte/short param
-            val discInfo = findDiscriminatorFieldInInit(initMethod, initImpl, initInstrs)
-            val tagValue: Int? = if (discInfo != null) {
-                val argWord = DexUtils.paramIndexToWordPos(ref.parameterTypes, isStatic = false, paramIndex = discInfo.second)
-                val argReg = DexUtils.getArgReg(instr, argWord)
-                argReg?.let { cfgInts[idx]?.get(it) }
-            } else null
+            // Reuse unified R8 horizontal-merge discriminant resolution from InterproceduralTaintEngine
+            val discInit = taintEngine.summarizeDiscriminantInit(ref, allowAnyTwoWay = true)
+            val tagValue: Int? = when {
+                discInit == null -> null
+                discInit.constTag != null -> discInit.constTag
+                discInit.paramWord != null -> DexUtils.getArgReg(instr, discInit.paramWord)?.let { cfgInts[idx]?.get(it) }
+                else -> null
+            }
 
             // Inspect handler's non-constructor apply() method(s)
             for (method in handlerClass.methods) {
                 if (method.name == "<init>" || method.name == "<clinit>") continue
-                val mImpl = method.implementation ?: continue
-                val mInstrs = mImpl.instructions.toList()
+                val mCtx = taintEngine.getMethodContext(method) ?: continue
+                val mInstrs = mCtx.instructions
                 if (mInstrs.isEmpty()) continue
 
-                val targetIndices: Iterable<Int> = if (discInfo != null && tagValue != null) {
-                    val discFieldKey = discInfo.first
-                    val igetIdx = mInstrs.indexOfFirst { ins ->
-                        (ins.opcode == Opcode.IGET || ins.opcode == Opcode.IGET_BYTE || ins.opcode == Opcode.IGET_SHORT) &&
-                            ins is ReferenceInstruction &&
-                            (ins.reference as? FieldReference)?.let { "${it.definingClass}->${it.name}:${it.type}" } == discFieldKey
-                    }
-                    if (igetIdx >= 0) {
-                        val tagReg = (mInstrs[igetIdx] as? TwoRegisterInstruction)?.registerA
-                        if (tagReg != null) {
-                            val mCfg = MethodCFG(mInstrs, mImpl.tryBlocks)
-                            val mCfgInts = mCfg.computeIntRegisters()
-                            val dispatch = DexUtils.resolveIntDispatchBranches(mInstrs, mCfg, igetIdx + 1, tagReg, mCfgInts)
-                            dispatch?.branchFor(tagValue)?.takeIf { it.isNotEmpty() } ?: mInstrs.indices
-                        } else mInstrs.indices
-                    } else mInstrs.indices
+                val targetIndices: Iterable<Int> = if (discInit != null && tagValue != null && (method.accessFlags and 0x0008) == 0) {
+                    val thisReg = parameterWordToReg(method, mCtx.implementation)[0] ?: -1
+                    val flow = taintEngine.computeFeasibleFlow(
+                        instructions = mInstrs,
+                        cfg = mCtx.cfg,
+                        thisReg = thisReg,
+                        thisTagFieldOverride = discInit.fieldInfo.fieldKey to tagValue
+                    )
+                    mInstrs.indices.filter { flow.reachable[it] }.ifEmpty { mInstrs.indices }
                 } else {
                     mInstrs.indices
                 }
@@ -725,48 +703,6 @@ class UrlExtractor(
                 val kind = classifyRequestBuilderCalls(mInstrs, targetIndices)
                 if (kind != null) return kind
             }
-        }
-        return null
-    }
-
-    /**
-     * Find `(fieldKey, paramIndex)` if [initMethod] writes an `I`/`B`/`S` parameter into a field
-     * (`iput`/`iput-byte`/`iput-short`), as generated by R8 horizontal class merging.
-     */
-    private fun findDiscriminatorFieldInInit(
-        initMethod: DexBackedMethod,
-        initImpl: MethodImplementation,
-        initInstrs: List<Instruction>
-    ): Pair<String, Int>? {
-        val params = initMethod.parameterTypes
-        var totalWords = 1
-        for (pt in params) {
-            val s = pt.toString()
-            totalWords += if (s == "J" || s == "D") 2 else 1
-        }
-        val firstParamReg = initImpl.registerCount - totalWords
-        if (firstParamReg < 0) return null
-
-        val intParamRegs = mutableMapOf<Int, Int>() // reg -> paramIndex
-        var wordOff = 1
-        for ((pIdx, pt) in params.withIndex()) {
-            val s = pt.toString()
-            if (s == "I" || s == "B" || s == "S") {
-                intParamRegs[firstParamReg + wordOff] = pIdx
-            }
-            wordOff += if (s == "J" || s == "D") 2 else 1
-        }
-        if (intParamRegs.isEmpty()) return null
-
-        val cfg = MethodCFG(initInstrs, initImpl.tryBlocks)
-        val cfgParams = cfg.computeParamRegisters(intParamRegs)
-
-        for ((i, ins) in initInstrs.withIndex()) {
-            if (ins.opcode != Opcode.IPUT && ins.opcode != Opcode.IPUT_BYTE && ins.opcode != Opcode.IPUT_SHORT) continue
-            if (ins !is TwoRegisterInstruction || ins !is ReferenceInstruction) continue
-            val fRef = ins.reference as? FieldReference ?: continue
-            val pIdx = cfgParams[i]?.get(ins.registerA) ?: continue
-            return "${fRef.definingClass}->${fRef.name}:${fRef.type}" to pIdx
         }
         return null
     }
@@ -825,14 +761,9 @@ class UrlExtractor(
             val ins = instructions[i]
             val ref = (ins as? ReferenceInstruction)?.reference as? MethodReference ?: continue
             if (DexUtils.isFrameworkClass(ref.definingClass)) continue
-            val calleeClass = classIndex[ref.definingClass] ?: continue
-            val callee = calleeClass.methods.firstOrNull { m ->
-                m.name == ref.name &&
-                    m.returnType == ref.returnType &&
-                    m.parameterTypes.size == ref.parameterTypes.size &&
-                    m.parameterTypes.zip(ref.parameterTypes).all { (a, b) -> a.toString() == b.toString() }
-            } ?: continue
-            val cInstrs = callee.implementation?.instructions?.toList() ?: continue
+            val callee = taintEngine.resolveMethod(ref.definingClass, ref.name, ref.parameterTypes) ?: continue
+            val cCtx = taintEngine.getMethodContext(callee) ?: continue
+            val cInstrs = cCtx.instructions
             classifyStringsAndRefs(cInstrs, cInstrs.indices)?.let { return it }
         }
         return null
@@ -848,12 +779,10 @@ class UrlExtractor(
         val className = classDef.type
         for (method in classDef.methods) {
             val impl = method.implementation ?: continue
-            val instructions = impl.instructions.toList()
-            if (instructions.isEmpty()) continue
 
-            // Fast pre-check: avoid building MethodCFG unless method calls baseUrl/create/wrapper
+            // Fast pre-check: avoid building MethodContext / CFG unless method calls baseUrl/create/wrapper
             var hasTarget = false
-            for (instr in instructions) {
+            for (instr in impl.instructions) {
                 if (instr !is ReferenceInstruction) continue
                 val ref = instr.reference as? MethodReference ?: continue
                 val key = "${ref.definingClass}->${ref.name}"
@@ -870,16 +799,21 @@ class UrlExtractor(
             }
             if (!hasTarget) continue
 
-            val cfg = MethodCFG(instructions, impl.tryBlocks)
-            val stringRegs = cfg.computeStringRegisters()
-            val classRegs = cfg.computeClassRegisters()
+            val ctx = taintEngine.getMethodContext(method) ?: continue
+            val instructions = ctx.instructions
+            if (instructions.isEmpty()) continue
+            val cfg = ctx.cfg
+            val feasibleFlow = ctx.feasibleFlow
+            val stringRegs = ctx.resolvedStrings
+            val classRegs = ctx.resolvedClasses
 
             val retrofitBuilderClasses = retrofitBaseUrlMethods.mapTo(mutableSetOf()) { it.substringBefore("->") }
             val retrofitClasses = retrofitCreateMethods.mapTo(mutableSetOf()) { it.substringBefore("->") }
 
             // Forward CFG object-identity tracking for Retrofit.Builder -> build() -> Retrofit -> create()
             val seedRegs = mutableSetOf<Int>()
-            for (instr in instructions) {
+            for ((i, instr) in instructions.withIndex()) {
+                if (!feasibleFlow.reachable[i]) continue
                 when {
                     DexUtils.isMoveObject(instr.opcode) && instr is TwoRegisterInstruction -> {
                         seedRegs.add(instr.registerB)
@@ -898,7 +832,8 @@ class UrlExtractor(
 
             val regObjectsAt = cfg.computeObjectIds(
                 initialSeedRegs = seedRegs,
-                allocateUnknownCallResults = true
+                allocateUnknownCallResults = true,
+                feasibleFlow = feasibleFlow
             ) { _, prev, prevRef, pre ->
                 val isFluentBuilder = prevRef.definingClass in retrofitBuilderClasses &&
                     prevRef.returnType == prevRef.definingClass
@@ -913,13 +848,14 @@ class UrlExtractor(
 
             val urlsByObject = mutableMapOf<Int, MutableSet<String>>()
             for ((i, instr) in instructions.withIndex()) {
+                if (!feasibleFlow.reachable[i]) continue
                 val pre = regObjectsAt[i] ?: continue
                 val ref = (instr as? ReferenceInstruction)?.reference as? MethodReference ?: continue
                 val key = "${ref.definingClass}->${ref.name}"
                 if (key in retrofitBaseUrlMethods && ref.parameterTypes.size == 1) {
                     val recvReg = DexUtils.getArgReg(instr, 0)
                     val argReg = DexUtils.getArgReg(instr, 1)
-                    val urls = argReg?.let { resolveHttpUrlsAt(instructions, cfg, stringRegs, i, it) }.orEmpty()
+                    val urls = argReg?.let { resolveHttpUrlsAt(instructions, cfg, stringRegs, i, it, feasibleFlow) }.orEmpty()
                     for (url in urls) {
                         retrofitBaseUrls[className] = url
                         val recvIds = recvReg?.let { pre[it] }
@@ -934,6 +870,7 @@ class UrlExtractor(
             // Second pass: resolve create(Class) and factory wrapper call sites using CFG object bindings
             val singleMethodBaseUrl = urlsByObject.values.flatten().distinct().singleOrNull()
             for ((i, instr) in instructions.withIndex()) {
+                if (!feasibleFlow.reachable[i]) continue
                 if (instr !is ReferenceInstruction) continue
                 val ref = instr.reference as? MethodReference ?: continue
                 val key = "${ref.definingClass}->${ref.name}"
@@ -960,7 +897,7 @@ class UrlExtractor(
                 if (wrapper != null) {
                     val urlReg = DexUtils.getArgReg(instr, wrapper.urlWordOffset)
                     val clsReg = DexUtils.getArgReg(instr, wrapper.classWordOffset)
-                    val urls = urlReg?.let { resolveHttpUrlsAt(instructions, cfg, stringRegs, i, it) }.orEmpty()
+                    val urls = urlReg?.let { resolveHttpUrlsAt(instructions, cfg, stringRegs, i, it, feasibleFlow) }.orEmpty()
                     val targetType = clsReg?.let { classRegs[i]?.get(it) }
                     if (urls.isNotEmpty() && targetType != null) {
                         retrofitBaseUrls[className] = urls.first()
@@ -1046,35 +983,40 @@ class UrlExtractor(
                 continue
             }
 
-            val cfg = ctx?.cfg ?: MethodCFG(instructions, impl.tryBlocks)
-            val stringRegs = ctx?.cfgStrings ?: cfg.computeStringRegisters()
-            val cfgInts by lazy(LazyThreadSafetyMode.NONE) { ctx?.cfgInts ?: cfg.computeIntRegisters() }
+            val effectiveCtx = ctx ?: taintEngine.getMethodContext(method) ?: MethodContext(method, impl, taintEngine, instructions)
+            val cfg = effectiveCtx.cfg
+            val feasibleFlow = effectiveCtx.feasibleFlow
+            val stringRegs = effectiveCtx.resolvedStrings
+            val cfgInts by lazy(LazyThreadSafetyMode.NONE) { effectiveCtx.cfgInts }
 
             val sbTemplates = if (hasStringBuilder) {
-                processStringBuilderConcat(instructions, cfg.successors, stringRegs, className, collectTemplates = hasHttpUrlBuilder || hasUrlConn || hasRetrofitCallSite)
+                processStringBuilderConcat(
+                    instructions, feasibleFlow, stringRegs, className,
+                    collectTemplates = hasHttpUrlBuilder || hasUrlConn || hasRetrofitCallSite
+                )
             } else {
                 emptyMap()
             }
             val formattedUrls = if (hasStringFormat) {
-                processStringFormatUrls(instructions, cfg, stringRegs, cfgInts, className)
+                processStringFormatUrls(instructions, cfg, feasibleFlow, stringRegs, cfgInts, className)
             } else {
                 emptyMap()
             }
             val builtHttpUrls = if (hasHttpUrlBuilder) {
-                processOkHttpUrlBuilder(instructions, cfg.successors, stringRegs, cfgInts, className, sbTemplates)
+                processOkHttpUrlBuilder(instructions, feasibleFlow, stringRegs, cfgInts, className, sbTemplates)
             } else {
                 emptyMap()
             }
-            if (hasOkHttp) processOkHttpCalls(instructions, cfg, stringRegs, className)
-            if (hasUrlConn) processHttpUrlConnectionCalls(instructions, cfg, stringRegs, className, formattedUrls, sbTemplates)
-            if (hasUriBuilder) processUriBuilderCalls(instructions, cfg.successors, stringRegs, className)
+            if (hasOkHttp) processOkHttpCalls(instructions, cfg, stringRegs, className, feasibleFlow)
+            if (hasUrlConn) processHttpUrlConnectionCalls(instructions, cfg, stringRegs, className, formattedUrls, sbTemplates, feasibleFlow)
+            if (hasUriBuilder) processUriBuilderCalls(instructions, feasibleFlow, stringRegs, className)
             if (hasRetrofitCallSite) {
-                processRetrofitCallSites(instructions, cfg, stringRegs, builtHttpUrls, sbTemplates, className)
+                processRetrofitCallSites(instructions, cfg, feasibleFlow, stringRegs, builtHttpUrls, sbTemplates, className)
             }
         }
 
         // Strategy 5b: Scan class/instance fields for URL format templates
-        processFieldUrlTemplates(classDef, className)
+        processFieldUrlTemplates(classDef, className, methodContexts)
     }
 
     /**
@@ -1290,12 +1232,14 @@ class UrlExtractor(
     private fun processRetrofitCallSites(
         instructions: List<Instruction>,
         cfg: MethodCFG,
+        feasibleFlow: MethodCFG.FeasibleFlowResult,
         stringRegs: Array<Map<Int, String>?>,
         builtHttpUrls: Map<Int, List<HttpUrlBuilderState>>,
         sbTemplates: Map<Int, String>,
         callerClass: String
     ) {
         for ((i, instr) in instructions.withIndex()) {
+            if (!feasibleFlow.reachable[i]) continue
             if (instr !is ReferenceInstruction) continue
             val ref = instr.reference as? MethodReference ?: continue
             val mSig = methodSignatureKey(ref.definingClass, ref.name, ref.parameterTypes)
@@ -1309,7 +1253,7 @@ class UrlExtractor(
             if (urlOff != null) {
                 val urlReg = DexUtils.getArgReg(instr, urlOff)
                 if (urlReg != null) {
-                    val discoveries = resolveDynamicUrlArg(instructions, cfg, stringRegs, builtHttpUrls, sbTemplates, i, urlReg)
+                    val discoveries = resolveDynamicUrlArg(instructions, cfg, feasibleFlow, stringRegs, builtHttpUrls, sbTemplates, i, urlReg)
                     if (discoveries.isNotEmpty()) {
                         dynamicUrlDiscoveries.getOrPut(mSig) { mutableListOf() }.addAll(discoveries)
                         for (d in discoveries) {
@@ -1324,7 +1268,7 @@ class UrlExtractor(
             // 2. Extract embedded vendor API keys flowing into credential-named Retrofit parameters
             for ((paramWordOff, paramName) in meta.credentialParams) {
                 val argReg = DexUtils.getArgReg(instr, paramWordOff) ?: continue
-                val keyCandidates = resolveCredentialValuesAt(instructions, cfg, stringRegs, i, argReg)
+                val keyCandidates = resolveCredentialValuesAt(instructions, cfg, stringRegs, i, argReg, feasibleFlow)
                 for (cand in keyCandidates) {
                     if (isLikelyApiKeyValue(cand, paramName)) {
                         recordSinkKey(cand, callerClass, callResolvedUrls)
@@ -1337,6 +1281,7 @@ class UrlExtractor(
     private fun resolveDynamicUrlArg(
         instructions: List<Instruction>,
         cfg: MethodCFG,
+        feasibleFlow: MethodCFG.FeasibleFlowResult,
         stringRegs: Array<Map<Int, String>?>,
         builtHttpUrls: Map<Int, List<HttpUrlBuilderState>>,
         sbTemplates: Map<Int, String>,
@@ -1351,6 +1296,7 @@ class UrlExtractor(
         }
 
         for (defIdx in cfg.findReachingDefs(callIdx, urlReg)) {
+            if (!feasibleFlow.reachable[defIdx]) continue
             val def = instructions[defIdx]
             when {
                 (def.opcode == Opcode.CONST_STRING || def.opcode == Opcode.CONST_STRING_JUMBO) &&
@@ -1428,7 +1374,8 @@ class UrlExtractor(
         instructions: List<Instruction>,
         cfg: MethodCFG,
         stringRegs: Array<Map<Int, String>?>,
-        className: String
+        className: String,
+        feasibleFlow: MethodCFG.FeasibleFlowResult = taintEngine.computeFeasibleFlow(instructions, cfg)
     ) {
         data class OkHttpBuilderInfo(
             val urls: MutableSet<String> = linkedSetOf(),
@@ -1439,7 +1386,8 @@ class UrlExtractor(
         )
 
         val seedRegs = mutableSetOf<Int>()
-        for (instr in instructions) {
+        for ((i, instr) in instructions.withIndex()) {
+            if (!feasibleFlow.reachable[i]) continue
             when {
                 DexUtils.isMoveObject(instr.opcode) && instr is TwoRegisterInstruction -> {
                     seedRegs.add(instr.registerB)
@@ -1461,7 +1409,8 @@ class UrlExtractor(
 
         val regObjectsAt = cfg.computeObjectIds(
             initialSeedRegs = seedRegs,
-            allocateUnknownCallResults = true
+            allocateUnknownCallResults = true,
+            feasibleFlow = feasibleFlow
         ) { invokeIdx, prev, prevRef, pre ->
             val prevKey = "${prevRef.definingClass}->${prevRef.name}"
             when {
@@ -1489,6 +1438,7 @@ class UrlExtractor(
 
         // Pass 1: Collect parsed HttpUrl objects and direct Request.Builder URL/verb/header mutations
         for ((i, instr) in instructions.withIndex()) {
+            if (!feasibleFlow.reachable[i]) continue
             val pre = regObjectsAt[i] ?: continue
             val ref = (instr as? ReferenceInstruction)?.reference as? MethodReference ?: continue
             val mKey = "${ref.definingClass}->${ref.name}"
@@ -1559,7 +1509,7 @@ class UrlExtractor(
                         val valReg = DexUtils.getArgReg(instr, 2)
                         val headerValue = valReg?.let { stringRegs[i]?.get(it) }
                         val candidates = if (isCredentialParamName(headerName) && valReg != null) {
-                            resolveCredentialValuesAt(instructions, cfg, stringRegs, i, valReg)
+                            resolveCredentialValuesAt(instructions, cfg, stringRegs, i, valReg, feasibleFlow)
                         } else {
                             listOfNotNull(headerValue)
                         }
@@ -1579,6 +1529,7 @@ class UrlExtractor(
 
         // Pass 2: Link Request.Builder.url(HttpUrl) independently of instruction layout order
         for ((i, instr) in instructions.withIndex()) {
+            if (!feasibleFlow.reachable[i]) continue
             val pre = regObjectsAt[i] ?: continue
             val ref = (instr as? ReferenceInstruction)?.reference as? MethodReference ?: continue
             val mKey = "${ref.definingClass}->${ref.name}"
@@ -1655,12 +1606,13 @@ class UrlExtractor(
      */
     internal fun processOkHttpUrlBuilder(
         instructions: List<Instruction>,
-        successors: Array<IntArray>,
+        feasibleFlow: MethodCFG.FeasibleFlowResult,
         stringRegs: Array<Map<Int, String>?>,
         cfgInts: Array<Map<Int, Int>?>,
         className: String,
         sbTemplates: Map<Int, String> = emptyMap()
     ): Map<Int, List<HttpUrlBuilderState>> {
+        val successors = feasibleFlow.feasibleSuccessors
         val n = instructions.size
         // Instruction index -> (register -> (allocId -> immutable HttpUrlBuilderState))
         val stateAt = arrayOfNulls<MutableMap<Int, MutableMap<Int, HttpUrlBuilderState>>>(n)
@@ -1800,7 +1752,9 @@ class UrlExtractor(
                                         "host" -> DexUtils.getArgReg(instr, 1)?.let { stringRegs[i]?.get(it) }?.let { v ->
                                             updateAllocIds(targetIds) { it.copy(hosts = setOf(v)) }
                                         }
-                                        "port" -> DexUtils.getArgReg(instr, 1)?.let { cfgInts[i]?.get(it) }?.let { v ->
+                                        "port" -> DexUtils.getArgReg(instr, 1)?.let { r ->
+                                            feasibleFlow.intervals.getOrNull(i)?.get(r)?.constVal() ?: cfgInts[i]?.get(r)
+                                        }?.let { v ->
                                             updateAllocIds(targetIds) { it.copy(ports = setOf(v)) }
                                         }
                                         "addPathSegment", "addEncodedPathSegment", "addPathSegments", "addEncodedPathSegments" -> {
@@ -1897,9 +1851,10 @@ class UrlExtractor(
             }
         }
 
-        // Emit at every HttpUrl.Builder.build() call site from converged CFG states
+        // Emit at every reachable HttpUrl.Builder.build() call site from converged CFG states
         val builtAt = mutableMapOf<Int, List<HttpUrlBuilderState>>()
         for ((i, instr) in instructions.withIndex()) {
+            if (!feasibleFlow.reachable[i]) continue
             if (instr !is ReferenceInstruction) continue
             val ref = instr.reference as? MethodReference ?: continue
             if (ref.definingClass != "Lokhttp3/HttpUrl\$Builder;" || ref.name != "build") continue
@@ -1964,7 +1919,8 @@ class UrlExtractor(
         stringRegs: Array<Map<Int, String>?>,
         className: String,
         formattedUrls: Map<Int, String> = emptyMap(),
-        sbTemplates: Map<Int, String> = emptyMap()
+        sbTemplates: Map<Int, String> = emptyMap(),
+        feasibleFlow: MethodCFG.FeasibleFlowResult = taintEngine.computeFeasibleFlow(instructions, cfg)
     ) {
         data class UrlConnInfo(
             val urls: MutableSet<String> = linkedSetOf(),
@@ -1974,7 +1930,8 @@ class UrlExtractor(
         )
 
         val seedRegs = mutableSetOf<Int>()
-        for (instr in instructions) {
+        for ((i, instr) in instructions.withIndex()) {
+            if (!feasibleFlow.reachable[i]) continue
             when {
                 DexUtils.isMoveObject(instr.opcode) && instr is TwoRegisterInstruction -> {
                     seedRegs.add(instr.registerB)
@@ -1994,7 +1951,8 @@ class UrlExtractor(
 
         val regObjectsAt = cfg.computeObjectIds(
             initialSeedRegs = seedRegs,
-            allocateUnknownCallResults = true
+            allocateUnknownCallResults = true,
+            feasibleFlow = feasibleFlow
         ) { _, prev, prevRef, pre ->
             if (prevRef.definingClass == "Ljava/net/URL;" && prevRef.name == "openConnection") {
                 DexUtils.getArgReg(prev, 0)?.let { pre[it] }
@@ -2003,6 +1961,7 @@ class UrlExtractor(
 
         val connInfos = linkedMapOf<Int, UrlConnInfo>()
         for ((i, instr) in instructions.withIndex()) {
+            if (!feasibleFlow.reachable[i]) continue
             val pre = regObjectsAt[i] ?: continue
             val ref = (instr as? ReferenceInstruction)?.reference as? MethodReference ?: continue
             when {
@@ -2014,6 +1973,7 @@ class UrlExtractor(
                     stringRegs[i]?.get(argReg)?.takeIf { isValidUrl(it) }?.let { urls.add(it) }
                     if (urls.isEmpty() && (formattedUrls.isNotEmpty() || sbTemplates.isNotEmpty())) {
                         for (defIdx in cfg.findReachingDefs(i, argReg)) {
+                            if (!feasibleFlow.reachable[defIdx]) continue
                             val d = instructions[defIdx]
                             if (d.opcode == Opcode.MOVE_RESULT_OBJECT && defIdx > 0) {
                                 formattedUrls[defIdx - 1]?.let { urls.add(it) }
@@ -2049,7 +2009,7 @@ class UrlExtractor(
                         val valReg = DexUtils.getArgReg(instr, 2)
                         val v = valReg?.let { stringRegs[i]?.get(it) }
                         val candidates = if (isCredentialParamName(k) && valReg != null) {
-                            resolveCredentialValuesAt(instructions, cfg, stringRegs, i, valReg)
+                            resolveCredentialValuesAt(instructions, cfg, stringRegs, i, valReg, feasibleFlow)
                         } else {
                             listOfNotNull(v)
                         }
@@ -2105,17 +2065,25 @@ class UrlExtractor(
      */
     private fun processStringBuilderConcat(
         instructions: List<Instruction>,
-        successors: Array<IntArray>,
+        feasibleFlow: MethodCFG.FeasibleFlowResult,
         stringRegs: Array<Map<Int, String>?>,
         className: String,
         collectTemplates: Boolean = false
     ): Map<Int, String> {
+        val successors = feasibleFlow.feasibleSuccessors
         // Fast pre-check: unless collecting path templates for an HTTP consumer, require "http" constant
+        // or resolved string containing "http" (e.g. from R.string.* / static field)
         if (!collectTemplates) {
             var hasHttpConst = false
-            for (instr in instructions) {
-                val s = ((instr as? ReferenceInstruction)?.reference as? StringReference)?.string ?: continue
-                if (s.contains("http", ignoreCase = true)) {
+            for ((i, instr) in instructions.withIndex()) {
+                if (!feasibleFlow.reachable[i]) continue
+                val s = ((instr as? ReferenceInstruction)?.reference as? StringReference)?.string
+                if (s != null && s.contains("http", ignoreCase = true)) {
+                    hasHttpConst = true
+                    break
+                }
+                val regMap = stringRegs[i]
+                if (regMap != null && regMap.values.any { it.contains("http", ignoreCase = true) }) {
                     hasHttpConst = true
                     break
                 }
@@ -2274,9 +2242,10 @@ class UrlExtractor(
             }
         }
 
-        // Emit URLs at every StringBuilder.toString() call from converged CFG states
+        // Emit URLs at every reachable StringBuilder.toString() call from converged CFG states
         val templates = mutableMapOf<Int, String>()
         for ((i, instr) in instructions.withIndex()) {
+            if (!feasibleFlow.reachable[i]) continue
             if (instr !is ReferenceInstruction) continue
             val ref = instr.reference as? MethodReference ?: continue
             if (ref.definingClass != "Ljava/lang/StringBuilder;" || ref.name != "toString") continue
@@ -2320,16 +2289,11 @@ class UrlExtractor(
      */
     private fun processUriBuilderCalls(
         instructions: List<Instruction>,
-        successors: Array<IntArray>,
+        feasibleFlow: MethodCFG.FeasibleFlowResult,
         stringRegs: Array<Map<Int, String>?>,
         className: String
     ) {
-        fun commonPrefix(a: List<UriPathSegment>, b: List<UriPathSegment>): List<UriPathSegment> {
-            val minLen = minOf(a.size, b.size)
-            var k = 0
-            while (k < minLen && a[k] == b[k]) k++
-            return if (k == a.size) a else a.subList(0, k)
-        }
+        val successors = feasibleFlow.feasibleSuccessors
 
         fun joinUriBuilder(a: UriBuilderState, b: UriBuilderState): UriBuilderState {
             if (a == b) return a
@@ -2342,7 +2306,7 @@ class UrlExtractor(
             val mergedConflicted: Boolean
             when {
                 a.pathConflicted || b.pathConflicted -> {
-                    mergedPaths = commonPrefix(a.pathSegments, b.pathSegments)
+                    mergedPaths = DexUtils.commonPrefix(a.pathSegments, b.pathSegments)
                     mergedConflicted = true
                 }
                 a.pathSegments == b.pathSegments -> {
@@ -2358,7 +2322,7 @@ class UrlExtractor(
                     mergedConflicted = false
                 }
                 else -> {
-                    mergedPaths = commonPrefix(a.pathSegments, b.pathSegments)
+                    mergedPaths = DexUtils.commonPrefix(a.pathSegments, b.pathSegments)
                     mergedConflicted = true
                 }
             }
@@ -2547,8 +2511,9 @@ class UrlExtractor(
             }
         }
 
-        // Emit at every Uri.Builder.build() call site from converged CFG states
+        // Emit at every reachable Uri.Builder.build() call site from converged CFG states
         for ((i, instr) in instructions.withIndex()) {
+            if (!feasibleFlow.reachable[i]) continue
             if (instr !is ReferenceInstruction) continue
             val ref = instr.reference as? MethodReference ?: continue
             if (ref.definingClass != "Landroid/net/Uri\$Builder;" || ref.name != "build") continue
@@ -2642,22 +2607,22 @@ class UrlExtractor(
     }
 
     /**
-     * Resolve all concrete return strings for a virtual/abstract method using the pre-indexed subclass map.
+     * Resolve all concrete return strings for a virtual/abstract method using the shared subtype index.
      */
     private fun resolveMethodReturnStrings(methodRef: MethodReference): List<Pair<String, String>> {
         val results = mutableListOf<Pair<String, String>>()
         val targetName = methodRef.name
         val targetProto = "${methodRef.returnType}(${methodRef.parameterTypes.joinToString("")})"
 
-        val subclasses = subclassesBySuper[methodRef.definingClass] ?: return emptyList()
+        val subclasses = taintEngine.getDirectSubtypeClasses(methodRef.definingClass)
+        if (subclasses.isEmpty()) return emptyList()
         for (classDef in subclasses) {
             for (method in classDef.methods) {
                 if (method.name != targetName) continue
                 val proto = "${method.returnType}(${method.parameterTypes.joinToString("")})"
                 if (proto != targetProto) continue
 
-                val impl = method.implementation ?: continue
-                val returnString = extractSimpleReturnString(impl)
+                val returnString = extractSimpleReturnString(method)
                 if (returnString != null) {
                     results.add(classDef.type to returnString)
                     DexDebugLog.log("[UrlExtractor] Resolved $targetName in ${classDef.type} → \"$returnString\"")
@@ -2668,13 +2633,15 @@ class UrlExtractor(
         return results
     }
 
-    private fun extractSimpleReturnString(impl: MethodImplementation): String? {
-        val instructions = impl.instructions.toList()
+    private fun extractSimpleReturnString(method: DexBackedMethod): String? {
+        val ctx = taintEngine.getMethodContext(method) ?: return null
+        val instructions = ctx.instructions
         if (instructions.isEmpty()) return null
-        val cfg = MethodCFG(instructions, impl.tryBlocks)
-        val cfgStrings = cfg.computeStringRegisters()
+        val feasible = ctx.feasibleFlow
+        val cfgStrings = ctx.resolvedStrings
         val returned = linkedSetOf<String>()
         for ((i, instr) in instructions.withIndex()) {
+            if (!feasible.reachable[i]) continue
             if (instr.opcode == Opcode.RETURN_OBJECT && instr is OneRegisterInstruction) {
                 cfgStrings[i]?.get(instr.registerA)?.let { returned.add(it) }
             }
@@ -2683,7 +2650,7 @@ class UrlExtractor(
     }
 
     /**
-     * Extract Map.put(key, value) entries from a class's methods using CFG constant tracking.
+     * Extract Map.put(key, value) entries from a class's methods using shared MethodContext.
      */
     private fun extractMapPutEntries(smaliClassName: String): Pair<List<String>, Map<String, List<String>>> {
         val classDef = classIndex[smaliClassName] ?: return Pair(emptyList(), emptyMap())
@@ -2696,11 +2663,9 @@ class UrlExtractor(
 
         for (method in classDef.methods) {
             val impl = method.implementation ?: continue
-            val instructions = impl.instructions.toList()
-            if (instructions.isEmpty()) continue
 
             var hasMapPut = false
-            for (instr in instructions) {
+            for (instr in impl.instructions) {
                 if (instr !is ReferenceInstruction) continue
                 val ref = instr.reference as? MethodReference ?: continue
                 val op = instr.opcode
@@ -2717,11 +2682,14 @@ class UrlExtractor(
             }
             if (!hasMapPut) continue
 
-            val cfg = MethodCFG(instructions, impl.tryBlocks)
-            val cfgStrings = cfg.computeStringRegisters()
-            val cfgInts by lazy(LazyThreadSafetyMode.NONE) { cfg.computeIntRegisters() }
+            val ctx = taintEngine.getMethodContext(method) ?: continue
+            val instructions = ctx.instructions
+            if (instructions.isEmpty()) continue
+            val feasible = ctx.feasibleFlow
+            val cfgStrings = ctx.resolvedStrings
 
             for ((i, instr) in instructions.withIndex()) {
+                if (!feasible.reachable[i]) continue
                 if (instr !is ReferenceInstruction) continue
                 val ref = instr.reference as? MethodReference ?: continue
                 val op = instr.opcode
@@ -2742,7 +2710,7 @@ class UrlExtractor(
                 if (keyStr != null && !keyStr.contains(" ") && keyStr.length < 50) {
                     keys.add(keyStr)
                     val valStr = valReg?.let { cfgStrings[i]?.get(it) }
-                    val valInt = valReg?.let { cfgInts[i]?.get(it) }
+                    val valInt = valReg?.let { ctx.resolveIntAt(i, it) }
                     val exampleValue = valStr ?: valInt?.toString()
                     if (exampleValue != null && exampleValue.length < 200) {
                         examples.getOrPut(keyStr) { mutableListOf() }.add(exampleValue)
@@ -2761,12 +2729,14 @@ class UrlExtractor(
     private fun processStringFormatUrls(
         instructions: List<Instruction>,
         cfg: MethodCFG,
+        feasibleFlow: MethodCFG.FeasibleFlowResult,
         stringRegs: Array<Map<Int, String>?>,
         cfgInts: Array<Map<Int, Int>?>,
         className: String
     ): Map<Int, String> {
         val resolvedByInvoke = mutableMapOf<Int, String>()
         for ((i, instr) in instructions.withIndex()) {
+            if (!feasibleFlow.reachable[i]) continue
             if (instr !is ReferenceInstruction) continue
             val ref = instr.reference as? MethodReference ?: continue
             if (ref.definingClass != "Ljava/lang/String;" || ref.name != "format") continue
@@ -2793,9 +2763,13 @@ class UrlExtractor(
     }
 
     /**
-     * Strategy 4b: Scan class fields for URL format templates using CFG string propagation.
+     * Strategy 4b: Scan class fields for URL format templates using shared MethodContext.
      */
-    private fun processFieldUrlTemplates(classDef: DexBackedClassDef, className: String) {
+    private fun processFieldUrlTemplates(
+        classDef: DexBackedClassDef,
+        className: String,
+        methodContexts: Map<String, MethodContext>
+    ) {
         val fieldStrings = mutableMapOf<String, String>()
 
         for (field in classDef.staticFields) {
@@ -2809,12 +2783,12 @@ class UrlExtractor(
             val methodName = method.name
             if (methodName != "<init>" && methodName != "<clinit>") continue
             val impl = method.implementation ?: continue
-            val instructions = impl.instructions.toList()
-            if (instructions.isEmpty()) continue
+            val ctx = methodContexts[MethodContext.keyFor(method)]
+            val rawInstrs: Iterable<Instruction> = ctx?.instructions ?: impl.instructions
 
             // Fast pre-check: only run CFG when constructor/clinit contains an http(s) format template string
             var hasUrlFormatLit = false
-            for (instr in instructions) {
+            for (instr in rawInstrs) {
                 val s = ((instr as? ReferenceInstruction)?.reference as? StringReference)?.string ?: continue
                 if ((s.startsWith("http://") || s.startsWith("https://")) && s.contains('%')) {
                     hasUrlFormatLit = true
@@ -2823,10 +2797,13 @@ class UrlExtractor(
             }
             if (!hasUrlFormatLit) continue
 
-            val cfg = MethodCFG(instructions, impl.tryBlocks)
-            val cfgStrings = cfg.computeStringRegisters()
+            val effectiveCtx = ctx ?: taintEngine.getMethodContext(method) ?: continue
+            val instructions = effectiveCtx.instructions
+            val feasible = effectiveCtx.feasibleFlow
+            val cfgStrings = effectiveCtx.resolvedStrings
 
             for ((i, instr) in instructions.withIndex()) {
+                if (!feasible.reachable[i]) continue
                 val op = instr.opcode
                 if (op != Opcode.IPUT_OBJECT && op != Opcode.SPUT_OBJECT) continue
                 if (instr !is ReferenceInstruction) continue
@@ -3050,22 +3027,23 @@ class UrlExtractor(
 
     /**
      * Resolve one or more HTTP(S) base URLs feeding [reg] at [instrIdx] via CFG:
-     * 1. Direct `cfgStrings` constant
+     * 1. Direct `resolvedStrings` constant (including `R.string.*`, `StringBuilder`, static fields)
      * 2. CFG `findReachingDefs` `const-string` (e.g. regional diamond branches)
-     * 3. Static `String` field initializers (`sget-object`)
-     * 4. 1-hop `String` getter return constants (e.g. `SharedPreferences.getString("instance") ?: "https://..."`)
+     * 3. Static `String` field initializers (`sget-object`, including `<clinit>`)
+     * 4. 1-2 hop `String` getter return constants (e.g. `SharedPreferences.getString("instance") ?: "https://..."`)
      */
     private fun resolveHttpUrlsAt(
         instructions: List<Instruction>,
         cfg: MethodCFG,
         stringRegs: Array<Map<Int, String>?>,
         instrIdx: Int,
-        reg: Int
+        reg: Int,
+        feasibleFlow: MethodCFG.FeasibleFlowResult? = null
     ): List<String> {
         stringRegs[instrIdx]?.get(reg)?.takeIf { isValidUrl(it) }?.let { return listOf(it) }
 
         val urls = linkedSetOf<String>()
-        for (s in resolveReachingStringValues(instructions, cfg, instrIdx, reg, depth = 0, visitedMethods = mutableSetOf())) {
+        for (s in resolveReachingStringValues(instructions, cfg, instrIdx, reg, depth = 0, visitedMethods = mutableSetOf(), feasibleFlow = feasibleFlow)) {
             if (isValidUrl(s)) urls.add(s)
         }
         return urls.toList()
@@ -3073,19 +3051,20 @@ class UrlExtractor(
 
     /**
      * Resolve constant candidate values flowing into a credential-named HTTP parameter/header
-     * via `cfgStrings`, CFG `findReachingDefs` (e.g. `SharedPreferences.getString("apikey", "<default>")`),
-     * static/instance String fields, and bounded `String` helper getters.
+     * via `resolvedStrings`, CFG `findReachingDefs` (e.g. `SharedPreferences.getString("apikey", "<default>")`,
+     * `Context.getString(R.string.*)`), static/instance String fields, and bounded `String` helper getters.
      */
     private fun resolveCredentialValuesAt(
         instructions: List<Instruction>,
         cfg: MethodCFG,
         stringRegs: Array<Map<Int, String>?>,
         instrIdx: Int,
-        reg: Int
+        reg: Int,
+        feasibleFlow: MethodCFG.FeasibleFlowResult? = null
     ): List<String> {
         val values = linkedSetOf<String>()
         stringRegs[instrIdx]?.get(reg)?.takeIf { it.isNotEmpty() }?.let { values.add(it) }
-        values.addAll(resolveReachingStringValues(instructions, cfg, instrIdx, reg, depth = 0, visitedMethods = mutableSetOf()))
+        values.addAll(resolveReachingStringValues(instructions, cfg, instrIdx, reg, depth = 0, visitedMethods = mutableSetOf(), feasibleFlow = feasibleFlow))
         return values.toList()
     }
 
@@ -3095,10 +3074,12 @@ class UrlExtractor(
         instrIdx: Int,
         reg: Int,
         depth: Int,
-        visitedMethods: MutableSet<String>
+        visitedMethods: MutableSet<String>,
+        feasibleFlow: MethodCFG.FeasibleFlowResult? = null
     ): List<String> {
         val out = linkedSetOf<String>()
         for (defIdx in cfg.findReachingDefs(instrIdx, reg)) {
+            if (feasibleFlow != null && !feasibleFlow.reachable[defIdx]) continue
             val def = instructions[defIdx]
             when {
                 (def.opcode == Opcode.CONST_STRING || def.opcode == Opcode.CONST_STRING_JUMBO) &&
@@ -3108,7 +3089,7 @@ class UrlExtractor(
                 }
                 def.opcode == Opcode.SGET_OBJECT && def is ReferenceInstruction -> {
                     val fRef = def.reference as? FieldReference ?: continue
-                    resolveStaticStringField(fRef)?.takeIf { it.isNotEmpty() }?.let { out.add(it) }
+                    taintEngine.resolveStaticStringField(fRef)?.takeIf { it.isNotEmpty() }?.let { out.add(it) }
                 }
                 def.opcode == Opcode.IGET_OBJECT && def is ReferenceInstruction -> {
                     val fRef = def.reference as? FieldReference ?: continue
@@ -3119,6 +3100,16 @@ class UrlExtractor(
                     val mRef = (prev as? ReferenceInstruction)?.reference as? MethodReference ?: continue
                     if (mRef.returnType != "Ljava/lang/String;") continue
 
+                    // Context/Resources.getString(R.string.*) via resources.arsc
+                    if (mRef.name == "getString" && mRef.parameterTypes.size == 1 &&
+                        mRef.parameterTypes[0].toString() == "I" && taintEngine.resourceStringsById.isNotEmpty()
+                    ) {
+                        val idReg = DexUtils.getArgReg(prev, 1)
+                        val resId = idReg?.let { feasibleFlow?.intervals?.getOrNull(defIdx - 1)?.get(it)?.constVal() }
+                        resId?.let { taintEngine.resourceStringsById[it] }?.takeIf { it.isNotEmpty() }?.let { out.add(it) }
+                        continue
+                    }
+
                     // SharedPreferences.getString(key, defaultValue) -> extract defaultValue (arg word 2)
                     if (mRef.definingClass == "Landroid/content/SharedPreferences;" &&
                         mRef.name == "getString" &&
@@ -3127,6 +3118,7 @@ class UrlExtractor(
                         val defReg = DexUtils.getArgReg(prev, 2)
                         if (defReg != null) {
                             for (d2 in cfg.findReachingDefs(defIdx - 1, defReg)) {
+                                if (feasibleFlow != null && !feasibleFlow.reachable[d2]) continue
                                 val ins2 = instructions[d2]
                                 if ((ins2.opcode == Opcode.CONST_STRING || ins2.opcode == Opcode.CONST_STRING_JUMBO) &&
                                     ins2 is ReferenceInstruction
@@ -3134,7 +3126,7 @@ class UrlExtractor(
                                     (ins2.reference as? StringReference)?.string?.takeIf { it.isNotEmpty() }?.let { out.add(it) }
                                 } else if (ins2.opcode == Opcode.SGET_OBJECT && ins2 is ReferenceInstruction) {
                                     val fRef = ins2.reference as? FieldReference ?: continue
-                                    resolveStaticStringField(fRef)?.takeIf { it.isNotEmpty() }?.let { out.add(it) }
+                                    taintEngine.resolveStaticStringField(fRef)?.takeIf { it.isNotEmpty() }?.let { out.add(it) }
                                 } else if (ins2.opcode == Opcode.IGET_OBJECT && ins2 is ReferenceInstruction) {
                                     val fRef = ins2.reference as? FieldReference ?: continue
                                     out.addAll(resolveInstanceStringField(fRef))
@@ -3153,13 +3145,6 @@ class UrlExtractor(
         return out.toList()
     }
 
-    private fun resolveStaticStringField(fRef: FieldReference): String? {
-        if (fRef.type != "Ljava/lang/String;") return null
-        val cls = classIndex[fRef.definingClass] ?: return null
-        val field = cls.staticFields.firstOrNull { it.name == fRef.name } ?: return null
-        return (field.initialValue as? StringEncodedValue)?.value
-    }
-
     /**
      * Resolve constant String values written to an instance field via `iput-object` in `<init>`
      * of the field's defining class (and direct subclasses if initialized there). Cached per field.
@@ -3172,29 +3157,41 @@ class UrlExtractor(
         val owner = classIndex[fRef.definingClass]
             ?: return emptyList<String>().also { instanceStringFieldCache[key] = it }
         val classesToCheck = mutableListOf(owner)
-        subclassesBySuper[fRef.definingClass]?.let { classesToCheck.addAll(it) }
+        classesToCheck.addAll(taintEngine.getDirectSubtypeClasses(fRef.definingClass))
 
         val values = linkedSetOf<String>()
         for (cls in classesToCheck) {
             for (method in cls.methods) {
                 if (method.name != "<init>") continue
                 val impl = method.implementation ?: continue
-                val instrs = impl.instructions.toList()
-                if (instrs.isEmpty()) continue
-                val writesField = instrs.any { ins ->
-                    ins.opcode == Opcode.IPUT_OBJECT && ins is ReferenceInstruction &&
+                var writesField = false
+                for (ins in impl.instructions) {
+                    if (ins.opcode == Opcode.IPUT_OBJECT && ins is ReferenceInstruction &&
                         (ins.reference as? FieldReference)?.let { "${it.definingClass}->${it.name}" == key } == true
+                    ) {
+                        writesField = true
+                        break
+                    }
                 }
                 if (!writesField) continue
 
-                val cfg = MethodCFG(instrs, impl.tryBlocks)
+                val ctx = taintEngine.getMethodContext(method) ?: continue
+                val instrs = ctx.instructions
+                val feasible = ctx.feasibleFlow
+                val resolvedStrings = ctx.resolvedStrings
                 for ((i, ins) in instrs.withIndex()) {
+                    if (!feasible.reachable[i]) continue
                     if (ins.opcode != Opcode.IPUT_OBJECT || ins !is TwoRegisterInstruction || ins !is ReferenceInstruction) {
                         continue
                     }
                     val ref = ins.reference as? FieldReference ?: continue
                     if ("${ref.definingClass}->${ref.name}" != key) continue
-                    for (defIdx in cfg.findReachingDefs(i, ins.registerA)) {
+                    resolvedStrings[i]?.get(ins.registerA)?.takeIf { it.isNotEmpty() }?.let {
+                        values.add(it)
+                        continue
+                    }
+                    for (defIdx in ctx.cfg.findReachingDefs(i, ins.registerA)) {
+                        if (!feasible.reachable[defIdx]) continue
                         val d = instrs[defIdx]
                         when {
                             (d.opcode == Opcode.CONST_STRING || d.opcode == Opcode.CONST_STRING_JUMBO) &&
@@ -3203,7 +3200,7 @@ class UrlExtractor(
                             }
                             d.opcode == Opcode.SGET_OBJECT && d is ReferenceInstruction -> {
                                 val sf = d.reference as? FieldReference ?: continue
-                                resolveStaticStringField(sf)?.takeIf { it.isNotEmpty() }?.let { values.add(it) }
+                                taintEngine.resolveStaticStringField(sf)?.takeIf { it.isNotEmpty() }?.let { values.add(it) }
                             }
                         }
                     }
@@ -3216,7 +3213,8 @@ class UrlExtractor(
     /**
      * Bounded (up to 2 hops) helper return constant resolver: finds constant Strings reaching
      * any `RETURN_OBJECT` in [methodRef], handling `SharedPreferences.getString` defaults,
-     * static/instance String fields, nested String getters, and abstract method subclass overrides.
+     * `Context.getString(R.string.*)`, static/instance String fields, nested String getters,
+     * and abstract method subclass overrides.
      */
     private fun resolveStringGetterReturns(
         methodRef: MethodReference,
@@ -3230,24 +3228,15 @@ class UrlExtractor(
 
         val cls = classIndex[methodRef.definingClass]
             ?: return emptyList<String>().also { stringGetterReturnCache[cacheKey] = it }
-        val method = cls.methods.firstOrNull { m ->
-            m.name == methodRef.name && m.returnType == methodRef.returnType &&
-                m.parameterTypes.size == methodRef.parameterTypes.size &&
-                m.parameterTypes.zip(methodRef.parameterTypes).all { (a, b) -> a.toString() == b.toString() }
-        }
+        val method = taintEngine.resolveMethod(methodRef.definingClass, methodRef.name, methodRef.parameterTypes)
 
         val strings = linkedSetOf<String>()
 
         // Abstract or interface method (no local impl) -> inspect direct subclass/implementor overrides
         val impl = method?.implementation
         if (impl == null) {
-            val subs = subclassesBySuper[cls.type].orEmpty()
-            for (sub in subs) {
-                val subMethod = sub.methods.firstOrNull { m ->
-                    m.name == methodRef.name && m.returnType == methodRef.returnType &&
-                        m.parameterTypes.size == methodRef.parameterTypes.size &&
-                        m.parameterTypes.zip(methodRef.parameterTypes).all { (a, b) -> a.toString() == b.toString() }
-                } ?: continue
+            for (sub in taintEngine.getDirectSubtypeClasses(cls.type)) {
+                val subMethod = taintEngine.resolveMethod(sub.type, methodRef.name, methodRef.parameterTypes) ?: continue
                 strings.addAll(extractMethodReturnStrings(subMethod, depth, visitedMethods))
             }
             return strings.toList().also { stringGetterReturnCache[cacheKey] = it }
@@ -3262,15 +3251,18 @@ class UrlExtractor(
         depth: Int,
         visitedMethods: MutableSet<String>
     ): List<String> {
-        val impl = method.implementation ?: return emptyList()
-        val instrs = impl.instructions.toList()
+        val ctx = taintEngine.getMethodContext(method) ?: return emptyList()
+        val instrs = ctx.instructions
         if (instrs.isEmpty()) return emptyList()
 
-        val cfg = MethodCFG(instrs, impl.tryBlocks)
+        val feasible = ctx.feasibleFlow
+        val resolvedStrings = ctx.resolvedStrings
         val strings = linkedSetOf<String>()
         for ((i, ins) in instrs.withIndex()) {
+            if (!feasible.reachable[i]) continue
             if (ins.opcode != Opcode.RETURN_OBJECT || ins !is OneRegisterInstruction) continue
-            strings.addAll(resolveReachingStringValues(instrs, cfg, i, ins.registerA, depth, visitedMethods))
+            resolvedStrings[i]?.get(ins.registerA)?.takeIf { it.isNotEmpty() }?.let { strings.add(it) }
+            strings.addAll(resolveReachingStringValues(instrs, ctx.cfg, i, ins.registerA, depth, visitedMethods, feasible))
         }
         return strings.toList()
     }
@@ -3356,9 +3348,6 @@ class UrlExtractor(
             url to ""
         }
     }
-
-    private fun methodSignatureKey(cls: String, name: String, paramTypes: List<CharSequence>): String =
-        "$cls->$name(${paramTypes.joinToString("")})"
 
     companion object {
         private val CREDENTIAL_PARAM_NAMES = setOf(

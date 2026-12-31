@@ -54,6 +54,7 @@ import com.droidprobe.app.analysis.dex.IntentExtraExtractor
 import com.droidprobe.app.analysis.dex.InterproceduralTaintEngine
 import com.droidprobe.app.analysis.dex.LayoutInputAnalyzer
 import com.droidprobe.app.analysis.dex.MethodCFG
+import com.droidprobe.app.analysis.dex.MethodContext
 import com.droidprobe.app.analysis.dex.OrderedBroadcastExtractor
 import com.droidprobe.app.analysis.dex.SecurityPatternDetector
 import com.droidprobe.app.analysis.dex.SensitiveStringFlowAnalyzer
@@ -379,7 +380,7 @@ class LearningUpgradesUnitTest {
         )
 
         val result = mutableMapOf<String, MutableSet<String>>()
-        SensitiveStringFlowAnalyzer(emptyMap()).analyzeMethod(
+        SensitiveStringFlowAnalyzer(testEngine()).analyzeMethod(
             instructions = instructions,
             tryBlocks = null,
             sensitiveValues = setOf(secret),
@@ -433,7 +434,7 @@ class LearningUpgradesUnitTest {
         )
 
         val result = mutableMapOf<String, MutableSet<String>>()
-        SensitiveStringFlowAnalyzer(emptyMap()).analyzeMethod(
+        SensitiveStringFlowAnalyzer(testEngine()).analyzeMethod(
             instructions = instructions,
             tryBlocks = null,
             sensitiveValues = setOf(secretA, secretB),
@@ -481,7 +482,7 @@ class LearningUpgradesUnitTest {
             ImmutableInstruction10x(Opcode.RETURN_VOID)
         )
 
-        val extractor = UrlExtractor(emptyMap())
+        val extractor = UrlExtractor(testEngine())
         extractor.fingerprintRetrofitAnnotationsFromMethod(
             ImmutableMethodImplementation(7, instructions, emptyList(), emptyList())
         )
@@ -539,7 +540,7 @@ class LearningUpgradesUnitTest {
         )
 
         val cfg = MethodCFG(instructions)
-        val extractor = UrlExtractor(emptyMap())
+        val extractor = UrlExtractor(testEngine())
         extractor.processOkHttpCalls(instructions, cfg, cfg.computeStringRegisters(), "Lcom/example/Net;")
         val byUrl = extractor.getResults().associateBy { it.fullUrl }
 
@@ -593,7 +594,7 @@ class LearningUpgradesUnitTest {
         )
 
         val cfg = MethodCFG(instructions)
-        val extractor = UrlExtractor(emptyMap())
+        val extractor = UrlExtractor(testEngine())
         extractor.processHttpUrlConnectionCalls(instructions, cfg, cfg.computeStringRegisters(), "Lcom/example/Conn;")
         val byUrl = extractor.getResults().associateBy { it.fullUrl }
 
@@ -664,7 +665,7 @@ class LearningUpgradesUnitTest {
             ImmutableInstruction10x(Opcode.RETURN_VOID)
         )
 
-        val detector = SecurityPatternDetector(emptyMap())
+        val detector = SecurityPatternDetector(testEngine())
         detector.processMethod("Lcom/example/RedirectActivity;", "onCreate", instructions, isProvider = false)
         val warnings = detector.getResults()
         assertThat(warnings.map { it.category }).containsExactly("INTENT_REDIRECTION")
@@ -697,7 +698,7 @@ class LearningUpgradesUnitTest {
             ImmutableInstruction10x(Opcode.RETURN_VOID)
         )
 
-        val detector = SecurityPatternDetector(emptyMap())
+        val detector = SecurityPatternDetector(testEngine())
         detector.processMethod("Lcom/example/SafeActivity;", "onCreate", instructions, isProvider = false)
         assertThat(detector.getResults()).isEmpty()
     }
@@ -742,7 +743,7 @@ class LearningUpgradesUnitTest {
             ImmutableInstruction10x(Opcode.RETURN_VOID)
         )
 
-        val detector = SecurityPatternDetector(emptyMap())
+        val detector = SecurityPatternDetector(testEngine())
         detector.processMethod("Lcom/example/SafeAct;", "pinned", pinned, isProvider = false)
         detector.processMethod("Lcom/example/SafeAct;", "savedState", fromSavedState, isProvider = false)
         assertThat(detector.getResults()).isEmpty()
@@ -780,7 +781,7 @@ class LearningUpgradesUnitTest {
             ImmutableInstruction35c(Opcode.INVOKE_STATIC, 2, 3, 4, 0, 0, 0, pfdOpen),
             ImmutableInstruction10x(Opcode.RETURN_VOID)
         )
-        val vulnDetector = SecurityPatternDetector(emptyMap())
+        val vulnDetector = SecurityPatternDetector(testEngine())
         vulnDetector.processMethod("Lcom/example/VulnProvider;", "openFile", vulnerable, isProvider = true)
         assertThat(vulnDetector.getResults().map { it.category }).containsExactly("PATH_TRAVERSAL_OPEN")
 
@@ -798,7 +799,7 @@ class LearningUpgradesUnitTest {
             ImmutableInstruction35c(Opcode.INVOKE_STATIC, 2, 3, 4, 0, 0, 0, pfdOpen),
             ImmutableInstruction10x(Opcode.RETURN_VOID)
         )
-        val canonDetector = SecurityPatternDetector(emptyMap())
+        val canonDetector = SecurityPatternDetector(testEngine())
         canonDetector.processMethod("Lcom/example/CanonProvider;", "openFile", canonicalized, isProvider = true)
         assertThat(canonDetector.getResults()).isEmpty()
 
@@ -814,7 +815,7 @@ class LearningUpgradesUnitTest {
             ImmutableInstruction35c(Opcode.INVOKE_STATIC, 2, 3, 5, 0, 0, 0, pfdOpen),
             ImmutableInstruction10x(Opcode.RETURN_VOID)
         )
-        val safeDetector = SecurityPatternDetector(emptyMap())
+        val safeDetector = SecurityPatternDetector(testEngine())
         safeDetector.processMethod("Lcom/example/SafeProvider;", "openFile", safe, isProvider = true)
         assertThat(safeDetector.getResults()).isEmpty()
     }
@@ -836,7 +837,7 @@ class LearningUpgradesUnitTest {
             ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 2, 0, 3, 0, 0, 0, loadUrl),
             ImmutableInstruction10x(Opcode.RETURN_VOID)
         )
-        val vulnDetector = SecurityPatternDetector(emptyMap())
+        val vulnDetector = SecurityPatternDetector(testEngine())
         vulnDetector.processMethod("Lcom/example/WebAct;", "onCreate", unvalidated, isProvider = false)
         assertThat(vulnDetector.getResults().map { it.category }).containsExactly("WEBVIEW_URL_INJECTION")
 
@@ -853,7 +854,7 @@ class LearningUpgradesUnitTest {
             ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 2, 0, 3, 0, 0, 0, loadUrl),
             ImmutableInstruction10x(Opcode.RETURN_VOID)
         )
-        val safeDetector = SecurityPatternDetector(emptyMap())
+        val safeDetector = SecurityPatternDetector(testEngine())
         safeDetector.processMethod("Lcom/example/SafeWebAct;", "onCreate", allowlisted, isProvider = false)
         assertThat(safeDetector.getResults()).isEmpty()
     }
@@ -1208,7 +1209,7 @@ class LearningUpgradesUnitTest {
         )
 
         val cfg = MethodCFG(instructions)
-        val extractor = OrderedBroadcastExtractor(emptyMap())
+        val extractor = OrderedBroadcastExtractor(testEngine())
         val keys = extractor.extractResultBundleKeys(instructions, cfg, cfg.computeStringRegisters())
         assertThat(keys).containsExactly("copied_key", "direct_key", "mutated_key")
     }
@@ -1252,7 +1253,8 @@ class LearningUpgradesUnitTest {
 
         val cfg = MethodCFG(instructions)
         val extractor = UriPatternExtractor(
-            ManifestAnalysis("com.example", emptyList(), emptyList(), emptyList(), emptyList(), emptyList())
+            ManifestAnalysis("com.example", emptyList(), emptyList(), emptyList(), emptyList(), emptyList()),
+            testEngine()
         )
         val (regObjectsAt, paramMapIds) = extractor.findQueryParamMapIds(instructions, cfg)
 
@@ -1320,7 +1322,7 @@ class LearningUpgradesUnitTest {
                 )
             )
         )
-        val resolvedExtractor = FileProviderExtractor(manifest)
+        val resolvedExtractor = FileProviderExtractor(manifest, testEngine())
         resolvedExtractor.processApkResources(listOf(synthApk.absolutePath), emptyArsc, resolvedManifest)
         assertThat(resolvedExtractor.getResults()).isEmpty()
 
@@ -1330,7 +1332,7 @@ class LearningUpgradesUnitTest {
             aliasTargets = emptyMap(),
             providerFilePaths = emptyList()
         )
-        val fallbackExtractor = FileProviderExtractor(manifest)
+        val fallbackExtractor = FileProviderExtractor(manifest, testEngine())
         fallbackExtractor.processApkResources(listOf(synthApk.absolutePath), emptyArsc, unresolvedManifest)
         assertThat(fallbackExtractor.getResults()).isNotEmpty()
         assertThat(fallbackExtractor.getResults().all { it.authority == "com.example.fp.provider" }).isTrue()
@@ -1379,7 +1381,7 @@ class LearningUpgradesUnitTest {
         )
 
         val cfg = MethodCFG(instructions)
-        val extractor = IntentExtraExtractor(emptyMap(), emptySet())
+        val extractor = IntentExtraExtractor(testEngine(), emptySet())
         val targets = extractor.computeIntentTargets(
             instructions, cfg, cfg.computeStringRegisters(), cfg.computeClassRegisters()
         )
@@ -1400,7 +1402,8 @@ class LearningUpgradesUnitTest {
         val getPkg = ImmutableMethodReference("Landroid/content/Context;", "getPackageName", emptyList(), "Ljava/lang/String;")
 
         val extractor = FileProviderExtractor(
-            ManifestAnalysis("com.example.app", emptyList(), emptyList(), emptyList(), emptyList(), emptyList())
+            ManifestAnalysis("com.example.app", emptyList(), emptyList(), emptyList(), emptyList(), emptyList()),
+            testEngine()
         )
 
         // Case A: fluent append() returns reassigned across v0 -> v1 -> v2
@@ -1493,7 +1496,7 @@ class LearningUpgradesUnitTest {
             ImmutableInstruction10x(Opcode.RETURN_VOID)
         )
 
-        val detector = SecurityPatternDetector(emptyMap())
+        val detector = SecurityPatternDetector(testEngine())
         detector.processMethod("Lcom/example/Prov;", "openFile", instructions, isProvider = true)
         assertThat(detector.getResults().map { it.category }).containsExactly("PATH_TRAVERSAL_OPEN")
     }
@@ -1534,9 +1537,9 @@ class LearningUpgradesUnitTest {
         )
 
         val cfg = MethodCFG(instructions)
-        val extractor = UrlExtractor(emptyMap())
+        val extractor = UrlExtractor(testEngine())
         extractor.processOkHttpUrlBuilder(
-            instructions, cfg.successors, cfg.computeStringRegisters(), cfg.computeIntRegisters(), "Lcom/example/Client;"
+            instructions, cfg.computeFeasibleFlow(), cfg.computeStringRegisters(), cfg.computeIntRegisters(), "Lcom/example/Client;"
         )
         assertThat(extractor.getResults().map { it.fullUrl }).containsExactly(
             "https://alpha.example.com/v1/{segment}",
@@ -1775,7 +1778,7 @@ class LearningUpgradesUnitTest {
         val classIndex = buildDexClasses(compatClass, api33Class, recvClass, hostClass)
         val hierarchy = classIndex.mapValues { it.value.superclass ?: "Ljava/lang/Object;" }
 
-        val extractor = DynamicReceiverExtractor(hierarchy, classIndex)
+        val extractor = DynamicReceiverExtractor(testEngine(classIndex, hierarchy))
         extractor.preScanWrappers()
         for (cls in classIndex.values) extractor.process(cls, emptyMap())
 
@@ -1855,7 +1858,7 @@ class LearningUpgradesUnitTest {
         val classIndex = buildDexClasses(baseBridge, childBridge, unmatchedBridge, webHost)
         val hierarchy = classIndex.mapValues { it.value.superclass ?: "Ljava/lang/Object;" }
 
-        val extractor = WebViewBridgeExtractor(hierarchy)
+        val extractor = WebViewBridgeExtractor(testEngine(classIndex, hierarchy))
         for (cls in classIndex.values) extractor.preScanJavascriptInterfaces(cls)
         for (cls in classIndex.values) extractor.process(cls, emptyMap())
 
@@ -2111,7 +2114,7 @@ class LearningUpgradesUnitTest {
         )
 
         val classIndex = buildDexClasses(baseSource, regionSource, prefsSource, regionApi, prefsApi, dynamicApi, clientClass)
-        val extractor = UrlExtractor(classIndex)
+        val extractor = UrlExtractor(testEngine(classIndex))
         extractor.fingerprintHttpLibraries()
         for (cls in classIndex.values) extractor.preScanRetrofitBuilders(cls)
         for (cls in classIndex.values) extractor.preScanRetrofitInterfaces(cls)
@@ -2156,7 +2159,7 @@ class LearningUpgradesUnitTest {
 
         val classIndex = buildDexClasses(callerClass)
         val analyzer = SensitiveStringFlowAnalyzer(
-            classIndex = classIndex,
+            taintEngine = testEngine(classIndex),
             retrofitMethodUrls = mapOf(
                 "Lapp/AuthApi;->fetch(Ljava/lang/String;)" to setOf("https://auth.example.com/v1/data")
             )
@@ -2233,7 +2236,7 @@ class LearningUpgradesUnitTest {
         // BOTH BaseAct and ChildAct are declared in AndroidManifest.xml (mirrors BaseExtraActivity / InheritedChildActivity)
         val components = setOf("Lapp/BaseAct;", "Lapp/ChildAct;")
 
-        val extractor = IntentExtraExtractor(hierarchy, components)
+        val extractor = IntentExtraExtractor(testEngine(classIndex, hierarchy), components)
         for (cls in classIndex.values) extractor.process(cls, emptyMap())
 
         val helperMap = mapOf("Lapp/IpcHelper;" to setOf("app.ChildAct"))
@@ -2269,7 +2272,7 @@ class LearningUpgradesUnitTest {
         )
         val sslProceed = ImmutableMethodReference("Landroid/webkit/SslErrorHandler;", "proceed", emptyList(), "V")
 
-        val detector = SecurityPatternDetector(emptyMap())
+        val detector = SecurityPatternDetector(testEngine())
 
         // 1. Implicit Intent + FLAG_MUTABLE (0x02000000) -> MUTABLE_IMPLICIT_PENDING_INTENT
         val mutableImplicit = listOf(
@@ -2450,7 +2453,7 @@ class LearningUpgradesUnitTest {
             ImmutableInstruction10x(Opcode.RETURN_VOID)
         )
 
-        val detector = SecurityPatternDetector(emptyMap())
+        val detector = SecurityPatternDetector(testEngine())
         detector.processMethod("Lcom/deputy/app/EntryActivity;", "onCreate", instructions, isProvider = false)
 
         val outgoing = detector.getOutgoingIntents()
@@ -2522,7 +2525,7 @@ class LearningUpgradesUnitTest {
             ImmutableInstruction10x(Opcode.RETURN_VOID)
         )
 
-        val detector = SecurityPatternDetector(emptyMap(), packageName = "com.app.a")
+        val detector = SecurityPatternDetector(testEngine(), packageName = "com.app.a")
         detector.processMethod("Lcom/app/a/WorkerHelper;", "start", intraAppService, isProvider = false)
         detector.processMethod("Lcom/app/a/ProfileHelper;", "notify", intraAppGetPkg, isProvider = false)
         assertThat(detector.getOutgoingIntents()).isEmpty()
@@ -2800,7 +2803,7 @@ class LearningUpgradesUnitTest {
 
         val classes = buildDexClasses(guardedProv, sigProv, weakProv, *noiseClasses.toTypedArray())
         val hierarchy = classes.mapValues { (_, c) -> c.superclass ?: "Ljava/lang/Object;" }
-        val analyzer = ComponentAccessAnalyzer(classes, hierarchy)
+        val analyzer = ComponentAccessAnalyzer(testEngine(classes, hierarchy))
 
         val manifest = ManifestAnalysis(
             packageName = "com.test",
@@ -2968,7 +2971,7 @@ class LearningUpgradesUnitTest {
 
         val classes = buildDexClasses(delegateBinder, delegateBuilder, boundGuardedService, openStartService)
         val hierarchy = classes.mapValues { (_, c) -> c.superclass ?: "Ljava/lang/Object;" }
-        val analyzer = ComponentAccessAnalyzer(classes, hierarchy)
+        val analyzer = ComponentAccessAnalyzer(testEngine(classes, hierarchy))
 
         val manifest = ManifestAnalysis(
             packageName = "com.test",
@@ -3223,8 +3226,9 @@ class LearningUpgradesUnitTest {
 
         val classes = buildDexClasses(mergedRecvClass, hostA, hostB, selfPermRecv, senderGuardedRecv)
         val hierarchy = classes.mapValues { (_, c) -> c.superclass ?: "Ljava/lang/Object;" }
+        val eng = testEngine(classes, hierarchy)
 
-        val dynExtractor = DynamicReceiverExtractor(hierarchy, classes)
+        val dynExtractor = DynamicReceiverExtractor(eng)
         dynExtractor.process(classes["Lcom/test/HostA;"]!!, emptyMap())
         dynExtractor.process(classes["Lcom/test/HostB;"]!!, emptyMap())
         val extracted = dynExtractor.getResults()
@@ -3237,7 +3241,7 @@ class LearningUpgradesUnitTest {
         assertThat(recB.receiverClassId).isEqualTo(1)
 
         val manifest = ManifestAnalysis("com.test", emptyList(), emptyList(), emptyList(), emptyList(), emptyList(), targetSdkVersion = 34)
-        val accessAnalyzer = ComponentAccessAnalyzer(classes, hierarchy)
+        val accessAnalyzer = ComponentAccessAnalyzer(eng)
 
         val impactA = accessAnalyzer.analyzeDynamicReceiver(recA, manifest)!!
         val impactB = accessAnalyzer.analyzeDynamicReceiver(recB, manifest)!!
@@ -3332,7 +3336,7 @@ class LearningUpgradesUnitTest {
             ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 2, 4, 2, 0, 0, 0, startActivityRef),
             ImmutableInstruction10x(Opcode.RETURN_VOID)
         )
-        val d1 = SecurityPatternDetector(emptyMap(), classIndex = classes)
+        val d1 = SecurityPatternDetector(testEngine(classes))
         d1.processMethod("Lcom/test/LoginActivity;", "onLoginFinished", redirectInstrs, isProvider = false)
         assertThat(d1.getResults().map { it.category }).contains("INTENT_REDIRECTION")
 
@@ -3360,11 +3364,11 @@ class LearningUpgradesUnitTest {
             ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 2, 1, 2, 0, 0, 0, loadUrl),
             ImmutableInstruction10x(Opcode.RETURN_VOID)
         )
-        val dBroken = SecurityPatternDetector(emptyMap())
+        val dBroken = SecurityPatternDetector(testEngine())
         dBroken.processMethod("Lcom/test/WebAct;", "onCreate", buildWebViewInstrs("example.com"), isProvider = false)
         assertThat(dBroken.getResults().map { it.category }).contains("WEBVIEW_URL_INJECTION")
 
-        val dSafe = SecurityPatternDetector(emptyMap())
+        val dSafe = SecurityPatternDetector(testEngine())
         dSafe.processMethod("Lcom/test/WebAct;", "onCreate", buildWebViewInstrs(".example.com"), isProvider = false)
         assertThat(dSafe.getResults().map { it.category }).doesNotContain("WEBVIEW_URL_INJECTION")
 
@@ -3389,7 +3393,7 @@ class LearningUpgradesUnitTest {
             ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 2, 4, 2, 0, 0, 0, startActivityRef),
             ImmutableInstruction10x(Opcode.RETURN_VOID)
         )
-        val dTrans = SecurityPatternDetector(emptyMap())
+        val dTrans = SecurityPatternDetector(testEngine())
         dTrans.processMethod("Lcom/test/DeeplinkAct;", "handleUri", transitionInstrs, isProvider = false)
         assertThat(dTrans.getInternalTaintedTransitions())
             .contains("Lcom/test/DeeplinkAct;" to "Lcom/test/InternalWebView;")
@@ -3449,7 +3453,7 @@ class LearningUpgradesUnitTest {
         )
 
         val classes = buildDexClasses(clientClass)
-        val extractor = ContentProviderCallExtractor()
+        val extractor = ContentProviderCallExtractor(testEngine(classes))
         extractor.process(classes["Lcom/test/ProviderClient;"]!!, emptyMap())
 
         val ops = extractor.getQueryResults().map { "${it.operation}:${it.uri}" }
@@ -3554,7 +3558,12 @@ class LearningUpgradesUnitTest {
         manifestComponentsByAction: Map<String, Set<String>> = emptyMap()
     ): List<SecurityPatternDetector.DetectedPattern> {
         val hierarchy = classes.values.mapNotNull { c -> c.superclass?.let { c.type to it } }.toMap()
-        val engine = InterproceduralTaintEngine(hierarchy, classes, staticUriFields, passwordViewIds)
+        val engine = InterproceduralTaintEngine(
+            classHierarchy = hierarchy,
+            classIndex = classes,
+            staticUriFields = staticUriFields.toMutableMap(),
+            passwordViewIds = passwordViewIds
+        )
         for (cls in classes.values) {
             engine.preScanPasswordViews(cls)
         }
@@ -6700,6 +6709,543 @@ class LearningUpgradesUnitTest {
         assertThat(leakHits.map { "${it.sourceClass}:${it.sourceMethod}" }).containsExactly(
             "Lcom/test/MergedRunnable;:run"
         )
+    }
+
+    // ==================== Unified Bytecode Engine Extractor Tests ====================
+
+    private fun testEngine(
+        classIndex: Map<String, DexBackedClassDef> = emptyMap(),
+        classHierarchy: Map<String, String> = classIndex.mapValues { (_, c) -> c.superclass ?: "Ljava/lang/Object;" },
+        resourceStringsById: Map<Int, String> = emptyMap()
+    ): InterproceduralTaintEngine = InterproceduralTaintEngine(
+        classHierarchy = classHierarchy,
+        classIndex = classIndex,
+        resourceStringsById = resourceStringsById
+    )
+
+    @Test
+    fun `UrlExtractor resolves resource strings and prunes dead branches via MethodContext`() {
+        val getStringRef = ImmutableMethodReference(
+            "Landroid/content/Context;", "getString", listOf("I"), "Ljava/lang/String;"
+        )
+        val builderInit = ImmutableMethodReference("Lokhttp3/Request\$Builder;", "<init>", emptyList(), "V")
+        val builderUrl = ImmutableMethodReference(
+            "Lokhttp3/Request\$Builder;", "url", listOf("Ljava/lang/String;"), "Lokhttp3/Request\$Builder;"
+        )
+        val clientCls = ImmutableClassDef(
+            "Lcom/test/ResUrlClient;", AccessFlags.PUBLIC.value, "Ljava/lang/Object;", null, null, null, null,
+            listOf(
+                ImmutableMethod(
+                    "Lcom/test/ResUrlClient;", "call",
+                    listOf(ImmutableMethodParameter("Landroid/content/Context;", null, null)),
+                    "V", AccessFlags.PUBLIC.value, null, null,
+                    ImmutableMethodImplementation(
+                        6, // v0..v3 locals, v4=this, v5=ctx
+                        listOf(
+                            // idx 0 (addr 0, 3u): const v1, 0x7f100001
+                            ImmutableInstruction31i(Opcode.CONST, 1, 0x7f100001),
+                            // idx 1 (addr 3, 3u): invoke-virtual {v5, v1}, Context.getString(I)
+                            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 2, 5, 1, 0, 0, 0, getStringRef),
+                            // idx 2 (addr 6, 1u): move-result-object v2
+                            ImmutableInstruction11x(Opcode.MOVE_RESULT_OBJECT, 2),
+                            // idx 3 (addr 7, 2u): new-instance v0, Request$Builder
+                            ImmutableInstruction21c(Opcode.NEW_INSTANCE, 0, ImmutableTypeReference("Lokhttp3/Request\$Builder;")),
+                            // idx 4 (addr 9, 3u): invoke-direct {v0}, <init>
+                            ImmutableInstruction35c(Opcode.INVOKE_DIRECT, 1, 0, 0, 0, 0, 0, builderInit),
+                            // idx 5 (addr 12, 3u): invoke-virtual {v0, v2}, url(String)
+                            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 2, 0, 2, 0, 0, 0, builderUrl),
+                            // idx 6 (addr 15, 1u): move-result-object v0
+                            ImmutableInstruction11x(Opcode.MOVE_RESULT_OBJECT, 0),
+                            // idx 7 (addr 16, 1u): const/4 v3, 0
+                            ImmutableInstruction11n(Opcode.CONST_4, 3, 0),
+                            // idx 8 (addr 17, 2u): if-eqz v3, +7 -> addr 24 (idx 11: return-void)
+                            ImmutableInstruction21t(Opcode.IF_EQZ, 3, 7),
+                            // idx 9 (addr 19, 2u): DEAD const-string v2, "https://dead.example.com/never"
+                            ImmutableInstruction21c(Opcode.CONST_STRING, 2, ImmutableStringReference("https://dead.example.com/never")),
+                            // idx 10 (addr 21, 3u): DEAD invoke-virtual {v0, v2}, url(String)
+                            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 2, 0, 2, 0, 0, 0, builderUrl),
+                            // idx 11 (addr 24, 1u): return-void
+                            ImmutableInstruction10x(Opcode.RETURN_VOID)
+                        ),
+                        null, null
+                    )
+                )
+            )
+        )
+
+        val classes = buildDexClasses(clientCls)
+        val eng = testEngine(
+            classIndex = classes,
+            resourceStringsById = mapOf(0x7f100001 to "https://api.prod.example.com/v1/users")
+        )
+        val extractor = UrlExtractor(eng)
+        val cls = classes["Lcom/test/ResUrlClient;"]!!
+        extractor.process(cls, MethodContext.buildForClass(cls, eng))
+
+        assertThat(extractor.getResults().map { it.fullUrl })
+            .containsExactly("https://api.prod.example.com/v1/users")
+    }
+
+    @Test
+    fun `SensitiveStringFlowAnalyzer tracks heap fields HashMap resources and prunes dead branches`() {
+        val secret = "AIzaSyUnifiedTestKey1234567890abcdef123"
+        val resSecret = "AIzaSyResourceKey9876543210zyxwvu987654"
+        val objInit = ImmutableMethodReference("Ljava/lang/Object;", "<init>", emptyList(), "V")
+        val holderField = ImmutableFieldReference("Lcom/test/KeyHolder;", "apiKey", "Ljava/lang/String;")
+        val holderGet = ImmutableMethodReference("Lcom/test/KeyHolder;", "getKey", emptyList(), "Ljava/lang/String;")
+        val mapInit = ImmutableMethodReference("Ljava/util/HashMap;", "<init>", emptyList(), "V")
+        val mapPut = ImmutableMethodReference("Ljava/util/HashMap;", "put", listOf("Ljava/lang/Object;", "Ljava/lang/Object;"), "Ljava/lang/Object;")
+        val mapGet = ImmutableMethodReference("Ljava/util/HashMap;", "get", listOf("Ljava/lang/Object;"), "Ljava/lang/Object;")
+        val builderInit = ImmutableMethodReference("Lokhttp3/Request\$Builder;", "<init>", emptyList(), "V")
+        val builderUrl = ImmutableMethodReference("Lokhttp3/Request\$Builder;", "url", listOf("Ljava/lang/String;"), "Lokhttp3/Request\$Builder;")
+        val builderAddHeader = ImmutableMethodReference("Lokhttp3/Request\$Builder;", "addHeader", listOf("Ljava/lang/String;", "Ljava/lang/String;"), "Lokhttp3/Request\$Builder;")
+        val ctxGetStr = ImmutableMethodReference("Landroid/content/Context;", "getString", listOf("I"), "Ljava/lang/String;")
+
+        val holderCls = ImmutableClassDef(
+            "Lcom/test/KeyHolder;", AccessFlags.PUBLIC.value, "Ljava/lang/Object;", null, null, null,
+            listOf(ImmutableField("Lcom/test/KeyHolder;", "apiKey", "Ljava/lang/String;", AccessFlags.PRIVATE.value, null, null, null)),
+            listOf(
+                ImmutableMethod(
+                    "Lcom/test/KeyHolder;", "<init>", emptyList(), "V",
+                    AccessFlags.PUBLIC.value or AccessFlags.CONSTRUCTOR.value, null, null,
+                    ImmutableMethodImplementation(
+                        2, // v0 local, v1 this
+                        listOf(
+                            ImmutableInstruction35c(Opcode.INVOKE_DIRECT, 1, 1, 0, 0, 0, 0, objInit),
+                            ImmutableInstruction21c(Opcode.CONST_STRING, 0, ImmutableStringReference(secret)),
+                            ImmutableInstruction22c(Opcode.IPUT_OBJECT, 0, 1, holderField),
+                            ImmutableInstruction10x(Opcode.RETURN_VOID)
+                        ),
+                        null, null
+                    )
+                ),
+                ImmutableMethod(
+                    "Lcom/test/KeyHolder;", "getKey", emptyList(), "Ljava/lang/String;",
+                    AccessFlags.PUBLIC.value, null, null,
+                    ImmutableMethodImplementation(
+                        2,
+                        listOf(
+                            ImmutableInstruction22c(Opcode.IGET_OBJECT, 0, 1, holderField),
+                            ImmutableInstruction11x(Opcode.RETURN_OBJECT, 0)
+                        ),
+                        null, null
+                    )
+                )
+            )
+        )
+
+        val callerCls = ImmutableClassDef(
+            "Lcom/test/KeyCaller;", AccessFlags.PUBLIC.value, "Ljava/lang/Object;", null, null, null, null,
+            listOf(
+                ImmutableMethod(
+                    "Lcom/test/KeyCaller;", "send",
+                    listOf(
+                        ImmutableMethodParameter("Lcom/test/KeyHolder;", null, null),
+                        ImmutableMethodParameter("Landroid/content/Context;", null, null)
+                    ),
+                    "V", AccessFlags.PUBLIC.value, null, null,
+                    ImmutableMethodImplementation(
+                        11, // v0..v7 locals, v8=this, v9=holder, v10=ctx
+                        listOf(
+                            // 0..1: v0 = holder.getKey()
+                            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 1, 9, 0, 0, 0, 0, holderGet),
+                            ImmutableInstruction11x(Opcode.MOVE_RESULT_OBJECT, 0),
+                            // 2..8: HashMap v1: put("auth", v0); put("other", "clean")
+                            ImmutableInstruction21c(Opcode.NEW_INSTANCE, 1, ImmutableTypeReference("Ljava/util/HashMap;")),
+                            ImmutableInstruction35c(Opcode.INVOKE_DIRECT, 1, 1, 0, 0, 0, 0, mapInit),
+                            ImmutableInstruction21c(Opcode.CONST_STRING, 2, ImmutableStringReference("auth")),
+                            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 3, 1, 2, 0, 0, 0, mapPut),
+                            ImmutableInstruction21c(Opcode.CONST_STRING, 3, ImmutableStringReference("other")),
+                            ImmutableInstruction21c(Opcode.CONST_STRING, 4, ImmutableStringReference("clean")),
+                            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 3, 1, 3, 4, 0, 0, mapPut),
+                            // 9..17: Builder 1 (live): url("https://live.example.com/data") + addHeader("X-Api-Key", map.get("auth"))
+                            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 2, 1, 2, 0, 0, 0, mapGet),
+                            ImmutableInstruction11x(Opcode.MOVE_RESULT_OBJECT, 5),
+                            ImmutableInstruction21c(Opcode.CHECK_CAST, 5, ImmutableTypeReference("Ljava/lang/String;")),
+                            ImmutableInstruction21c(Opcode.NEW_INSTANCE, 6, ImmutableTypeReference("Lokhttp3/Request\$Builder;")),
+                            ImmutableInstruction35c(Opcode.INVOKE_DIRECT, 1, 6, 0, 0, 0, 0, builderInit),
+                            ImmutableInstruction21c(Opcode.CONST_STRING, 7, ImmutableStringReference("https://live.example.com/data")),
+                            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 2, 6, 7, 0, 0, 0, builderUrl),
+                            ImmutableInstruction21c(Opcode.CONST_STRING, 7, ImmutableStringReference("X-Api-Key")),
+                            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 3, 6, 7, 5, 0, 0, builderAddHeader),
+                            // 18..25: Builder 2 (clean slot): url("https://unrelated.example.com/ping") + addHeader("X-Other", map.get("other"))
+                            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 2, 1, 3, 0, 0, 0, mapGet),
+                            ImmutableInstruction11x(Opcode.MOVE_RESULT_OBJECT, 5),
+                            ImmutableInstruction21c(Opcode.CHECK_CAST, 5, ImmutableTypeReference("Ljava/lang/String;")),
+                            ImmutableInstruction21c(Opcode.NEW_INSTANCE, 6, ImmutableTypeReference("Lokhttp3/Request\$Builder;")),
+                            ImmutableInstruction35c(Opcode.INVOKE_DIRECT, 1, 6, 0, 0, 0, 0, builderInit),
+                            ImmutableInstruction21c(Opcode.CONST_STRING, 7, ImmutableStringReference("https://unrelated.example.com/ping")),
+                            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 2, 6, 7, 0, 0, 0, builderUrl),
+                            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 3, 6, 3, 5, 0, 0, builderAddHeader),
+                            // 26..33: Builder 3 (resource secret): ctx.getString(0x7f100099) -> url("https://res.example.com/secret")
+                            ImmutableInstruction31i(Opcode.CONST, 4, 0x7f100099),
+                            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 2, 10, 4, 0, 0, 0, ctxGetStr),
+                            ImmutableInstruction11x(Opcode.MOVE_RESULT_OBJECT, 5),
+                            ImmutableInstruction21c(Opcode.NEW_INSTANCE, 6, ImmutableTypeReference("Lokhttp3/Request\$Builder;")),
+                            ImmutableInstruction35c(Opcode.INVOKE_DIRECT, 1, 6, 0, 0, 0, 0, builderInit),
+                            ImmutableInstruction21c(Opcode.CONST_STRING, 7, ImmutableStringReference("https://res.example.com/secret")),
+                            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 2, 6, 7, 0, 0, 0, builderUrl),
+                            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 3, 6, 2, 5, 0, 0, builderAddHeader),
+                            // 34..35: Dead branch must NOT associate https://dead.example.com/skip
+                            ImmutableInstruction11n(Opcode.CONST_4, 4, 0),
+                            // idx 35: if-eqz v4, +13u -> idx 41 (return-void)
+                            ImmutableInstruction21t(Opcode.IF_EQZ, 4, 15),
+                            // 36 (2u): new-instance v6, Builder
+                            ImmutableInstruction21c(Opcode.NEW_INSTANCE, 6, ImmutableTypeReference("Lokhttp3/Request\$Builder;")),
+                            // 37 (3u): <init>
+                            ImmutableInstruction35c(Opcode.INVOKE_DIRECT, 1, 6, 0, 0, 0, 0, builderInit),
+                            // 38 (2u): const-string v7, "https://dead.example.com/skip"
+                            ImmutableInstruction21c(Opcode.CONST_STRING, 7, ImmutableStringReference("https://dead.example.com/skip")),
+                            // 39 (3u): url
+                            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 2, 6, 7, 0, 0, 0, builderUrl),
+                            // 40 (3u): addHeader with secret v0 -> total dead block = 2+3+2+3+3 = 13u, plus 2u for if-eqz = +15u!
+                            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 3, 6, 2, 0, 0, 0, builderAddHeader),
+                            // 41: return-void
+                            ImmutableInstruction10x(Opcode.RETURN_VOID)
+                        ),
+                        null, null
+                    )
+                )
+            )
+        )
+
+        val classes = buildDexClasses(holderCls, callerCls)
+        val eng = testEngine(
+            classIndex = classes,
+            resourceStringsById = mapOf(0x7f100099 to resSecret)
+        )
+        val flow = SensitiveStringFlowAnalyzer(eng).analyze(setOf(secret, resSecret))
+        assertThat(flow[secret]).containsExactly("https://live.example.com/data")
+        assertThat(flow[resSecret]).containsExactly("https://res.example.com/secret")
+    }
+
+    @Test
+    fun `IntentExtraExtractor resolves multi-hop wrappers dynamic resource keys reflection and prunes dead branches`() {
+        val getStrExtra = ImmutableMethodReference(
+            "Landroid/content/Intent;", "getStringExtra", listOf("Ljava/lang/String;"), "Ljava/lang/String;"
+        )
+        val innerRead = ImmutableMethodReference(
+            "Lcom/test/InnerWrap;", "read", listOf("Landroid/content/Intent;", "Ljava/lang/String;"), "Ljava/lang/String;"
+        )
+        val outerRead = ImmutableMethodReference(
+            "Lcom/test/OuterWrap;", "read", listOf("Landroid/content/Intent;", "Ljava/lang/String;"), "Ljava/lang/String;"
+        )
+        val ctxGetStr = ImmutableMethodReference("Landroid/content/Context;", "getString", listOf("I"), "Ljava/lang/String;")
+        val sbInit = ImmutableMethodReference("Ljava/lang/StringBuilder;", "<init>", listOf("Ljava/lang/String;"), "V")
+        val sbAppend = ImmutableMethodReference("Ljava/lang/StringBuilder;", "append", listOf("Ljava/lang/String;"), "Ljava/lang/StringBuilder;")
+        val sbToStr = ImmutableMethodReference("Ljava/lang/StringBuilder;", "toString", emptyList(), "Ljava/lang/String;")
+        val getDeclMethod = ImmutableMethodReference(
+            "Ljava/lang/Class;", "getDeclaredMethod",
+            listOf("Ljava/lang/String;", "[Ljava/lang/Class;"), "Ljava/lang/reflect/Method;"
+        )
+        val mInvoke = ImmutableMethodReference(
+            "Ljava/lang/reflect/Method;", "invoke",
+            listOf("Ljava/lang/Object;", "[Ljava/lang/Object;"), "Ljava/lang/Object;"
+        )
+
+        val innerCls = ImmutableClassDef(
+            "Lcom/test/InnerWrap;", AccessFlags.PUBLIC.value, "Ljava/lang/Object;", null, null, null, null,
+            listOf(
+                ImmutableMethod(
+                    "Lcom/test/InnerWrap;", "read",
+                    listOf(ImmutableMethodParameter("Landroid/content/Intent;", null, null), ImmutableMethodParameter("Ljava/lang/String;", null, null)),
+                    "Ljava/lang/String;", AccessFlags.PUBLIC.value or AccessFlags.STATIC.value, null, null,
+                    ImmutableMethodImplementation(
+                        3, // v0 local, v1=intent, v2=key
+                        listOf(
+                            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 2, 1, 2, 0, 0, 0, getStrExtra),
+                            ImmutableInstruction11x(Opcode.MOVE_RESULT_OBJECT, 0),
+                            ImmutableInstruction11x(Opcode.RETURN_OBJECT, 0)
+                        ),
+                        null, null
+                    )
+                )
+            )
+        )
+        val outerCls = ImmutableClassDef(
+            "Lcom/test/OuterWrap;", AccessFlags.PUBLIC.value, "Ljava/lang/Object;", null, null, null, null,
+            listOf(
+                ImmutableMethod(
+                    "Lcom/test/OuterWrap;", "read",
+                    listOf(ImmutableMethodParameter("Landroid/content/Intent;", null, null), ImmutableMethodParameter("Ljava/lang/String;", null, null)),
+                    "Ljava/lang/String;", AccessFlags.PUBLIC.value or AccessFlags.STATIC.value, null, null,
+                    ImmutableMethodImplementation(
+                        3, // v0 local, v1=intent, v2=key
+                        listOf(
+                            ImmutableInstruction35c(Opcode.INVOKE_STATIC, 2, 1, 2, 0, 0, 0, innerRead),
+                            ImmutableInstruction11x(Opcode.MOVE_RESULT_OBJECT, 0),
+                            ImmutableInstruction11x(Opcode.RETURN_OBJECT, 0)
+                        ),
+                        null, null
+                    )
+                )
+            )
+        )
+        val targetAct = ImmutableClassDef(
+            "Lcom/test/TargetAct;", AccessFlags.PUBLIC.value, "Landroid/app/Activity;", null, null, null, null,
+            listOf(
+                ImmutableMethod(
+                    "Lcom/test/TargetAct;", "handle",
+                    listOf(ImmutableMethodParameter("Landroid/content/Intent;", null, null)),
+                    "V", AccessFlags.PUBLIC.value, null, null,
+                    ImmutableMethodImplementation(
+                        9, // v0..v6 locals, v7=this, v8=intent
+                        listOf(
+                            // 1. 2-hop wrapper read: OuterWrap.read(intent, "two_hop_key")
+                            ImmutableInstruction21c(Opcode.CONST_STRING, 0, ImmutableStringReference("two_hop_key")),
+                            ImmutableInstruction35c(Opcode.INVOKE_STATIC, 2, 8, 0, 0, 0, 0, outerRead),
+                            // 2. Resource string key: intent.getStringExtra(this.getString(0x7f100010))
+                            ImmutableInstruction31i(Opcode.CONST, 1, 0x7f100010),
+                            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 2, 7, 1, 0, 0, 0, ctxGetStr),
+                            ImmutableInstruction11x(Opcode.MOVE_RESULT_OBJECT, 0),
+                            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 2, 8, 0, 0, 0, 0, getStrExtra),
+                            // 3. StringBuilder dynamic key: "dyn_" + "extra"
+                            ImmutableInstruction21c(Opcode.NEW_INSTANCE, 2, ImmutableTypeReference("Ljava/lang/StringBuilder;")),
+                            ImmutableInstruction21c(Opcode.CONST_STRING, 0, ImmutableStringReference("dyn_")),
+                            ImmutableInstruction35c(Opcode.INVOKE_DIRECT, 2, 2, 0, 0, 0, 0, sbInit),
+                            ImmutableInstruction21c(Opcode.CONST_STRING, 0, ImmutableStringReference("extra")),
+                            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 2, 2, 0, 0, 0, 0, sbAppend),
+                            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 1, 2, 0, 0, 0, 0, sbToStr),
+                            ImmutableInstruction11x(Opcode.MOVE_RESULT_OBJECT, 0),
+                            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 2, 8, 0, 0, 0, 0, getStrExtra),
+                            // 4. Reflective Intent.putExtra("refl_key", "refl_val")
+                            ImmutableInstruction21c(Opcode.CONST_CLASS, 3, ImmutableTypeReference("Landroid/content/Intent;")),
+                            ImmutableInstruction21c(Opcode.CONST_STRING, 4, ImmutableStringReference("putExtra")),
+                            ImmutableInstruction11n(Opcode.CONST_4, 5, 2),
+                            ImmutableInstruction22c(Opcode.NEW_ARRAY, 6, 5, ImmutableTypeReference("[Ljava/lang/Class;")),
+                            ImmutableInstruction21c(Opcode.CONST_CLASS, 0, ImmutableTypeReference("Ljava/lang/String;")),
+                            ImmutableInstruction11n(Opcode.CONST_4, 1, 0),
+                            ImmutableInstruction23x(Opcode.APUT_OBJECT, 0, 6, 1),
+                            ImmutableInstruction11n(Opcode.CONST_4, 1, 1),
+                            ImmutableInstruction23x(Opcode.APUT_OBJECT, 0, 6, 1),
+                            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 3, 3, 4, 6, 0, 0, getDeclMethod),
+                            ImmutableInstruction11x(Opcode.MOVE_RESULT_OBJECT, 3),
+                            ImmutableInstruction22c(Opcode.NEW_ARRAY, 6, 5, ImmutableTypeReference("[Ljava/lang/Object;")),
+                            ImmutableInstruction21c(Opcode.CONST_STRING, 0, ImmutableStringReference("refl_key")),
+                            ImmutableInstruction11n(Opcode.CONST_4, 1, 0),
+                            ImmutableInstruction23x(Opcode.APUT_OBJECT, 0, 6, 1),
+                            ImmutableInstruction21c(Opcode.CONST_STRING, 0, ImmutableStringReference("refl_val")),
+                            ImmutableInstruction11n(Opcode.CONST_4, 1, 1),
+                            ImmutableInstruction23x(Opcode.APUT_OBJECT, 0, 6, 1),
+                            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 3, 3, 8, 6, 0, 0, mInvoke),
+                            // 5. Dead branch: const/4 v1, 0; if-eqz v1, +7 -> return-void
+                            ImmutableInstruction11n(Opcode.CONST_4, 1, 0),
+                            ImmutableInstruction21t(Opcode.IF_EQZ, 1, 7),
+                            ImmutableInstruction21c(Opcode.CONST_STRING, 0, ImmutableStringReference("dead_branch_key")),
+                            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 2, 8, 0, 0, 0, 0, getStrExtra),
+                            ImmutableInstruction10x(Opcode.RETURN_VOID)
+                        ),
+                        null, null
+                    )
+                )
+            )
+        )
+
+        val classes = buildDexClasses(innerCls, outerCls, targetAct)
+        val eng = testEngine(
+            classIndex = classes,
+            resourceStringsById = mapOf(0x7f100010 to "res_extra_key")
+        )
+        val extractor = IntentExtraExtractor(eng, setOf("Lcom/test/TargetAct;"))
+        extractor.preScanForWrappers()
+        val actCls = classes["Lcom/test/TargetAct;"]!!
+        extractor.process(actCls, MethodContext.buildForClass(actCls, eng))
+
+        val keys = extractor.getResults().map { it.extraKey }
+        assertThat(keys).containsExactly("two_hop_key", "res_extra_key", "dyn_extra", "refl_key")
+    }
+
+    @Test
+    fun `SecurityPatternDetector uses LocalHeapTaintEngine for HashMap flows aliased canonical kill and dead branch pruning`() {
+        val getLastSeg = ImmutableMethodReference("Landroid/net/Uri;", "getLastPathSegment", emptyList(), "Ljava/lang/String;")
+        val mapInit = ImmutableMethodReference("Ljava/util/HashMap;", "<init>", emptyList(), "V")
+        val mapPut = ImmutableMethodReference("Ljava/util/HashMap;", "put", listOf("Ljava/lang/Object;", "Ljava/lang/Object;"), "Ljava/lang/Object;")
+        val mapGet = ImmutableMethodReference("Ljava/util/HashMap;", "get", listOf("Ljava/lang/Object;"), "Ljava/lang/Object;")
+        val fileInit = ImmutableMethodReference("Ljava/io/File;", "<init>", listOf("Ljava/io/File;", "Ljava/lang/String;"), "V")
+        val getCanon = ImmutableMethodReference("Ljava/io/File;", "getCanonicalPath", emptyList(), "Ljava/lang/String;")
+        val startsWith = ImmutableMethodReference("Ljava/lang/String;", "startsWith", listOf("Ljava/lang/String;"), "Z")
+        val pfdOpen = ImmutableMethodReference("Landroid/os/ParcelFileDescriptor;", "open", listOf("Ljava/io/File;", "I"), "Landroid/os/ParcelFileDescriptor;")
+        val getStrExtra = ImmutableMethodReference("Landroid/content/Intent;", "getStringExtra", listOf("Ljava/lang/String;"), "Ljava/lang/String;")
+        val loadUrl = ImmutableMethodReference("Landroid/webkit/WebView;", "loadUrl", listOf("Ljava/lang/String;"), "V")
+        val sslProceed = ImmutableMethodReference("Landroid/webkit/SslErrorHandler;", "proceed", emptyList(), "V")
+
+        // 1. Vulnerable path traversal through HashMap key "p"
+        val mapPathVuln = listOf(
+            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 1, 1, 0, 0, 0, 0, getLastSeg),
+            ImmutableInstruction11x(Opcode.MOVE_RESULT_OBJECT, 2),
+            ImmutableInstruction21c(Opcode.NEW_INSTANCE, 3, ImmutableTypeReference("Ljava/util/HashMap;")),
+            ImmutableInstruction35c(Opcode.INVOKE_DIRECT, 1, 3, 0, 0, 0, 0, mapInit),
+            ImmutableInstruction21c(Opcode.CONST_STRING, 4, ImmutableStringReference("p")),
+            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 3, 3, 4, 2, 0, 0, mapPut),
+            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 2, 3, 4, 0, 0, 0, mapGet),
+            ImmutableInstruction11x(Opcode.MOVE_RESULT_OBJECT, 5),
+            ImmutableInstruction21c(Opcode.CHECK_CAST, 5, ImmutableTypeReference("Ljava/lang/String;")),
+            ImmutableInstruction21c(Opcode.NEW_INSTANCE, 6, ImmutableTypeReference("Ljava/io/File;")),
+            ImmutableInstruction35c(Opcode.INVOKE_DIRECT, 3, 6, 0, 5, 0, 0, fileInit),
+            ImmutableInstruction11n(Opcode.CONST_4, 7, 0),
+            ImmutableInstruction35c(Opcode.INVOKE_STATIC, 2, 6, 7, 0, 0, 0, pfdOpen),
+            ImmutableInstruction10x(Opcode.RETURN_VOID)
+        )
+        val dMapVuln = SecurityPatternDetector(testEngine())
+        dMapVuln.processMethod("Lcom/test/Prov;", "openFile", mapPathVuln, isProvider = true)
+        assertThat(dMapVuln.getResults().map { it.category }).containsExactly("PATH_TRAVERSAL_OPEN")
+
+        // 2. Sanitized via aliased File register (v8 = v6; v8.getCanonicalPath().startsWith("/safe"); open(v6)) -> SAFE
+        val aliasedCanonSafe = listOf(
+            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 1, 1, 0, 0, 0, 0, getLastSeg),
+            ImmutableInstruction11x(Opcode.MOVE_RESULT_OBJECT, 2),
+            ImmutableInstruction21c(Opcode.NEW_INSTANCE, 6, ImmutableTypeReference("Ljava/io/File;")),
+            ImmutableInstruction35c(Opcode.INVOKE_DIRECT, 3, 6, 0, 2, 0, 0, fileInit),
+            ImmutableInstruction12x(Opcode.MOVE_OBJECT, 8, 6),
+            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 1, 8, 0, 0, 0, 0, getCanon),
+            ImmutableInstruction11x(Opcode.MOVE_RESULT_OBJECT, 5),
+            ImmutableInstruction21c(Opcode.CONST_STRING, 4, ImmutableStringReference("/safe")),
+            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 2, 5, 4, 0, 0, 0, startsWith),
+            ImmutableInstruction11n(Opcode.CONST_4, 7, 0),
+            ImmutableInstruction35c(Opcode.INVOKE_STATIC, 2, 6, 7, 0, 0, 0, pfdOpen),
+            ImmutableInstruction10x(Opcode.RETURN_VOID)
+        )
+        val dAliasCanon = SecurityPatternDetector(testEngine())
+        dAliasCanon.processMethod("Lcom/test/Prov;", "openFile", aliasedCanonSafe, isProvider = true)
+        assertThat(dAliasCanon.getResults()).isEmpty()
+
+        // 3. WebView URL injection through HashMap -> WEBVIEW_URL_INJECTION; dead-branch SslErrorHandler.proceed() -> pruned
+        val webAndDeadSsl = listOf(
+            ImmutableInstruction21c(Opcode.CONST_STRING, 2, ImmutableStringReference("u")),
+            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 2, 1, 2, 0, 0, 0, getStrExtra),
+            ImmutableInstruction11x(Opcode.MOVE_RESULT_OBJECT, 3),
+            ImmutableInstruction21c(Opcode.NEW_INSTANCE, 4, ImmutableTypeReference("Ljava/util/HashMap;")),
+            ImmutableInstruction35c(Opcode.INVOKE_DIRECT, 1, 4, 0, 0, 0, 0, mapInit),
+            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 3, 4, 2, 3, 0, 0, mapPut),
+            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 2, 4, 2, 0, 0, 0, mapGet),
+            ImmutableInstruction11x(Opcode.MOVE_RESULT_OBJECT, 5),
+            ImmutableInstruction21c(Opcode.CHECK_CAST, 5, ImmutableTypeReference("Ljava/lang/String;")),
+            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 2, 0, 5, 0, 0, 0, loadUrl),
+            // Dead branch around SslErrorHandler.proceed()
+            ImmutableInstruction11n(Opcode.CONST_4, 6, 0),
+            ImmutableInstruction21t(Opcode.IF_EQZ, 6, 5),
+            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 1, 7, 0, 0, 0, 0, sslProceed),
+            ImmutableInstruction10x(Opcode.RETURN_VOID)
+        )
+        val dWeb = SecurityPatternDetector(testEngine())
+        dWeb.processMethod("Lcom/test/WebAct;", "onCreate", webAndDeadSsl, isProvider = false)
+        assertThat(dWeb.getResults().map { it.category }).containsExactly("WEBVIEW_URL_INJECTION")
+    }
+
+    @Test
+    fun `DynamicReceiverExtractor and ComponentAccessAnalyzer isolate two-way IF_EQ non-zero R8 merged receivers`() {
+        val brInit = ImmutableMethodReference("Landroid/content/BroadcastReceiver;", "<init>", emptyList(), "V")
+        val mergedInit = ImmutableMethodReference("Lcom/test/TwoWayRecv;", "<init>", listOf("I"), "V")
+        val tagField = ImmutableFieldReference("Lcom/test/TwoWayRecv;", "tag", "I")
+        val filterInit = ImmutableMethodReference("Landroid/content/IntentFilter;", "<init>", listOf("Ljava/lang/String;"), "V")
+        val regRecv = ImmutableMethodReference(
+            "Landroid/content/Context;", "registerReceiver",
+            listOf("Landroid/content/BroadcastReceiver;", "Landroid/content/IntentFilter;", "I"),
+            "Landroid/content/Intent;"
+        )
+        val getAction = ImmutableMethodReference("Landroid/content/Intent;", "getAction", emptyList(), "Ljava/lang/String;")
+        val getStrExtra = ImmutableMethodReference("Landroid/content/Intent;", "getStringExtra", listOf("Ljava/lang/String;"), "Ljava/lang/String;")
+
+        // onReceive checks `if (this.tag == 2)` -> reads extra; else (tag == 1) -> getAction only
+        val mergedRecv = ImmutableClassDef(
+            "Lcom/test/TwoWayRecv;", AccessFlags.PUBLIC.value, "Landroid/content/BroadcastReceiver;",
+            null, null, null,
+            listOf(ImmutableField("Lcom/test/TwoWayRecv;", "tag", "I", AccessFlags.PUBLIC.value, null, null, null)),
+            listOf(
+                ImmutableMethod(
+                    "Lcom/test/TwoWayRecv;", "<init>",
+                    listOf(ImmutableMethodParameter("I", null, null)),
+                    "V", AccessFlags.PUBLIC.value or AccessFlags.CONSTRUCTOR.value, null, null,
+                    ImmutableMethodImplementation(
+                        2, // v0=this, v1=tag
+                        listOf(
+                            ImmutableInstruction22c(Opcode.IPUT, 1, 0, tagField),
+                            ImmutableInstruction35c(Opcode.INVOKE_DIRECT, 1, 0, 0, 0, 0, 0, brInit),
+                            ImmutableInstruction10x(Opcode.RETURN_VOID)
+                        ),
+                        null, null
+                    )
+                ),
+                ImmutableMethod(
+                    "Lcom/test/TwoWayRecv;", "onReceive",
+                    listOf(
+                        ImmutableMethodParameter("Landroid/content/Context;", null, null),
+                        ImmutableMethodParameter("Landroid/content/Intent;", null, null)
+                    ),
+                    "V", AccessFlags.PUBLIC.value, null, null,
+                    ImmutableMethodImplementation(
+                        6, // v0..v2 locals, v3=this, v4=ctx, v5=intent
+                        listOf(
+                            // idx 0 (addr 0, 2u): iget v0, v3, tag:I
+                            ImmutableInstruction22c(Opcode.IGET, 0, 3, tagField),
+                            // idx 1 (addr 2, 1u): const/4 v1, 2
+                            ImmutableInstruction11n(Opcode.CONST_4, 1, 2),
+                            // idx 2 (addr 3, 2u): if-eq v0, v1, +7 -> addr 10 (idx 6: case 2)
+                            ImmutableInstruction22t(Opcode.IF_EQ, 0, 1, 7),
+                            // idx 3..5 (addr 5..9): else (case 1) -> getAction only
+                            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 1, 5, 0, 0, 0, 0, getAction),
+                            ImmutableInstruction11x(Opcode.MOVE_RESULT_OBJECT, 2),
+                            ImmutableInstruction10x(Opcode.RETURN_VOID),
+                            // idx 6..9 (addr 10..16): case 2 -> getStringExtra("cmd")
+                            ImmutableInstruction21c(Opcode.CONST_STRING, 2, ImmutableStringReference("cmd")),
+                            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 2, 5, 2, 0, 0, 0, getStrExtra),
+                            ImmutableInstruction11x(Opcode.MOVE_RESULT_OBJECT, 2),
+                            ImmutableInstruction10x(Opcode.RETURN_VOID)
+                        ),
+                        null, null
+                    )
+                )
+            )
+        )
+
+        val host = ImmutableClassDef(
+            "Lcom/test/TwoWayHost;", AccessFlags.PUBLIC.value, "Landroid/app/Activity;", null, null, null, null,
+            listOf(
+                ImmutableMethod(
+                    "Lcom/test/TwoWayHost;", "registerBoth", emptyList(), "V", AccessFlags.PUBLIC.value, null, null,
+                    ImmutableMethodImplementation(
+                        6, // v0..v4 locals, v5=this
+                        listOf(
+                            // Registration 1: tag = 1 (action-only)
+                            ImmutableInstruction21c(Opcode.NEW_INSTANCE, 0, ImmutableTypeReference("Lcom/test/TwoWayRecv;")),
+                            ImmutableInstruction11n(Opcode.CONST_4, 1, 1),
+                            ImmutableInstruction35c(Opcode.INVOKE_DIRECT, 2, 0, 1, 0, 0, 0, mergedInit),
+                            ImmutableInstruction21c(Opcode.NEW_INSTANCE, 2, ImmutableTypeReference("Landroid/content/IntentFilter;")),
+                            ImmutableInstruction21c(Opcode.CONST_STRING, 3, ImmutableStringReference("com.test.ACT_ONE")),
+                            ImmutableInstruction35c(Opcode.INVOKE_DIRECT, 2, 2, 3, 0, 0, 0, filterInit),
+                            ImmutableInstruction11n(Opcode.CONST_4, 4, 2),
+                            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 4, 5, 0, 2, 4, 0, regRecv),
+                            // Registration 2: tag = 2 (payload-reading)
+                            ImmutableInstruction21c(Opcode.NEW_INSTANCE, 0, ImmutableTypeReference("Lcom/test/TwoWayRecv;")),
+                            ImmutableInstruction11n(Opcode.CONST_4, 1, 2),
+                            ImmutableInstruction35c(Opcode.INVOKE_DIRECT, 2, 0, 1, 0, 0, 0, mergedInit),
+                            ImmutableInstruction21c(Opcode.NEW_INSTANCE, 2, ImmutableTypeReference("Landroid/content/IntentFilter;")),
+                            ImmutableInstruction21c(Opcode.CONST_STRING, 3, ImmutableStringReference("com.test.ACT_TWO")),
+                            ImmutableInstruction35c(Opcode.INVOKE_DIRECT, 2, 2, 3, 0, 0, 0, filterInit),
+                            ImmutableInstruction11n(Opcode.CONST_4, 4, 2),
+                            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 4, 5, 0, 2, 4, 0, regRecv),
+                            ImmutableInstruction10x(Opcode.RETURN_VOID)
+                        ),
+                        null, null
+                    )
+                )
+            )
+        )
+
+        val classes = buildDexClasses(mergedRecv, host)
+        val eng = testEngine(classes)
+        val dyn = DynamicReceiverExtractor(eng)
+        dyn.process(classes["Lcom/test/TwoWayHost;"]!!, emptyMap())
+        val recs = dyn.getResults()
+        val r1 = recs.first { it.actions == listOf("com.test.ACT_ONE") }
+        val r2 = recs.first { it.actions == listOf("com.test.ACT_TWO") }
+        assertThat(r1.receiverClassId).isEqualTo(1)
+        assertThat(r2.receiverClassId).isEqualTo(2)
+
+        val manifest = ManifestAnalysis("com.test", emptyList(), emptyList(), emptyList(), emptyList(), emptyList(), targetSdkVersion = 34)
+        val access = ComponentAccessAnalyzer(eng)
+        assertThat(access.analyzeDynamicReceiver(r1, manifest)!!.readsIncomingPayload).isFalse()
+        assertThat(access.analyzeDynamicReceiver(r2, manifest)!!.readsIncomingPayload).isTrue()
     }
 
     // ==================== Synthetic resources.arsc builder ====================

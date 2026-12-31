@@ -10,6 +10,12 @@ import com.android.tools.smali.dexlib2.iface.instruction.ReferenceInstruction
 import com.android.tools.smali.dexlib2.iface.instruction.TwoRegisterInstruction
 import com.android.tools.smali.dexlib2.iface.reference.MethodReference
 import com.android.tools.smali.dexlib2.iface.reference.TypeReference
+import com.droidprobe.app.analysis.dex.DexUtils.BUNDLE_CLASSES
+import com.droidprobe.app.analysis.dex.DexUtils.firstParamReg
+import com.droidprobe.app.analysis.dex.DexUtils.getMoveResultRegister
+import com.droidprobe.app.analysis.dex.DexUtils.javaToSmali
+import com.droidprobe.app.analysis.dex.DexUtils.methodSignatureKey
+import com.droidprobe.app.analysis.dex.DexUtils.smaliToJava
 import com.droidprobe.app.analysis.manifest.BinaryManifestParser
 import com.droidprobe.app.data.model.IntentInfo
 
@@ -22,17 +28,19 @@ import com.droidprobe.app.data.model.IntentInfo
  *   forward-scanned comparisons/switches/enums
  * - `Bundle` / `BaseBundle` / `PersistableBundle` `get*` / `put*` / `containsKey`
  * - `IntentCompat.get*Extra`, `BundleCompat.get*`, `SavedStateHandle.get`/`contains`
- * - App-defined wrapper helpers summarized in Pass 1.5 (`preScanForWrappers`)
+ * - Multi-hop app-defined wrapper helpers summarized in Pass 1.5 (`preScanForWrappers`)
  * - `Intent.<init>(action)`, `setAction`, `addCategory`, `setData`, `setDataAndType`
+ * - Reflective `Intent` calls resolved via [ReflectionResolver]
  * - Static `shortcuts.xml` intents & extras
  */
 class IntentExtraExtractor(
-    private val classHierarchy: Map<String, String>,
+    private val taintEngine: InterproceduralTaintEngine,
     private val componentClasses: Set<String>,
-    private val classIndex: Map<String, DexBackedClassDef> = emptyMap(),
-    private val actionToComponents: Map<String, List<String>> = emptyMap(),
-    private val staticUriFields: Map<String, String> = emptyMap()
+    private val actionToComponents: Map<String, List<String>> = emptyMap()
 ) {
+    private val classHierarchy: Map<String, String> get() = taintEngine.classHierarchy
+    private val classIndex: Map<String, DexBackedClassDef> get() = taintEngine.classIndex
+    private val staticUriFields: Map<String, String> get() = taintEngine.staticUriFields
 
     data class ExtraWrapperSummary(
         val keyParamWordOffset: Int,
@@ -64,12 +72,6 @@ class IntentExtraExtractor(
 
     // Pass 1.5 wrapper summaries: "Lcls;->name(params)" -> ExtraWrapperSummary
     private val extraWrappers = mutableMapOf<String, ExtraWrapperSummary>()
-
-    private val BUNDLE_CLASSES = setOf(
-        "Landroid/os/Bundle;",
-        "Landroid/os/BaseBundle;",
-        "Landroid/os/PersistableBundle;"
-    )
 
     private val INTENT_COMPAT_METHODS = mapOf(
         "getParcelableExtra" to "Parcelable",
@@ -158,142 +160,173 @@ class IntentExtraExtractor(
     )
 
     /**
-     * Pass 1.5: Summarize app-defined helper/wrapper methods that forward a `String`
-     * parameter as the key to `Intent.get*Extra`, `Intent.putExtra`, `Intent.hasExtra`,
-     * `Bundle`/`BaseBundle` `get*`/`put*`/`containsKey`, or `IntentCompat`/`BundleCompat`.
+     * Pass 1.5: Multi-hop monotone fixed-point (up to 3 hops) summarizing app-defined
+     * helper/wrapper methods that forward a `String` parameter as the key to `Intent.get*Extra`,
+     * `Intent.putExtra`, `Intent.hasExtra`, `Bundle`/`BaseBundle` `get*`/`put*`/`containsKey`,
+     * or `IntentCompat`/`BundleCompat`.
      */
-    fun preScanForWrappers(classDef: DexBackedClassDef) {
-        if (DexUtils.isFrameworkClass(classDef.type)) return
-
-        for (method in classDef.methods) {
-            val impl = method.implementation ?: continue
-            val paramTypes = method.parameterTypes
-            if (paramTypes.isEmpty()) continue
-
-            // Quick filter: must take at least one String parameter (for the key)
-            val hasStringParam = paramTypes.any { it.toString() == "Ljava/lang/String;" }
-            if (!hasStringParam) continue
-
-            val instructions = impl.instructions.toList()
-            if (instructions.isEmpty()) continue
-
-            // Fast pre-check before building CFG
-            var hasTargetCall = false
-            for (instr in instructions) {
-                val ref = (instr as? ReferenceInstruction)?.reference as? MethodReference ?: continue
-                if (isIntentGetExtra(ref) || isIntentHasExtra(ref) || isIntentPutExtra(ref) ||
-                    isBundleGet(ref) || isBundlePut(ref) || isBundleContainsKey(ref) ||
-                    isIntentCompatGet(ref) || isBundleCompatGet(ref)
-                ) {
-                    hasTargetCall = true
-                    break
+    fun preScanForWrappers() {
+        val candidateMethods = mutableListOf<Pair<DexBackedClassDef, DexBackedMethod>>()
+        for (classDef in classIndex.values) {
+            if (DexUtils.isFrameworkClass(classDef.type)) continue
+            for (method in classDef.methods) {
+                if (method.implementation == null) continue
+                if (method.parameterTypes.any { it.toString() == "Ljava/lang/String;" }) {
+                    candidateMethods.add(classDef to method)
                 }
             }
-            if (!hasTargetCall) continue
+        }
+        if (candidateMethods.isEmpty()) return
 
-            val isStatic = (method.accessFlags and 0x0008) != 0
-            var totalParamWords = if (isStatic) 0 else 1
-            for (pt in paramTypes) {
-                val s = pt.toString()
-                totalParamWords += if (s == "J" || s == "D") 2 else 1
-            }
-            val firstParamReg = impl.registerCount - totalParamWords
-            if (firstParamReg < 0) continue
+        for (round in 0 until 3) {
+            var discoveredAny = false
+            for ((classDef, method) in candidateMethods) {
+                val sig = methodSignatureKey(classDef.type, method.name, method.parameterTypes)
+                if (sig in extraWrappers) continue
+                val impl = method.implementation ?: continue
 
-            val initialStringParams = mutableMapOf<Int, Int>()
-            val initialIntentParams = mutableMapOf<Int, Int>()
-            var wordOff = if (isStatic) 0 else 1
-            for (pt in paramTypes) {
-                val s = pt.toString()
-                val reg = firstParamReg + wordOff
-                when (s) {
-                    "Ljava/lang/String;" -> initialStringParams[reg] = wordOff
-                    "Landroid/content/Intent;" -> initialIntentParams[reg] = wordOff
+                // Fast pre-check before building MethodContext / CFG
+                var hasTargetCall = false
+                for (instr in impl.instructions) {
+                    val ref = (instr as? ReferenceInstruction)?.reference as? MethodReference ?: continue
+                    if (round == 0) {
+                        if (isIntentGetExtra(ref) || isIntentHasExtra(ref) || isIntentPutExtra(ref) ||
+                            isBundleGet(ref) || isBundlePut(ref) || isBundleContainsKey(ref) ||
+                            isIntentCompatGet(ref) || isBundleCompatGet(ref)
+                        ) {
+                            hasTargetCall = true
+                            break
+                        }
+                    } else if (extraWrappers.isNotEmpty() &&
+                        methodSignatureKey(ref.definingClass, ref.name, ref.parameterTypes) in extraWrappers
+                    ) {
+                        hasTargetCall = true
+                        break
+                    }
                 }
-                wordOff += if (s == "J" || s == "D") 2 else 1
-            }
-            if (initialStringParams.isEmpty()) continue
+                if (!hasTargetCall) continue
 
-            val cfg = MethodCFG(instructions, impl.tryBlocks)
-            val cfgStringParams = cfg.computeParamRegisters(initialStringParams)
-            val cfgIntentParams by lazy(LazyThreadSafetyMode.NONE) {
-                if (initialIntentParams.isEmpty()) null else cfg.computeParamRegisters(initialIntentParams)
-            }
+                val firstReg = firstParamReg(method, impl)
+                if (firstReg < 0) continue
 
-            var bestSummary: ExtraWrapperSummary? = null
+                val isStatic = (method.accessFlags and 0x0008) != 0
+                val initialStringParams = mutableMapOf<Int, Int>()
+                val initialIntentParams = mutableMapOf<Int, Int>()
+                var wordOff = if (isStatic) 0 else 1
+                for (pt in method.parameterTypes) {
+                    val s = pt.toString()
+                    val reg = firstReg + wordOff
+                    when (s) {
+                        "Ljava/lang/String;" -> initialStringParams[reg] = wordOff
+                        "Landroid/content/Intent;" -> initialIntentParams[reg] = wordOff
+                    }
+                    wordOff += if (s == "J" || s == "D") 2 else 1
+                }
+                if (initialStringParams.isEmpty()) continue
 
-            for ((i, instr) in instructions.withIndex()) {
-                if (instr !is ReferenceInstruction) continue
-                val ref = instr.reference as? MethodReference ?: continue
+                val ctx = taintEngine.getMethodContext(method) ?: continue
+                val instructions = ctx.instructions
+                if (instructions.isEmpty()) continue
+                val feasible = ctx.feasibleFlow
+                val cfgStringParams = ctx.cfg.computeParamRegisters(initialStringParams)
+                val cfgIntentParams by lazy(LazyThreadSafetyMode.NONE) {
+                    if (initialIntentParams.isEmpty()) null else ctx.cfg.computeParamRegisters(initialIntentParams)
+                }
 
-                val keyReg = DexUtils.getArgReg(instr, 1) ?: continue
-                val keyWordOffset = cfgStringParams[i]?.get(keyReg) ?: continue
+                var bestSummary: ExtraWrapperSummary? = null
 
-                val candidate: ExtraWrapperSummary? = when {
-                    isIntentGetExtra(ref) -> ExtraWrapperSummary(
-                        keyParamWordOffset = keyWordOffset,
-                        inferredType = getExtraTypeMap[ref.name] ?: "Unknown",
-                        isWrite = false,
-                        isIntentApi = true
-                    )
-                    isIntentHasExtra(ref) -> ExtraWrapperSummary(
-                        keyParamWordOffset = keyWordOffset,
-                        inferredType = "Unknown",
-                        isWrite = false,
-                        isIntentApi = true
-                    )
-                    isIntentPutExtra(ref) -> {
-                        val recvReg = DexUtils.getArgReg(instr, 0)
+                for ((i, instr) in instructions.withIndex()) {
+                    if (!feasible.reachable[i]) continue
+                    if (instr !is ReferenceInstruction) continue
+                    val ref = instr.reference as? MethodReference ?: continue
+
+                    val candidate: ExtraWrapperSummary? = if (round == 0) {
+                        val keyReg = DexUtils.getArgReg(instr, 1) ?: continue
+                        val keyWordOffset = cfgStringParams[i]?.get(keyReg) ?: continue
+                        when {
+                            isIntentGetExtra(ref) -> ExtraWrapperSummary(
+                                keyParamWordOffset = keyWordOffset,
+                                inferredType = getExtraTypeMap[ref.name] ?: "Unknown",
+                                isWrite = false,
+                                isIntentApi = true
+                            )
+                            isIntentHasExtra(ref) -> ExtraWrapperSummary(
+                                keyParamWordOffset = keyWordOffset,
+                                inferredType = "Unknown",
+                                isWrite = false,
+                                isIntentApi = true
+                            )
+                            isIntentPutExtra(ref) -> {
+                                val recvReg = DexUtils.getArgReg(instr, 0)
+                                ExtraWrapperSummary(
+                                    keyParamWordOffset = keyWordOffset,
+                                    inferredType = inferPutExtraType(ref),
+                                    isWrite = true,
+                                    intentParamWordOffset = recvReg?.let { cfgIntentParams?.get(i)?.get(it) },
+                                    isIntentApi = true
+                                )
+                            }
+                            isBundleGet(ref) -> ExtraWrapperSummary(
+                                keyParamWordOffset = keyWordOffset,
+                                inferredType = inferTypeFromBundleMethodName(ref.name, "get"),
+                                isWrite = false
+                            )
+                            isBundlePut(ref) -> ExtraWrapperSummary(
+                                keyParamWordOffset = keyWordOffset,
+                                inferredType = inferTypeFromBundleMethodName(ref.name, "put"),
+                                isWrite = true
+                            )
+                            isBundleContainsKey(ref) -> ExtraWrapperSummary(
+                                keyParamWordOffset = keyWordOffset,
+                                inferredType = "Unknown",
+                                isWrite = false
+                            )
+                            isIntentCompatGet(ref) -> ExtraWrapperSummary(
+                                keyParamWordOffset = keyWordOffset,
+                                inferredType = INTENT_COMPAT_METHODS[ref.name] ?: "Unknown",
+                                isWrite = false,
+                                isIntentApi = true
+                            )
+                            isBundleCompatGet(ref) -> ExtraWrapperSummary(
+                                keyParamWordOffset = keyWordOffset,
+                                inferredType = BUNDLE_COMPAT_METHODS[ref.name] ?: "Unknown",
+                                isWrite = false
+                            )
+                            else -> null
+                        }
+                    } else {
+                        val inner = extraWrappers[methodSignatureKey(ref.definingClass, ref.name, ref.parameterTypes)]
+                            ?: continue
+                        val keyReg = DexUtils.getArgReg(instr, inner.keyParamWordOffset) ?: continue
+                        val keyWordOffset = cfgStringParams[i]?.get(keyReg) ?: continue
+                        val mappedIntentOff = inner.intentParamWordOffset?.let { off ->
+                            DexUtils.getArgReg(instr, off)?.let { cfgIntentParams?.get(i)?.get(it) }
+                        }
                         ExtraWrapperSummary(
                             keyParamWordOffset = keyWordOffset,
-                            inferredType = inferPutExtraType(ref),
-                            isWrite = true,
-                            intentParamWordOffset = recvReg?.let { cfgIntentParams?.get(i)?.get(it) },
-                            isIntentApi = true
+                            inferredType = inner.inferredType,
+                            isWrite = inner.isWrite,
+                            intentParamWordOffset = mappedIntentOff,
+                            isIntentApi = inner.isIntentApi
                         )
                     }
-                    isBundleGet(ref) -> ExtraWrapperSummary(
-                        keyParamWordOffset = keyWordOffset,
-                        inferredType = inferTypeFromBundleMethodName(ref.name, "get"),
-                        isWrite = false
-                    )
-                    isBundlePut(ref) -> ExtraWrapperSummary(
-                        keyParamWordOffset = keyWordOffset,
-                        inferredType = inferTypeFromBundleMethodName(ref.name, "put"),
-                        isWrite = true
-                    )
-                    isBundleContainsKey(ref) -> ExtraWrapperSummary(
-                        keyParamWordOffset = keyWordOffset,
-                        inferredType = "Unknown",
-                        isWrite = false
-                    )
-                    isIntentCompatGet(ref) -> ExtraWrapperSummary(
-                        keyParamWordOffset = keyWordOffset,
-                        inferredType = INTENT_COMPAT_METHODS[ref.name] ?: "Unknown",
-                        isWrite = false,
-                        isIntentApi = true
-                    )
-                    isBundleCompatGet(ref) -> ExtraWrapperSummary(
-                        keyParamWordOffset = keyWordOffset,
-                        inferredType = BUNDLE_COMPAT_METHODS[ref.name] ?: "Unknown",
-                        isWrite = false
-                    )
-                    else -> null
-                }
 
-                if (candidate != null) {
-                    // Prefer a concrete typed read/write over "Unknown" (e.g. hasExtra check followed by getStringExtra)
-                    if (bestSummary == null ||
-                        (bestSummary.inferredType == "Unknown" && candidate.inferredType != "Unknown")
-                    ) {
-                        bestSummary = candidate
+                    if (candidate != null) {
+                        // Prefer a concrete typed read/write over "Unknown" (e.g. hasExtra check followed by getStringExtra)
+                        if (bestSummary == null ||
+                            (bestSummary.inferredType == "Unknown" && candidate.inferredType != "Unknown")
+                        ) {
+                            bestSummary = candidate
+                        }
                     }
                 }
-            }
 
-            if (bestSummary != null) {
-                extraWrappers[methodSignatureKey(classDef.type, method.name, method.parameterTypes)] = bestSummary
+                if (bestSummary != null) {
+                    extraWrappers[sig] = bestSummary
+                    discoveredAny = true
+                }
             }
+            if (!discoveredAny) break
         }
     }
 
@@ -546,23 +579,38 @@ class IntentExtraExtractor(
     }
 
     private fun hasRelevantCalls(instructions: List<Instruction>): Boolean {
+        var hasReflectInvoke = false
+        var mentionsIntent = false
         for (instr in instructions) {
             if (instr !is ReferenceInstruction) continue
-            val ref = instr.reference as? MethodReference ?: continue
-            val cls = ref.definingClass
-            if (cls == "Landroid/content/Intent;" ||
-                cls in BUNDLE_CLASSES ||
-                cls == "Landroidx/core/content/IntentCompat;" ||
-                cls == "Landroidx/core/os/BundleCompat;" ||
-                cls == "Landroidx/lifecycle/SavedStateHandle;"
-            ) {
-                return true
+            when (val ref = instr.reference) {
+                is MethodReference -> {
+                    val cls = ref.definingClass
+                    if (cls == "Landroid/content/Intent;" ||
+                        cls in BUNDLE_CLASSES ||
+                        cls == "Landroidx/core/content/IntentCompat;" ||
+                        cls == "Landroidx/core/os/BundleCompat;" ||
+                        cls == "Landroidx/lifecycle/SavedStateHandle;"
+                    ) {
+                        return true
+                    }
+                    if (extraWrappers.isNotEmpty() &&
+                        methodSignatureKey(cls, ref.name, ref.parameterTypes) in extraWrappers
+                    ) {
+                        return true
+                    }
+                    if (cls == "Ljava/lang/reflect/Method;" && ref.name == "invoke") {
+                        hasReflectInvoke = true
+                    }
+                }
+                is TypeReference -> {
+                    if (ref.type == "Landroid/content/Intent;") mentionsIntent = true
+                }
+                is com.android.tools.smali.dexlib2.iface.reference.StringReference -> {
+                    if (ref.string == "android.content.Intent") mentionsIntent = true
+                }
             }
-            if (extraWrappers.isNotEmpty() &&
-                methodSignatureKey(cls, ref.name, ref.parameterTypes) in extraWrappers
-            ) {
-                return true
-            }
+            if (hasReflectInvoke && mentionsIntent) return true
         }
         return false
     }
@@ -574,10 +622,13 @@ class IntentExtraExtractor(
         instructions: List<Instruction>,
         ctx: MethodContext?
     ) {
-        val cfg = ctx?.cfg ?: MethodCFG(instructions, impl.tryBlocks)
-        val cfgStrings = ctx?.cfgStrings ?: cfg.computeStringRegisters()
-        val cfgInts by lazy(LazyThreadSafetyMode.NONE) { ctx?.cfgInts ?: cfg.computeIntRegisters() }
-        val cfgClasses by lazy(LazyThreadSafetyMode.NONE) { ctx?.cfgClasses ?: cfg.computeClassRegisters() }
+        val effectiveCtx = ctx ?: taintEngine.getMethodContext(method) ?: MethodContext(method, impl, taintEngine, instructions)
+        val cfg = effectiveCtx.cfg
+        val feasibleFlow = effectiveCtx.feasibleFlow
+        val cfgStrings = effectiveCtx.resolvedStrings
+        val cfgInts by lazy(LazyThreadSafetyMode.NONE) { effectiveCtx.cfgInts }
+        val cfgClasses by lazy(LazyThreadSafetyMode.NONE) { effectiveCtx.resolvedClasses }
+        val successors = feasibleFlow.feasibleSuccessors
 
         // Lazily compute CFG-scoped Intent target metadata only if method configures outgoing Intents
         val hasIntentTargetOps = instructions.any { ins ->
@@ -588,26 +639,27 @@ class IntentExtraExtractor(
                 (ref.definingClass == "Landroid/content/ComponentName;" && ref.name == "<init>")
         }
         val intentTargetsAt = if (hasIntentTargetOps) {
-            computeIntentTargets(instructions, cfg, cfgStrings, cfgClasses)
+            computeIntentTargets(instructions, cfg, cfgStrings, cfgClasses, feasibleFlow)
         } else {
             null
         }
 
         for ((i, instr) in instructions.withIndex()) {
+            if (!feasibleFlow.reachable[i]) continue
             if (instr !is ReferenceInstruction) continue
             val ref = instr.reference as? MethodReference ?: continue
 
             when {
-                isIntentGetExtra(ref) -> handleGetExtra(ref, instructions, i, classDef, method, cfgStrings, cfgInts, cfg.successors)
+                isIntentGetExtra(ref) -> handleGetExtra(ref, instructions, i, classDef, method, cfgStrings, cfgInts, feasibleFlow, successors)
                 isIntentHasExtra(ref) -> handleKeyPresenceCheck(instructions, i, classDef, method, cfgStrings, isIntentApiRead = true)
-                isIntentPutExtra(ref) -> handlePutExtra(ref, instructions, i, classDef, method, cfgStrings, cfgInts, intentTargetsAt)
-                isBundleGet(ref) -> handleBundleGet(ref, instructions, i, classDef, method, cfgStrings, cfgInts, cfg.successors)
-                isBundlePut(ref) -> handleBundlePut(ref, instructions, i, classDef, method, cfgStrings, cfgInts)
+                isIntentPutExtra(ref) -> handlePutExtra(ref, instructions, i, classDef, method, cfgStrings, cfgInts, feasibleFlow, intentTargetsAt)
+                isBundleGet(ref) -> handleBundleGet(ref, instructions, i, classDef, method, cfgStrings, cfgInts, feasibleFlow, successors)
+                isBundlePut(ref) -> handleBundlePut(ref, instructions, i, classDef, method, cfgStrings, cfgInts, feasibleFlow)
                 isBundleContainsKey(ref) -> handleKeyPresenceCheck(instructions, i, classDef, method, cfgStrings, isIntentApiRead = false)
                 isIntentCompatGet(ref) -> handleCompatGet(INTENT_COMPAT_METHODS[ref.name] ?: "Unknown", instructions, i, classDef, method, cfgStrings, isIntentApiRead = true)
                 isBundleCompatGet(ref) -> handleCompatGet(BUNDLE_COMPAT_METHODS[ref.name] ?: "Unknown", instructions, i, classDef, method, cfgStrings, isIntentApiRead = false)
-                isSavedStateHandleAccess(ref) -> handleSavedStateHandle(ref, instructions, i, classDef, method, cfgStrings, cfgInts, cfg.successors)
-                isGetAction(ref) -> handleGetAction(instructions, i, classDef, cfgStrings, cfg.successors)
+                isSavedStateHandleAccess(ref) -> handleSavedStateHandle(ref, instructions, i, classDef, method, cfgStrings, cfgInts, successors)
+                isGetAction(ref) -> handleGetAction(instructions, i, classDef, cfgStrings, successors)
                 isSetAction(ref) -> handleSetAction(instructions, i, cfgStrings)
                 isAddCategory(ref) -> handleAddCategory(instructions, i, cfgStrings)
                 isSetData(ref) -> handleSetData(instructions, i, cfg, cfgStrings)
@@ -615,7 +667,48 @@ class IntentExtraExtractor(
                 else -> {
                     val wrapper = extraWrappers[methodSignatureKey(ref.definingClass, ref.name, ref.parameterTypes)]
                     if (wrapper != null) {
-                        handleWrapperCall(wrapper, instructions, i, classDef, method, cfgStrings, cfgInts, cfg.successors, intentTargetsAt)
+                        handleWrapperCall(wrapper, instructions, i, classDef, method, cfgStrings, cfgInts, successors, intentTargetsAt)
+                    }
+                }
+            }
+        }
+
+        // Extract reflective Intent API calls resolved by ReflectionResolver
+        val reflectionInfo = effectiveCtx.reflectionInfo
+        if (reflectionInfo != null && reflectionInfo.invokeSites.isNotEmpty()) {
+            for ((idx, rSite) in reflectionInfo.invokeSites) {
+                if (!feasibleFlow.reachable[idx]) continue
+                if (rSite.ownerClass != "Landroid/content/Intent;") continue
+                val arg0Str = rSite.argSlots.getOrNull(0)?.let { slot ->
+                    slot.constStr ?: slot.srcReg?.let { cfgStrings[idx]?.get(it) }
+                }
+                when {
+                    rSite.methodName == "setAction" && arg0Str != null -> discoveredActions.add(arg0Str)
+                    rSite.methodName == "addCategory" && arg0Str != null -> discoveredCategories.add(arg0Str)
+                    rSite.methodName == "hasExtra" && arg0Str != null ->
+                        addResult(arg0Str, "Unknown", classDef, method, isIntentApiRead = true)
+                    rSite.methodName in getExtraTypeMap && arg0Str != null -> {
+                        val type = getExtraTypeMap[rSite.methodName] ?: "Unknown"
+                        addResult(arg0Str, type, classDef, method, isIntentApiRead = true)
+                    }
+                    rSite.methodName == "putExtra" && arg0Str != null -> {
+                        val valSlot = rSite.argSlots.getOrNull(1)
+                        val valStr = valSlot?.constStr ?: valSlot?.srcReg?.let { cfgStrings[idx]?.get(it) }
+                        val inferredType = when (rSite.paramTypes?.getOrNull(1)) {
+                            "Ljava/lang/String;" -> "String"
+                            "Ljava/lang/CharSequence;" -> "CharSequence"
+                            "I" -> "Int"
+                            "J" -> "Long"
+                            "Z" -> "Boolean"
+                            else -> if (valStr != null) "String" else "Unknown"
+                        }
+                        val targets = rSite.receiverReg?.let { intentTargetsAt?.get(idx)?.get(it) }.orEmpty()
+                        val vals = if (valStr != null) listOf(valStr) else emptyList()
+                        if (targets.isEmpty()) {
+                            addPutExtraResult(arg0Str, inferredType, classDef, method, vals, null)
+                        } else {
+                            for (t in targets) addPutExtraResult(arg0Str, inferredType, classDef, method, vals, t)
+                        }
                     }
                 }
             }
@@ -635,11 +728,13 @@ class IntentExtraExtractor(
         instructions: List<Instruction>,
         cfg: MethodCFG,
         cfgStrings: Array<Map<Int, String>?>,
-        cfgClasses: Array<Map<Int, String>?>
+        cfgClasses: Array<Map<Int, String>?>,
+        feasibleFlow: MethodCFG.FeasibleFlowResult = taintEngine.computeFeasibleFlow(instructions, cfg)
     ): Array<Map<Int, Set<IntentTargetInfo>>?> {
         val n = instructions.size
         val seedRegs = mutableSetOf<Int>()
-        for (instr in instructions) {
+        for ((i, instr) in instructions.withIndex()) {
+            if (!feasibleFlow.reachable[i]) continue
             when {
                 DexUtils.isMoveObject(instr.opcode) && instr is TwoRegisterInstruction -> {
                     seedRegs.add(instr.registerB)
@@ -658,7 +753,8 @@ class IntentExtraExtractor(
 
         val regObjectsAt = cfg.computeObjectIds(
             initialSeedRegs = seedRegs,
-            allocateUnknownCallResults = true
+            allocateUnknownCallResults = true,
+            feasibleFlow = feasibleFlow
         ) { _, prev, prevRef, pre ->
             if (prevRef.definingClass == "Landroid/content/Intent;" &&
                 prevRef.returnType == "Landroid/content/Intent;"
@@ -674,6 +770,7 @@ class IntentExtraExtractor(
 
         // Pass 1: Collect ComponentName targets and direct Intent target/action mutations
         for ((i, instr) in instructions.withIndex()) {
+            if (!feasibleFlow.reachable[i]) continue
             val pre = regObjectsAt[i] ?: continue
             val ref = (instr as? ReferenceInstruction)?.reference as? MethodReference ?: continue
             when {
@@ -720,8 +817,10 @@ class IntentExtraExtractor(
                                         for (id in intentIds) actionsByIntentId.getOrPut(id) { linkedSetOf() }.add(action)
                                     }
                                     if (uriReg != null) {
-                                        DexUtils.resolveUriString(instructions, cfg, cfgStrings, i, uriReg, staticUriFields)
-                                            ?.let { discoveredDataUris.add(it) }
+                                        DexUtils.resolveUriString(
+                                            instructions, cfg, cfgStrings, i, uriReg,
+                                            staticUriFields, taintEngine::resolveStaticStringField
+                                        )?.let { discoveredDataUris.add(it) }
                                     }
                                 }
                                 listOf("Landroid/content/Context;", "Ljava/lang/Class;") -> {
@@ -770,6 +869,7 @@ class IntentExtraExtractor(
         // Pass 2: Link Intent.setComponent(ComponentName) independently of instruction order
         if (cnTargetsById.isNotEmpty()) {
             for ((i, instr) in instructions.withIndex()) {
+                if (!feasibleFlow.reachable[i]) continue
                 val pre = regObjectsAt[i] ?: continue
                 val ref = (instr as? ReferenceInstruction)?.reference as? MethodReference ?: continue
                 if (ref.definingClass == "Landroid/content/Intent;" && ref.name == "setComponent") {
@@ -922,6 +1022,13 @@ class IntentExtraExtractor(
 
     // --- Handlers ---
 
+    private fun resolveIntValue(
+        callIndex: Int,
+        reg: Int,
+        feasibleFlow: MethodCFG.FeasibleFlowResult,
+        cfgInts: Array<Map<Int, Int>?>
+    ): Int? = feasibleFlow.intervals.getOrNull(callIndex)?.get(reg)?.constVal() ?: cfgInts[callIndex]?.get(reg)
+
     private fun handleGetExtra(
         ref: MethodReference,
         instructions: List<Instruction>,
@@ -930,6 +1037,7 @@ class IntentExtraExtractor(
         method: DexBackedMethod,
         cfgStrings: Array<Map<Int, String>?>,
         cfgInts: Array<Map<Int, Int>?>,
+        feasibleFlow: MethodCFG.FeasibleFlowResult,
         successors: Array<IntArray>
     ) {
         val type = getExtraTypeMap[ref.name] ?: "Unknown"
@@ -937,10 +1045,10 @@ class IntentExtraExtractor(
         val keyReg = DexUtils.getArgReg(instr, 1) ?: return
         val key = cfgStrings[callIndex]?.get(keyReg) ?: return
 
-        val defaultValue = extractDefaultValue(ref.name, callIndex, instr, cfgInts)
+        val defaultValue = extractDefaultValue(ref.name, callIndex, instr, feasibleFlow, cfgInts)
 
         val values = mutableListOf<String>()
-        val resultReg = ForwardValueScanner.getMoveResultRegister(instructions, callIndex)
+        val resultReg = getMoveResultRegister(instructions, callIndex)
 
         DexDebugLog.logFiltered(classDef.type, key,
             "[IntentExtra] ${ref.name}(\"$key\") type=$type default=$defaultValue at index=$callIndex " +
@@ -952,7 +1060,7 @@ class IntentExtraExtractor(
                 scanForwardStringExtra(instructions, callIndex, resultReg, cfgStrings, cfgInts, successors, values)
             } else if (ref.name in intResultTypes) {
                 values.addAll(ForwardValueScanner.scanIntValues(instructions, callIndex + 2, resultReg, successors, cfgInts))
-                values.addAll(ForwardValueScanner.resolveEnumValues(classIndex, instructions, callIndex + 2, resultReg, successors))
+                values.addAll(ForwardValueScanner.resolveEnumValues(taintEngine, instructions, callIndex + 2, resultReg, successors))
             }
         }
 
@@ -963,10 +1071,11 @@ class IntentExtraExtractor(
         methodName: String,
         callIndex: Int,
         instr: Instruction,
+        feasibleFlow: MethodCFG.FeasibleFlowResult,
         cfgInts: Array<Map<Int, Int>?>
     ): String? {
         val defaultReg = DexUtils.getArgReg(instr, 2) ?: return null
-        val intVal = cfgInts[callIndex]?.get(defaultReg) ?: return null
+        val intVal = resolveIntValue(callIndex, defaultReg, feasibleFlow, cfgInts) ?: return null
         return when (methodName) {
             "getIntExtra", "getShortExtra", "getByteExtra", "getCharExtra", "getLongExtra" -> intVal.toString()
             "getBooleanExtra" -> if (intVal == 0) "false" else "true"
@@ -982,6 +1091,7 @@ class IntentExtraExtractor(
         method: DexBackedMethod,
         cfgStrings: Array<Map<Int, String>?>,
         cfgInts: Array<Map<Int, Int>?>,
+        feasibleFlow: MethodCFG.FeasibleFlowResult,
         intentTargetsAt: Array<Map<Int, Set<IntentTargetInfo>>?>?
     ) {
         val type = inferPutExtraType(ref)
@@ -995,8 +1105,8 @@ class IntentExtraExtractor(
         val value = if (valReg != null) {
             when (type) {
                 "String", "CharSequence" -> regState[valReg]
-                "Int", "Short", "Byte" -> cfgInts[callIndex]?.get(valReg)?.toString()
-                "Boolean" -> cfgInts[callIndex]?.get(valReg)?.let { if (it == 0) "false" else "true" }
+                "Int", "Short", "Byte" -> resolveIntValue(callIndex, valReg, feasibleFlow, cfgInts)?.toString()
+                "Boolean" -> resolveIntValue(callIndex, valReg, feasibleFlow, cfgInts)?.let { if (it == 0) "false" else "true" }
                 else -> null
             }
         } else null
@@ -1020,6 +1130,7 @@ class IntentExtraExtractor(
         method: DexBackedMethod,
         cfgStrings: Array<Map<Int, String>?>,
         cfgInts: Array<Map<Int, Int>?>,
+        feasibleFlow: MethodCFG.FeasibleFlowResult,
         successors: Array<IntArray>
     ) {
         val type = inferTypeFromBundleMethodName(ref.name, "get")
@@ -1031,8 +1142,8 @@ class IntentExtraExtractor(
             val defReg = DexUtils.getArgReg(instr, 2)
             if (defReg != null) {
                 when (type) {
-                    "Int", "Short", "Byte", "Long" -> cfgInts[callIndex]?.get(defReg)?.toString()
-                    "Boolean" -> cfgInts[callIndex]?.get(defReg)?.let { if (it == 0) "false" else "true" }
+                    "Int", "Short", "Byte", "Long" -> resolveIntValue(callIndex, defReg, feasibleFlow, cfgInts)?.toString()
+                    "Boolean" -> resolveIntValue(callIndex, defReg, feasibleFlow, cfgInts)?.let { if (it == 0) "false" else "true" }
                     "String" -> cfgStrings[callIndex]?.get(defReg)
                     else -> null
                 }
@@ -1040,13 +1151,13 @@ class IntentExtraExtractor(
         } else null
 
         val values = mutableListOf<String>()
-        val resultReg = ForwardValueScanner.getMoveResultRegister(instructions, callIndex)
+        val resultReg = getMoveResultRegister(instructions, callIndex)
         if (resultReg != null) {
             if (type == "String" || type == "CharSequence") {
                 scanForwardStringExtra(instructions, callIndex, resultReg, cfgStrings, cfgInts, successors, values)
             } else if (type == "Int" || type == "Short" || type == "Byte") {
                 values.addAll(ForwardValueScanner.scanIntValues(instructions, callIndex + 2, resultReg, successors, cfgInts))
-                values.addAll(ForwardValueScanner.resolveEnumValues(classIndex, instructions, callIndex + 2, resultReg, successors))
+                values.addAll(ForwardValueScanner.resolveEnumValues(taintEngine, instructions, callIndex + 2, resultReg, successors))
             }
         }
 
@@ -1060,7 +1171,8 @@ class IntentExtraExtractor(
         classDef: DexBackedClassDef,
         method: DexBackedMethod,
         cfgStrings: Array<Map<Int, String>?>,
-        cfgInts: Array<Map<Int, Int>?>
+        cfgInts: Array<Map<Int, Int>?>,
+        feasibleFlow: MethodCFG.FeasibleFlowResult
     ) {
         val type = inferTypeFromBundleMethodName(ref.name, "put")
         val instr = instructions[callIndex]
@@ -1072,8 +1184,8 @@ class IntentExtraExtractor(
         val value = if (valReg != null) {
             when (type) {
                 "String", "CharSequence" -> regState[valReg]
-                "Int", "Short", "Byte" -> cfgInts[callIndex]?.get(valReg)?.toString()
-                "Boolean" -> cfgInts[callIndex]?.get(valReg)?.let { if (it == 0) "false" else "true" }
+                "Int", "Short", "Byte" -> resolveIntValue(callIndex, valReg, feasibleFlow, cfgInts)?.toString()
+                "Boolean" -> resolveIntValue(callIndex, valReg, feasibleFlow, cfgInts)?.let { if (it == 0) "false" else "true" }
                 else -> null
             }
         } else null
@@ -1108,7 +1220,7 @@ class IntentExtraExtractor(
         val keyReg = DexUtils.getArgReg(instructions[callIndex], 1) ?: return
         val key = cfgStrings[callIndex]?.get(keyReg) ?: return
         val values = mutableListOf<String>()
-        val resultReg = ForwardValueScanner.getMoveResultRegister(instructions, callIndex)
+        val resultReg = getMoveResultRegister(instructions, callIndex)
         if (ref.name == "get" && resultReg != null) {
             scanForwardStringExtra(instructions, callIndex, resultReg, cfgStrings, cfgInts, successors, values)
         }
@@ -1158,13 +1270,13 @@ class IntentExtraExtractor(
         }
 
         val values = mutableListOf<String>()
-        val resultReg = ForwardValueScanner.getMoveResultRegister(instructions, callIndex)
+        val resultReg = getMoveResultRegister(instructions, callIndex)
         if (resultReg != null) {
             if (wrapper.inferredType == "String" || wrapper.inferredType == "CharSequence") {
                 scanForwardStringExtra(instructions, callIndex, resultReg, cfgStrings, cfgInts, successors, values)
             } else if (wrapper.inferredType == "Int" || wrapper.inferredType == "Short" || wrapper.inferredType == "Byte") {
                 values.addAll(ForwardValueScanner.scanIntValues(instructions, callIndex + 2, resultReg, successors, cfgInts))
-                values.addAll(ForwardValueScanner.resolveEnumValues(classIndex, instructions, callIndex + 2, resultReg, successors))
+                values.addAll(ForwardValueScanner.resolveEnumValues(taintEngine, instructions, callIndex + 2, resultReg, successors))
             }
         }
         addResult(key, wrapper.inferredType, classDef, method, values, isIntentApiRead = wrapper.isIntentApi)
@@ -1177,7 +1289,7 @@ class IntentExtraExtractor(
         cfgStrings: Array<Map<Int, String>?>,
         successors: Array<IntArray>
     ) {
-        val resultReg = ForwardValueScanner.getMoveResultRegister(instructions, callIndex) ?: return
+        val resultReg = getMoveResultRegister(instructions, callIndex) ?: return
         val scan = ForwardValueScanner.scanStringValues(instructions, callIndex + 2, resultReg, cfgStrings, successors)
         val actions = scan.values.filter { act ->
             act.length in 3..200 && act.none { it.isWhitespace() }
@@ -1210,8 +1322,10 @@ class IntentExtraExtractor(
         cfgStrings: Array<Map<Int, String>?>
     ) {
         val uriReg = DexUtils.getArgReg(instructions[callIndex], 1) ?: return
-        DexUtils.resolveUriString(instructions, cfg, cfgStrings, callIndex, uriReg, staticUriFields)
-            ?.let { discoveredDataUris.add(it) }
+        DexUtils.resolveUriString(
+            instructions, cfg, cfgStrings, callIndex, uriReg,
+            staticUriFields, taintEngine::resolveStaticStringField
+        )?.let { discoveredDataUris.add(it) }
     }
 
     private fun handleSetDataAndType(
@@ -1223,7 +1337,10 @@ class IntentExtraExtractor(
         val instr = instructions[callIndex]
         val uriReg = DexUtils.getArgReg(instr, 1) ?: return
         val mimeTypeReg = DexUtils.getArgReg(instr, 2)
-        val uriString = DexUtils.resolveUriString(instructions, cfg, cfgStrings, callIndex, uriReg, staticUriFields)
+        val uriString = DexUtils.resolveUriString(
+            instructions, cfg, cfgStrings, callIndex, uriReg,
+            staticUriFields, taintEngine::resolveStaticStringField
+        )
         val mimeType = mimeTypeReg?.let { cfgStrings[callIndex]?.get(it) }
         if (uriString != null) {
             discoveredDataUris.add(uriString)
@@ -1248,12 +1365,12 @@ class IntentExtraExtractor(
         values.addAll(scan.values)
         if (scan.detectedType == "int" && scan.convertedResultReg != null && scan.convertedResultIndex != null) {
             values.addAll(ForwardValueScanner.scanIntValues(instructions, scan.convertedResultIndex, scan.convertedResultReg, successors, cfgInts))
-            values.addAll(ForwardValueScanner.resolveEnumValues(classIndex, instructions, scan.convertedResultIndex, scan.convertedResultReg, successors))
+            values.addAll(ForwardValueScanner.resolveEnumValues(taintEngine, instructions, scan.convertedResultIndex, scan.convertedResultReg, successors))
         }
         if (values.isEmpty()) {
             values.addAll(
                 ForwardValueScanner.resolveStringEnumValues(
-                    classIndex, instructions, callIndex + 2, resultReg, cfgStrings, successors
+                    taintEngine, instructions, callIndex + 2, resultReg, successors
                 )
             )
         }
@@ -1411,14 +1528,4 @@ class IntentExtraExtractor(
             )
         )
     }
-
-    private fun methodSignatureKey(cls: String, name: String, paramTypes: List<CharSequence>): String =
-        "$cls->$name(${paramTypes.joinToString("")})"
-
-    private fun smaliToJava(smali: String): String =
-        smali.removePrefix("L").removeSuffix(";").replace('/', '.')
-
-    private fun javaToSmali(javaName: String): String =
-        if (javaName.startsWith("L") && javaName.endsWith(";")) javaName
-        else "L${javaName.replace('.', '/')};"
 }

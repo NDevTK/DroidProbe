@@ -12,11 +12,16 @@ import com.android.tools.smali.dexlib2.iface.reference.FieldReference
 import com.android.tools.smali.dexlib2.iface.reference.MethodReference
 import com.android.tools.smali.dexlib2.iface.reference.StringReference
 import com.android.tools.smali.dexlib2.iface.reference.TypeReference
+import com.droidprobe.app.analysis.dex.DexUtils.getMoveResultRegister
+import com.droidprobe.app.analysis.dex.DexUtils.hasAnyRegIn
+import com.droidprobe.app.analysis.dex.DexUtils.isIgetOpcode
+import com.droidprobe.app.analysis.dex.DexUtils.isIputOpcode
+import com.droidprobe.app.analysis.dex.DexUtils.isSgetOpcode
+import com.droidprobe.app.analysis.dex.DexUtils.isSputOpcode
+import com.droidprobe.app.analysis.dex.DexUtils.shortClassName
 import com.droidprobe.app.analysis.dex.InterproceduralTaintEngine.Companion.INTENT_DATA_SOURCES
 import com.droidprobe.app.analysis.dex.InterproceduralTaintEngine.Companion.LOG_METHODS
 import com.droidprobe.app.analysis.dex.InterproceduralTaintEngine.Companion.URI_INCOMING_SOURCES
-import com.droidprobe.app.analysis.dex.InterproceduralTaintEngine.Companion.getMoveResultAnyRegister
-import com.droidprobe.app.analysis.dex.InterproceduralTaintEngine.Companion.hasAnyRegIn
 import com.droidprobe.app.analysis.dex.InterproceduralTaintEngine.Companion.isExternalStorageApi
 import com.droidprobe.app.analysis.dex.InterproceduralTaintEngine.Companion.isExternalStoragePathLiteral
 import com.droidprobe.app.analysis.dex.InterproceduralTaintEngine.Companion.isFrameworkSensitiveSourceCall
@@ -26,7 +31,6 @@ import com.droidprobe.app.analysis.dex.InterproceduralTaintEngine.Companion.isSm
 import com.droidprobe.app.analysis.dex.InterproceduralTaintEngine.Companion.isStreamWriteCall
 import com.droidprobe.app.analysis.dex.InterproceduralTaintEngine.Companion.isStrictlySensitiveDirectLeakSource
 import com.droidprobe.app.analysis.dex.InterproceduralTaintEngine.Companion.isStringEqualsCall
-import com.droidprobe.app.analysis.dex.InterproceduralTaintEngine.Companion.shortClass
 import com.droidprobe.app.analysis.dex.InterproceduralTaintEngine.SensitivityTier
 import com.droidprobe.app.analysis.dex.InterproceduralTaintEngine.TaintConfig
 
@@ -361,13 +365,13 @@ class DeepBytecodeSecurityAnalyzer(
                     }
                     is FieldReference -> {
                         if (!DexUtils.isFrameworkClass(ref.definingClass)) {
-                            if (InterproceduralTaintEngine.isIgetOpcode(op) || InterproceduralTaintEngine.isSgetOpcode(op)) {
+                            if (isIgetOpcode(op) || isSgetOpcode(op)) {
                                 val fKey = engine.canonicalFieldKey(ref.definingClass, ref.name)
                                 (directAppFieldReads ?: linkedSetOf<String>().also { directAppFieldReads = it }).add(fKey)
                                 if (fKey in engine.passwordViewFields) {
                                     hasPasswordViewTouch = true
                                 }
-                            } else if (InterproceduralTaintEngine.isIputOpcode(op) || InterproceduralTaintEngine.isSputOpcode(op)) {
+                            } else if (isIputOpcode(op) || isSputOpcode(op)) {
                                 hasAppFieldWrite = true
                                 if (engine.canonicalFieldKey(ref.definingClass, ref.name) in engine.passwordViewFields) {
                                     hasPasswordViewTouch = true
@@ -379,33 +383,29 @@ class DeepBytecodeSecurityAnalyzer(
             }
 
             // Lightweight O(1) indexing for demand-driven cross-method field propagation (resolved in finalizeAndGetResults)
-            val cfg by lazy(LazyThreadSafetyMode.NONE) { ctx?.cfg ?: MethodCFG(instructions, impl.tryBlocks) }
-            val cfgInts by lazy(LazyThreadSafetyMode.NONE) { ctx?.cfgInts ?: cfg.computeIntRegisters() }
-            val cfgStrings by lazy(LazyThreadSafetyMode.NONE) { ctx?.cfgStrings ?: cfg.computeStringRegisters() }
+            val effectiveCtx = ctx ?: MethodContext(method, impl, engine, instructions)
+            val cfg by lazy(LazyThreadSafetyMode.NONE) { effectiveCtx.cfg }
+            val cfgInts by lazy(LazyThreadSafetyMode.NONE) { effectiveCtx.cfgInts }
+            val cfgStrings by lazy(LazyThreadSafetyMode.NONE) { effectiveCtx.cfgStrings }
 
             val canWriteFieldChannel = hasAppFieldWrite || hasAppHelperCall || hasViewPropOp || isSavedStateWriter
             val isZeroArgGetter = method.parameterTypes.isEmpty() && method.returnType != "V" && method.name != "<init>"
             if ((canWriteFieldChannel || isZeroArgGetter) && directAppFieldReads != null) {
-                val discInfo = if ((method.accessFlags and 0x0008) == 0 && method.name != "<init>") {
-                    engine.getDiscriminantField(classType)
-                } else null
-                if (discInfo != null && directAppFieldReads!!.any { it.startsWith("$classType->") }) {
-                    val thisReg = engine.parameterWordToReg(method, impl)[0]
-                    if (thisReg != null) {
-                        val thisAliases = cfg.computeRegisterMoveAliases(thisReg)
-                        val thisTagAt = cfg.computeThisTagAtInstructions(
-                            thisReg, discInfo.definingClass, discInfo.fieldName, cfgInts, discInfo.knownTags
-                        )
+                if (directAppFieldReads!!.any { it.startsWith("$classType->") }) {
+                    val discCtx = effectiveCtx.thisDiscriminant
+                    if (discCtx != null) {
+                        val thisAliases = discCtx.thisAliases
+                        val thisTagAt = discCtx.thisTagAtInstr
                         val refined = linkedSetOf<String>()
                         for ((i, ins) in instructions.withIndex()) {
                             val op = ins.opcode
-                            if ((InterproceduralTaintEngine.isIgetOpcode(op) || InterproceduralTaintEngine.isSgetOpcode(op)) &&
+                            if ((isIgetOpcode(op) || isSgetOpcode(op)) &&
                                 ins is ReferenceInstruction
                             ) {
                                 val fRef = ins.reference as? FieldReference ?: continue
                                 if (DexUtils.isFrameworkClass(fRef.definingClass)) continue
                                 var fKey = engine.canonicalFieldKey(fRef.definingClass, fRef.name)
-                                if (InterproceduralTaintEngine.isIgetOpcode(op) && ins is TwoRegisterInstruction &&
+                                if (isIgetOpcode(op) && ins is TwoRegisterInstruction &&
                                     fRef.definingClass == classType && thisAliases[i]?.contains(ins.registerB) == true
                                 ) {
                                     val tag = thisTagAt[i]
@@ -513,10 +513,7 @@ class DeepBytecodeSecurityAnalyzer(
                     classType = classType,
                     method = method,
                     impl = impl,
-                    instructions = instructions,
-                    cfg = cfg,
-                    cfgStrings = cfgStrings,
-                    cfgInts = cfgInts,
+                    ctx = effectiveCtx,
                     isAsyncDoInBackground = isAsyncDoInBackground,
                     isSavedStateWriter = isSavedStateWriter,
                     isSavedStateReader = isSavedStateReader,
@@ -578,7 +575,7 @@ class DeepBytecodeSecurityAnalyzer(
             for (sink in sinks) {
                 addPattern(
                     category = "TAINTED_PREF_NETWORK_URL",
-                    detail = "Incoming Intent/Uri data stored in SharedPreferences[\"$prefKey\"] (${shortClass(src.sourceClass)}) flows into ${sink.sinkApi}",
+                    detail = "Incoming Intent/Uri data stored in SharedPreferences[\"$prefKey\"] (${shortClassName(src.sourceClass)}) flows into ${sink.sinkApi}",
                     sourceClass = src.sourceClass,
                     sourceMethod = src.sourceMethod
                 )
@@ -907,7 +904,7 @@ class DeepBytecodeSecurityAnalyzer(
 
             // If CONTEXT_IGNORE_SECURITY isn't set, prove the returned Context actually reaches ClassLoader
             if (!ignoresSecurity) {
-                val ctxReg = getMoveResultAnyRegister(instructions, i) ?: continue
+                val ctxReg = getMoveResultRegister(instructions, i) ?: continue
                 var ctxReachesClassLoader = false
                 if (i + 2 < instructions.size) {
                     engine.propagateTaint(
@@ -1067,7 +1064,7 @@ class DeepBytecodeSecurityAnalyzer(
                         (ref.definingClass == "Landroid/content/Intent;" && ref.name in INTENT_DATA_SOURCES) ||
                         (ref.definingClass == "Landroid/net/Uri;" && ref.name in URI_INCOMING_SOURCES)
                     if (isUntrustedPathSource) {
-                        val res = getMoveResultAnyRegister(instructions, i) ?: continue
+                        val res = getMoveResultRegister(instructions, i) ?: continue
                         if (i + 2 < instructions.size) seeds.add((i + 2) to res)
                     }
                 }
@@ -1092,7 +1089,7 @@ class DeepBytecodeSecurityAnalyzer(
                             val lit = cfgStrings[idx]?.get(dexPathReg)?.let { " (\"$it\")" } ?: ""
                             addPattern(
                                 category = "EXTERNAL_DEX_LOAD",
-                                detail = "${shortClass(dc)} loads executable code from world-writable external storage or untrusted path$lit",
+                                detail = "${shortClassName(dc)} loads executable code from world-writable external storage or untrusted path$lit",
                                 sourceClass = classType,
                                 sourceMethod = methodName
                             )
@@ -1166,7 +1163,7 @@ class DeepBytecodeSecurityAnalyzer(
                     DexUtils.getArgReg(ins, 0)?.let { extrasBundleRegs[i]?.contains(it) } == true) ||
                 (dc == "Landroid/content/ClipData\$Item;" && mn == "getUri")
             if (isIncomingUriCall) {
-                val res = getMoveResultAnyRegister(instructions, i) ?: continue
+                val res = getMoveResultRegister(instructions, i) ?: continue
                 if (i + 2 < instructions.size) incomingUriSeeds.add((i + 2) to res)
             }
         }
@@ -1223,7 +1220,7 @@ class DeepBytecodeSecurityAnalyzer(
                             val uriWord = engine.summarizeExternalCopyHelper(ref)
                             if (uriWord != null && DexUtils.getArgReg(ins, uriWord)?.let { it in pre } == true) {
                                 deferredExternalCopies.add(
-                                    DeferredExternalCopy(classType, method.name, "${shortClass(dc)}.$mn()")
+                                    DeferredExternalCopy(classType, method.name, "${shortClassName(dc)}.$mn()")
                                 )
                                 return@TaintConfig true
                             }
@@ -1251,7 +1248,7 @@ class DeepBytecodeSecurityAnalyzer(
                     DexUtils.getArgReg(ins, 0)?.let { incomingUriAt[i]?.contains(it) } == true)
 
             if (directSource) {
-                val res = getMoveResultAnyRegister(instructions, i) ?: continue
+                val res = getMoveResultRegister(instructions, i) ?: continue
                 if (i + 2 < instructions.size) pathSeeds.add((i + 2) to res)
                 continue
             }
@@ -1265,7 +1262,7 @@ class DeepBytecodeSecurityAnalyzer(
                     incomingUriAt[i]?.contains(argReg) == true ||
                     extrasBundleRegs[i]?.contains(argReg) == true
                 if (argTainted) {
-                    val res = getMoveResultAnyRegister(instructions, i) ?: continue
+                    val res = getMoveResultRegister(instructions, i) ?: continue
                     if (i + 2 < instructions.size) pathSeeds.add((i + 2) to res)
                 }
             }
@@ -1303,7 +1300,7 @@ class DeepBytecodeSecurityAnalyzer(
                         if (sinkSummary != null && DexUtils.getArgReg(ins, sinkSummary.first)?.let { it in pre } == true) {
                             addPattern(
                                 category = "ARBITRARY_FILE_WRITE",
-                                detail = "Incoming Intent/Uri data flows unsanitized via ${shortClass(dc)}.$mn() into ${sinkSummary.second}",
+                                detail = "Incoming Intent/Uri data flows unsanitized via ${shortClassName(dc)}.$mn() into ${sinkSummary.second}",
                                 sourceClass = classType,
                                 sourceMethod = method.name
                             )
@@ -1394,7 +1391,7 @@ class DeepBytecodeSecurityAnalyzer(
             if (ref.definingClass == "Ljava/lang/Class;" && ref.name == "forName") {
                 val clsNameReg = DexUtils.getArgReg(ins, 0) ?: continue
                 if (parcelStrings[i]?.contains(clsNameReg) == true) {
-                    val resReg = getMoveResultAnyRegister(instructions, i) ?: continue
+                    val resReg = getMoveResultRegister(instructions, i) ?: continue
                     if (i + 2 < instructions.size) classSeeds.add((i + 2) to resReg)
                 }
             }
@@ -1418,7 +1415,7 @@ class DeepBytecodeSecurityAnalyzer(
             if (dangerousUse) {
                 addPattern(
                     category = "UNSAFE_DESERIALIZATION",
-                    detail = "Parcel.readString() -> Class.forName() flows into ${shortClass(dc)}.$mn() during Parcelable deserialization",
+                    detail = "Parcel.readString() -> Class.forName() flows into ${shortClassName(dc)}.$mn() during Parcelable deserialization",
                     sourceClass = classType,
                     sourceMethod = methodName
                 )
@@ -1439,7 +1436,7 @@ class DeepBytecodeSecurityAnalyzer(
             if (ref.definingClass == "Ljava/io/ObjectInputStream;" &&
                 (ref.name == "readUTF" || ref.name == "readObject" || ref.name == "readLine")
             ) {
-                val res = getMoveResultAnyRegister(instructions, i) ?: continue
+                val res = getMoveResultRegister(instructions, i) ?: continue
                 if (i + 2 < instructions.size) seeds.add((i + 2) to res)
             }
         }
@@ -1462,7 +1459,7 @@ class DeepBytecodeSecurityAnalyzer(
                     ) {
                         addPattern(
                             category = "UNSAFE_DESERIALIZATION",
-                            detail = "Serializable.readObject() passes deserialized data into ${shortClass(dc)}.$mn()",
+                            detail = "Serializable.readObject() passes deserialized data into ${shortClassName(dc)}.$mn()",
                             sourceClass = classType,
                             sourceMethod = methodName
                         )
@@ -1473,7 +1470,7 @@ class DeepBytecodeSecurityAnalyzer(
                         if (sink != null && DexUtils.getArgReg(ins, sink.first)?.let { it in pre } == true) {
                             addPattern(
                                 category = "UNSAFE_DESERIALIZATION",
-                                detail = "Serializable.readObject() passes deserialized data via ${shortClass(dc)}.$mn() into ${sink.second}",
+                                detail = "Serializable.readObject() passes deserialized data via ${shortClassName(dc)}.$mn() into ${sink.second}",
                                 sourceClass = classType,
                                 sourceMethod = methodName
                             )
@@ -1536,7 +1533,7 @@ class DeepBytecodeSecurityAnalyzer(
                     if (ref.definingClass == classDef.type && sig in nativeMethods && hasAnyRegIn(ins, pre, 0)) {
                         addPattern(
                             category = "UNSAFE_DESERIALIZATION",
-                            detail = "Serializable class ${shortClass(classDef.type)} passes non-transient long field in finalize() to native ${ref.name}()",
+                            detail = "Serializable class ${shortClassName(classDef.type)} passes non-transient long field in finalize() to native ${ref.name}()",
                             sourceClass = classDef.type,
                             sourceMethod = "finalize"
                         )
@@ -1586,11 +1583,11 @@ class DeepBytecodeSecurityAnalyzer(
             if (!DexUtils.isFrameworkClass(ref.definingClass) && ref.returnType.contains("Map;")) {
                 val pairs = engine.summarizeConstantStringMap(ref)
                 if (pairs.isNotEmpty()) {
-                    val res = getMoveResultAnyRegister(instructions, i) ?: continue
+                    val res = getMoveResultRegister(instructions, i) ?: continue
                     if (i + 2 < instructions.size) {
                         mapSeeds.add((i + 2) to res)
                         if (sampleHelper == null) {
-                            sampleHelper = "${shortClass(ref.definingClass)}.${ref.name}()" to pairs.first().first
+                            sampleHelper = "${shortClassName(ref.definingClass)}.${ref.name}()" to pairs.first().first
                         }
                     }
                 }
@@ -1609,7 +1606,7 @@ class DeepBytecodeSecurityAnalyzer(
                 DexUtils.getArgReg(ins, 0)?.let { mapAt[i]?.contains(it) } == true
             ) {
                 val keyArg = DexUtils.getArgReg(ins, 1) ?: continue
-                val res = getMoveResultAnyRegister(instructions, i) ?: continue
+                val res = getMoveResultRegister(instructions, i) ?: continue
                 if (i + 2 >= instructions.size) continue
                 for ((pReg, pAt) in paramTaints) {
                     if (pAt[i]?.contains(keyArg) == true) {
@@ -1660,7 +1657,7 @@ class DeepBytecodeSecurityAnalyzer(
         for ((i, ins) in instructions.withIndex()) {
             val ref = (ins as? ReferenceInstruction)?.reference as? MethodReference ?: continue
             if (ref.definingClass == "Landroid/net/Uri;" && ref.name in URI_INCOMING_SOURCES) {
-                val res = getMoveResultAnyRegister(instructions, i) ?: continue
+                val res = getMoveResultRegister(instructions, i) ?: continue
                 if (i + 2 < instructions.size) seeds.add((i + 2) to res)
             }
         }
@@ -1690,7 +1687,7 @@ class DeepBytecodeSecurityAnalyzer(
                     if (sqlArgWord != null && DexUtils.getArgReg(ins, sqlArgWord)?.let { it in pre } == true) {
                         addPattern(
                             category = "CONTENT_PROVIDER_SQL_INJECTION",
-                            detail = "Untrusted ContentProvider Uri segment concatenated into ${shortClass(dc)}.$mn() SQL clause",
+                            detail = "Untrusted ContentProvider Uri segment concatenated into ${shortClassName(dc)}.$mn() SQL clause",
                             sourceClass = classType,
                             sourceMethod = methodName
                         )
@@ -1717,7 +1714,7 @@ class DeepBytecodeSecurityAnalyzer(
             if ((ref.definingClass == "Landroid/net/Uri;" && ref.name in URI_INCOMING_SOURCES) ||
                 (ref.definingClass == "Landroid/content/Intent;" && ref.name in INTENT_DATA_SOURCES)
             ) {
-                val res = getMoveResultAnyRegister(instructions, i) ?: continue
+                val res = getMoveResultRegister(instructions, i) ?: continue
                 if (i + 2 < instructions.size) seeds.add((i + 2) to res)
             }
         }
@@ -1776,12 +1773,12 @@ class DeepBytecodeSecurityAnalyzer(
                 val prefKey = DexUtils.resolveStringOrStaticField(
                     instructions, cfg, cfgStrings, i, keyReg, engine::resolveStaticStringField
                 ) ?: continue
-                val res = getMoveResultAnyRegister(instructions, i) ?: continue
+                val res = getMoveResultRegister(instructions, i) ?: continue
                 if (i + 2 < instructions.size) seedsByKey.getOrPut(prefKey) { mutableListOf() }.add((i + 2) to res)
             } else if (!DexUtils.isFrameworkClass(ref.definingClass) && ref.returnType == "Ljava/lang/String;") {
                 val keys = engine.summarizePrefGetter(ref)
                 if (keys.isNotEmpty()) {
-                    val res = getMoveResultAnyRegister(instructions, i) ?: continue
+                    val res = getMoveResultRegister(instructions, i) ?: continue
                     if (i + 2 < instructions.size) {
                         for (k in keys) seedsByKey.getOrPut(k) { mutableListOf() }.add((i + 2) to res)
                     }
@@ -1807,7 +1804,7 @@ class DeepBytecodeSecurityAnalyzer(
                             for (w in urlParamWords) {
                                 if (DexUtils.getArgReg(ins, w)?.let { it in pre } == true) {
                                     prefNetworkUrlReads.getOrPut(prefKey) { mutableListOf() }
-                                        .add(PrefUrlSink(classType, methodName, "${shortClass(dc)}.$mn(@Url)"))
+                                        .add(PrefUrlSink(classType, methodName, "${shortClassName(dc)}.$mn(@Url)"))
                                 }
                             }
                         } else if ((dc == "Lokhttp3/Request\$Builder;" && mn == "url") ||
@@ -1816,7 +1813,7 @@ class DeepBytecodeSecurityAnalyzer(
                         ) {
                             if (DexUtils.getArgReg(ins, 1)?.let { it in pre } == true) {
                                 prefNetworkUrlReads.getOrPut(prefKey) { mutableListOf() }
-                                    .add(PrefUrlSink(classType, methodName, "${shortClass(dc)}.$mn()"))
+                                    .add(PrefUrlSink(classType, methodName, "${shortClassName(dc)}.$mn()"))
                             }
                         }
                         false
@@ -2000,7 +1997,7 @@ class DeepBytecodeSecurityAnalyzer(
         for ((i, ins) in instructions.withIndex()) {
             val op = ins.opcode
             when {
-                (InterproceduralTaintEngine.isIgetOpcode(op) || InterproceduralTaintEngine.isSgetOpcode(op)) &&
+                (isIgetOpcode(op) || isSgetOpcode(op)) &&
                     ins is OneRegisterInstruction && ins is ReferenceInstruction -> {
                     val fRef = ins.reference as? FieldReference ?: continue
                     if (!DexUtils.isFrameworkClass(fRef.definingClass) &&
@@ -2015,7 +2012,7 @@ class DeepBytecodeSecurityAnalyzer(
                         mRef.parameterTypes.isEmpty() && mRef.name != "<init>"
                     ) {
                         if (baseFieldKey in engine.summarizeFieldGetter(mRef)) {
-                            val res = getMoveResultAnyRegister(instructions, i) ?: continue
+                            val res = getMoveResultRegister(instructions, i) ?: continue
                             if (i + 2 < instructions.size) {
                                 rawGetterSeeds.add((i + 2) to res)
                             }
@@ -2026,6 +2023,7 @@ class DeepBytecodeSecurityAnalyzer(
         }
         if (rawDirectReadIndices.isEmpty() && rawGetterSeeds.isEmpty()) return
 
+        val mCtx = engine.getMethodContext(method)
         val discInfo = if (requiredTag != null && baseFieldKey.startsWith("$classType->") &&
             (method.accessFlags and 0x0008) == 0 && method.name != "<init>"
         ) {
@@ -2035,14 +2033,18 @@ class DeepBytecodeSecurityAnalyzer(
         val flowCacheKey = if (discInfo != null && requiredTag != null) "$fullMethodKey#$requiredTag" else fullMethodKey
 
         val (cfg, feasibleFlow) = methodFlowCache.getOrPut(flowCacheKey) {
-            val c = MethodCFG(instructions, impl.tryBlocks)
+            val c = mCtx?.cfg ?: MethodCFG(instructions, impl.tryBlocks)
             val override = if (discInfo != null && requiredTag != null) discInfo.fieldKey to requiredTag else null
-            c to engine.computeFeasibleFlow(
-                instructions = instructions,
-                cfg = c,
-                thisReg = thisRegForTag,
-                thisTagFieldOverride = override
-            )
+            if (override == null && mCtx != null) {
+                c to mCtx.feasibleFlow
+            } else {
+                c to engine.computeFeasibleFlow(
+                    instructions = instructions,
+                    cfg = c,
+                    thisReg = thisRegForTag,
+                    thisTagFieldOverride = override
+                )
+            }
         }
         val methodKey = MethodContext.keyFor(method)
         val seeds = mutableListOf<Pair<Int, Int>>()
@@ -2060,7 +2062,7 @@ class DeepBytecodeSecurityAnalyzer(
         }
         if (seeds.isEmpty()) return
 
-        val cfgStrings = cfg.computeStringRegisters()
+        val cfgStrings = mCtx?.resolvedStrings ?: cfg.computeStringRegisters(feasibleFlow)
         val savedStateBundleRegs by lazy(LazyThreadSafetyMode.NONE) {
             if (!entry.isSavedStateWriter) null
             else engine.parameterWordToReg(method, impl)[1]?.let {
@@ -2150,10 +2152,7 @@ class DeepBytecodeSecurityAnalyzer(
         classType: String,
         method: DexBackedMethod,
         impl: MethodImplementation,
-        instructions: List<Instruction>,
-        cfg: MethodCFG,
-        cfgStrings: Array<Map<Int, String>?>,
-        cfgInts: Array<Map<Int, Int>?>,
+        ctx: MethodContext,
         isAsyncDoInBackground: Boolean = false,
         isSavedStateWriter: Boolean = false,
         isSavedStateReader: Boolean = false,
@@ -2161,33 +2160,23 @@ class DeepBytecodeSecurityAnalyzer(
         hasPrefChangeReg: Boolean = false,
         hasNetworkLeakOp: Boolean = false
     ) {
+        val instructions = ctx.instructions
+        val cfg = ctx.cfg
+        val cfgStrings = ctx.cfgStrings
+        val cfgInts = ctx.cfgInts
         val methodName = method.name
         val methodKey = MethodContext.keyFor(method)
         val isSingleShot by lazy(LazyThreadSafetyMode.NONE) { engine.isSingleShotInstanceMethod(classType, method) }
-        val feasibleFlow by lazy(LazyThreadSafetyMode.NONE) { engine.computeFeasibleFlow(instructions, cfg) }
-        val discInfo by lazy(LazyThreadSafetyMode.NONE) {
-            if ((method.accessFlags and 0x0008) == 0 && methodName != "<init>") {
-                engine.getDiscriminantField(classType)
-            } else null
-        }
-        val thisAliases by lazy(LazyThreadSafetyMode.NONE) {
-            if (discInfo == null) null
-            else engine.parameterWordToReg(method, impl)[0]?.let { cfg.computeRegisterMoveAliases(it) }
-        }
-        val thisTagAtInstr by lazy(LazyThreadSafetyMode.NONE) {
-            val d = discInfo ?: return@lazy null
-            val thisReg = engine.parameterWordToReg(method, impl)[0] ?: return@lazy null
-            cfg.computeThisTagAtInstructions(thisReg, d.definingClass, d.fieldName, cfgInts, d.knownTags)
-        }
-        val hasReflectionInstrs = engine.reflectionResolver.containsReflection(instructions)
-        val reflectionInfo = if (hasReflectionInstrs) {
-            engine.reflectionResolver.analyze(classType, method, impl, instructions, cfg, feasibleFlow)
-        } else null
+        val feasibleFlow by lazy(LazyThreadSafetyMode.NONE) { ctx.feasibleFlow }
+        val discInfo by lazy(LazyThreadSafetyMode.NONE) { ctx.thisDiscriminant?.discInfo }
+        val thisAliases by lazy(LazyThreadSafetyMode.NONE) { ctx.thisDiscriminant?.thisAliases }
+        val thisTagAtInstr by lazy(LazyThreadSafetyMode.NONE) { ctx.thisDiscriminant?.thisTagAtInstr }
+        val reflectionInfo = ctx.reflectionInfo
         val concreteTypes by lazy(LazyThreadSafetyMode.NONE) {
             val initInst = if ((method.accessFlags and 0x0008) == 0) {
                 engine.parameterWordToReg(method, impl)[0]?.let { mapOf(it to classType) } ?: emptyMap()
             } else emptyMap()
-            engine.computeConcreteReceiverTypes(instructions, cfg, cfgStrings, feasibleFlow, initInst)
+            engine.computeConcreteReceiverTypes(instructions, cfg, ctx.resolvedStrings, feasibleFlow, initInst)
         }
         fun instanceTypeAt(idx: Int, reg: Int): String? =
             reflectionInfo?.instanceTypes?.getOrNull(idx)?.get(reg)
@@ -2196,7 +2185,7 @@ class DeepBytecodeSecurityAnalyzer(
             reflectionInfo?.classObjTypes?.getOrNull(idx)?.get(reg)
                 ?: concreteTypes.classObjTypes[idx]?.get(reg)
         fun resolveStringAt(idx: Int, reg: Int): String? =
-            reflectionInfo?.resolvedStrings?.getOrNull(idx)?.get(reg)
+            ctx.resolvedStrings.getOrNull(idx)?.get(reg)
                 ?: DexUtils.resolveStringOrStaticField(instructions, cfg, cfgStrings, idx, reg, engine::resolveStaticStringField)
         fun receiverConcreteClassAt(idx: Int, ins: Instruction, ref: MethodReference): String? {
             val op = ins.opcode
@@ -2319,7 +2308,7 @@ class DeepBytecodeSecurityAnalyzer(
                 val dc = ref.definingClass
                 val mn = ref.name
                 if (mn == "getText" && DexUtils.getArgReg(ins, 0)?.let { it in vPre } == true) {
-                    val res = getMoveResultAnyRegister(instructions, i) ?: continue
+                    val res = getMoveResultRegister(instructions, i) ?: continue
                     if (i + 2 < instructions.size) credSeeds.add((i + 2) to res)
                 } else if (!DexUtils.isFrameworkClass(dc) && mn != "<init>") {
                     // Track proven password View passed into D8 synthetic lambda / helper methods
@@ -2330,7 +2319,7 @@ class DeepBytecodeSecurityAnalyzer(
                             emitSensitiveSinkFinding(
                                 tier = SensitivityTier.CREDENTIAL,
                                 sinkKind = "LOG",
-                                sinkDetail = "$desc (via ${shortClass(dc)}.$mn()) logs proven password input to logcat",
+                                sinkDetail = "$desc (via ${shortClassName(dc)}.$mn()) logs proven password input to logcat",
                                 sourceClass = classType,
                                 sourceMethod = methodName
                             )
@@ -2341,7 +2330,7 @@ class DeepBytecodeSecurityAnalyzer(
                             emitSensitiveSinkFinding(
                                 tier = SensitivityTier.CREDENTIAL,
                                 sinkKind = "SMS",
-                                sinkDetail = "$desc (via ${shortClass(dc)}.$mn()) transmits proven password input via SMS",
+                                sinkDetail = "$desc (via ${shortClassName(dc)}.$mn()) transmits proven password input via SMS",
                                 sourceClass = classType,
                                 sourceMethod = methodName
                             )
@@ -2352,7 +2341,7 @@ class DeepBytecodeSecurityAnalyzer(
                             emitSensitiveSinkFinding(
                                 tier = SensitivityTier.CREDENTIAL,
                                 sinkKind = "EXT_STORAGE",
-                                sinkDetail = "$desc (via ${shortClass(dc)}.$mn()) writes proven password input in plaintext",
+                                sinkDetail = "$desc (via ${shortClassName(dc)}.$mn()) writes proven password input in plaintext",
                                 sourceClass = classType,
                                 sourceMethod = methodName
                             )
@@ -2499,7 +2488,7 @@ class DeepBytecodeSecurityAnalyzer(
                     }
                     isStrictlySensitiveDirectLeakSource(rSite.ownerClass, rSite.methodName) -> {
                         if (rRes != null && rNextIdx < instructions.size) {
-                            directSourceLabelAtReg[rRes] = "${shortClass(rSite.ownerClass)}.${rSite.methodName}()"
+                            directSourceLabelAtReg[rRes] = "${shortClassName(rSite.ownerClass)}.${rSite.methodName}()"
                             if (rSite.ownerClass == "Landroid/accounts/AccountManager;" ||
                                 rSite.ownerClass == "Ljava/net/PasswordAuthentication;"
                             ) {
@@ -2513,7 +2502,7 @@ class DeepBytecodeSecurityAnalyzer(
                         (rSite.ownerClass == "Landroid/location/Location;" &&
                             (rSite.methodName == "getLatitude" || rSite.methodName == "getLongitude")) -> {
                         if (rRes != null && rNextIdx < instructions.size) {
-                            directSourceLabelAtReg[rRes] = "${shortClass(rSite.ownerClass)}.${rSite.methodName}()"
+                            directSourceLabelAtReg[rRes] = "${shortClassName(rSite.ownerClass)}.${rSite.methodName}()"
                             locationSeeds.add(rNextIdx to rRes)
                         }
                     }
@@ -2528,7 +2517,7 @@ class DeepBytecodeSecurityAnalyzer(
                             if (rRes == null || rNextIdx >= instructions.size || tm.returnType == "V") continue
                             val sensInfo = engine.summarizeSensitiveGetter(tm)
                             if (sensInfo != null) {
-                                directSourceLabelAtReg[rRes] = "${shortClass(tm.definingClass)}.${tm.name}()"
+                                directSourceLabelAtReg[rRes] = "${shortClassName(tm.definingClass)}.${tm.name}()"
                                 when (sensInfo.tier) {
                                     SensitivityTier.CREDENTIAL -> credSeeds.add(rNextIdx to rRes)
                                     SensitivityTier.LOCATION -> locationSeeds.add(rNextIdx to rRes)
@@ -2572,15 +2561,15 @@ class DeepBytecodeSecurityAnalyzer(
                     val keyReg = DexUtils.getArgReg(ins, 1)
                     val keyStr = keyReg?.let { resolveStringAt(i, it) }
                     if (keyStr == "android_id" && feasibleFlow.reachable[i]) {
-                        val res = getMoveResultAnyRegister(instructions, i) ?: continue
+                        val res = getMoveResultRegister(instructions, i) ?: continue
                         directSourceLabelAtReg[res] = "Settings.Secure.ANDROID_ID"
                         if (i + 2 < instructions.size) deviceIdSeeds.add((i + 2) to res)
                     }
                 }
                 isStrictlySensitiveDirectLeakSource(dc, mn) -> {
                     if (!feasibleFlow.reachable[i]) continue
-                    val res = getMoveResultAnyRegister(instructions, i) ?: continue
-                    val label = "${shortClass(dc)}.$mn()"
+                    val res = getMoveResultRegister(instructions, i) ?: continue
+                    val label = "${shortClassName(dc)}.$mn()"
                     directSourceLabelAtReg[res] = label
                     if (dc == "Landroid/accounts/AccountManager;" || dc == "Ljava/net/PasswordAuthentication;") {
                         if (i + 2 < instructions.size) credSeeds.add((i + 2) to res)
@@ -2591,14 +2580,14 @@ class DeepBytecodeSecurityAnalyzer(
                 (dc == "Landroid/location/LocationManager;" && mn == "getLastKnownLocation") ||
                     (dc == "Landroid/location/Location;" && (mn == "getLatitude" || mn == "getLongitude")) -> {
                     if (!feasibleFlow.reachable[i]) continue
-                    val res = getMoveResultAnyRegister(instructions, i) ?: continue
-                    directSourceLabelAtReg[res] = "${shortClass(dc)}.$mn()"
+                    val res = getMoveResultRegister(instructions, i) ?: continue
+                    directSourceLabelAtReg[res] = "${shortClassName(dc)}.$mn()"
                     if (i + 2 < instructions.size) locationSeeds.add((i + 2) to res)
                 }
                 isViewPropGetter(dc, mn, ref) -> {
                     if (!feasibleFlow.reachable[i]) continue
                     val prop = if (mn == "getHint") "hint" else "tag"
-                    val res = getMoveResultAnyRegister(instructions, i) ?: continue
+                    val res = getMoveResultRegister(instructions, i) ?: continue
                     if (i + 2 < instructions.size) {
                         viewPropReadSeedsByKey.getOrPut("$classType:$prop") { mutableListOf() }.add((i + 2) to res)
                     }
@@ -2607,7 +2596,7 @@ class DeepBytecodeSecurityAnalyzer(
                     if (!feasibleFlow.reachable[i]) continue
                     val keyReg = DexUtils.getArgReg(ins, 1) ?: continue
                     val pk = resolveStringAt(i, keyReg)
-                    val res = getMoveResultAnyRegister(instructions, i) ?: continue
+                    val res = getMoveResultRegister(instructions, i) ?: continue
                     if (i + 2 < instructions.size) {
                         if (pk != null) {
                             prefReadSeedsByKey.getOrPut(pk) { mutableListOf() }.add((i + 2) to res)
@@ -2621,7 +2610,7 @@ class DeepBytecodeSecurityAnalyzer(
                     if (!feasibleFlow.reachable[i]) continue
                     val nameReg = DexUtils.getArgReg(ins, 1) ?: continue
                     val fname = resolveStringAt(i, nameReg) ?: continue
-                    val res = getMoveResultAnyRegister(instructions, i) ?: continue
+                    val res = getMoveResultRegister(instructions, i) ?: continue
                     if (i + 2 < instructions.size) appFileOutSeedsByName.getOrPut(fname) { mutableListOf() }.add((i + 2) to res)
                 }
                 mn == "openFileInput" && ref.parameterTypes.size == 1 &&
@@ -2629,21 +2618,21 @@ class DeepBytecodeSecurityAnalyzer(
                     if (!feasibleFlow.reachable[i]) continue
                     val nameReg = DexUtils.getArgReg(ins, 1) ?: continue
                     val fname = resolveStringAt(i, nameReg) ?: continue
-                    val res = getMoveResultAnyRegister(instructions, i) ?: continue
+                    val res = getMoveResultRegister(instructions, i) ?: continue
                     if (i + 2 < instructions.size) appFileInSeedsByName.getOrPut(fname) { mutableListOf() }.add((i + 2) to res)
                 }
                 dc == "Landroid/content/ContentResolver;" && mn == "query" -> {
                     if (!feasibleFlow.reachable[i]) continue
                     val uriReg = DexUtils.getArgReg(ins, 1) ?: continue
                     val uri = engine.resolveContentUriAt(instructions, cfg, cfgStrings, i, uriReg) ?: continue
-                    val res = getMoveResultAnyRegister(instructions, i) ?: continue
+                    val res = getMoveResultRegister(instructions, i) ?: continue
                     if (i + 2 < instructions.size) cursorUriSeeds.getOrPut(uri) { mutableListOf() }.add((i + 2) to res)
                 }
                 dc == "Landroid/content/Intent;" && (mn == "getStringExtra" || mn == "getCharSequenceExtra") -> {
                     if (!feasibleFlow.reachable[i]) continue
                     val keyReg = DexUtils.getArgReg(ins, 1) ?: continue
                     val ek = resolveStringAt(i, keyReg) ?: "*"
-                    val res = getMoveResultAnyRegister(instructions, i) ?: continue
+                    val res = getMoveResultRegister(instructions, i) ?: continue
                     if (i + 2 < instructions.size) {
                         val recvReg = DexUtils.getArgReg(ins, 0)
                         if (recvReg != null && onActivityResultDataRegs?.get(i)?.contains(recvReg) == true) {
@@ -2657,7 +2646,7 @@ class DeepBytecodeSecurityAnalyzer(
                     (mn == "getString" || mn == "get" || mn == "getCharSequence") -> {
                     val recvReg = DexUtils.getArgReg(ins, 0) ?: continue
                     val keyReg = DexUtils.getArgReg(ins, 1) ?: continue
-                    val res = getMoveResultAnyRegister(instructions, i) ?: continue
+                    val res = getMoveResultRegister(instructions, i) ?: continue
                     if (i + 2 < instructions.size) {
                         if (extrasBundleRegs[i]?.contains(recvReg) == true) {
                             if (feasibleFlow.reachable[i]) {
@@ -2692,8 +2681,8 @@ class DeepBytecodeSecurityAnalyzer(
                             ref, concreteReceiverClass = conc, concreteArgTypes = argTypes
                         )
                         if (sensInfo != null) {
-                            val res = getMoveResultAnyRegister(instructions, i) ?: continue
-                            directSourceLabelAtReg[res] = "${shortClass(conc ?: dc)}.$mn()"
+                            val res = getMoveResultRegister(instructions, i) ?: continue
+                            directSourceLabelAtReg[res] = "${shortClassName(conc ?: dc)}.$mn()"
                             if (i + 2 < instructions.size) {
                                 when (sensInfo.tier) {
                                     SensitivityTier.CREDENTIAL -> credSeeds.add((i + 2) to res)
@@ -2705,7 +2694,7 @@ class DeepBytecodeSecurityAnalyzer(
                         // Multi-hop SharedPreferences getter (CFG-verified!)
                         val prefKeys = engine.summarizePrefGetter(ref)
                         if (prefKeys.isNotEmpty()) {
-                            val res = getMoveResultAnyRegister(instructions, i) ?: continue
+                            val res = getMoveResultRegister(instructions, i) ?: continue
                             if (i + 2 < instructions.size) {
                                 for (pk in prefKeys) prefReadSeedsByKey.getOrPut(pk) { mutableListOf() }.add((i + 2) to res)
                             }
@@ -2713,7 +2702,7 @@ class DeepBytecodeSecurityAnalyzer(
                         // Multi-hop Intent extra getter (e.g. helper.take(getIntent()))
                         val extraGetters = engine.summarizeIntentExtraGetter(ref)
                         if (extraGetters.isNotEmpty()) {
-                            val res = getMoveResultAnyRegister(instructions, i)
+                            val res = getMoveResultRegister(instructions, i)
                             if (res != null && i + 2 < instructions.size) {
                                 for ((pw, keys) in extraGetters) {
                                     val argReg = DexUtils.getArgReg(ins, pw)
@@ -2727,7 +2716,7 @@ class DeepBytecodeSecurityAnalyzer(
                         if (sensInfo == null && prefKeys.isEmpty() && extraGetters.isEmpty() && ref.parameterTypes.isEmpty()) {
                             val fKeys = engine.summarizeFieldGetter(ref)
                             if (fKeys.isNotEmpty()) {
-                                val res = getMoveResultAnyRegister(instructions, i) ?: continue
+                                val res = getMoveResultRegister(instructions, i) ?: continue
                                 if (i + 2 < instructions.size) {
                                     for (fk in fKeys) fieldGetterSeedsByKey.getOrPut(fk) { mutableListOf() }.add((i + 2) to res)
                                 }
@@ -2938,7 +2927,7 @@ class DeepBytecodeSecurityAnalyzer(
                                 emitSensitiveSinkFinding(
                                     tier = tier,
                                     sinkKind = "PROCESS_EXEC",
-                                    sinkDetail = "${shortClass(dc)}.$mn() passes ${tierLabel(tier, null)} to external process",
+                                    sinkDetail = "${shortClassName(dc)}.$mn() passes ${tierLabel(tier, null)} to external process",
                                     sourceClass = classType,
                                     sourceMethod = methodName
                                 )
@@ -2955,7 +2944,7 @@ class DeepBytecodeSecurityAnalyzer(
                             emitSensitiveSinkFinding(
                                 tier = tier,
                                 sinkKind = "NETWORK_LEAK",
-                                sinkDetail = "${shortClass(dc)}.$mn() transmits ${tierLabel(tier, null)} over network",
+                                sinkDetail = "${shortClassName(dc)}.$mn() transmits ${tierLabel(tier, null)} over network",
                                 sourceClass = classType,
                                 sourceMethod = methodName
                             )
@@ -2982,7 +2971,7 @@ class DeepBytecodeSecurityAnalyzer(
                                     emitSensitiveSinkFinding(
                                         tier = tier,
                                         sinkKind = "LOG",
-                                        sinkDetail = "$desc (via ${shortClass(conc ?: dc)}.$mn()) logs ${tierLabel(tier, directSourceLabelAtReg[argReg])} to logcat",
+                                        sinkDetail = "$desc (via ${shortClassName(conc ?: dc)}.$mn()) logs ${tierLabel(tier, directSourceLabelAtReg[argReg])} to logcat",
                                         sourceClass = classType,
                                         sourceMethod = methodName
                                     )
@@ -2995,7 +2984,7 @@ class DeepBytecodeSecurityAnalyzer(
                             emitSensitiveSinkFinding(
                                 tier = tier,
                                 sinkKind = "SMS",
-                                sinkDetail = "${shortClass(dc)}.$mn() transmits ${tierLabel(tier, null)} via SMS",
+                                sinkDetail = "${shortClassName(dc)}.$mn() transmits ${tierLabel(tier, null)} via SMS",
                                 sourceClass = classType,
                                 sourceMethod = methodName
                             )
@@ -3007,7 +2996,7 @@ class DeepBytecodeSecurityAnalyzer(
                                     emitSensitiveSinkFinding(
                                         tier = tier,
                                         sinkKind = "SMS",
-                                        sinkDetail = "$desc (via ${shortClass(conc ?: dc)}.$mn()) transmits ${tierLabel(tier, null)} via SMS",
+                                        sinkDetail = "$desc (via ${shortClassName(conc ?: dc)}.$mn()) transmits ${tierLabel(tier, null)} via SMS",
                                         sourceClass = classType,
                                         sourceMethod = methodName
                                     )
@@ -3024,7 +3013,7 @@ class DeepBytecodeSecurityAnalyzer(
                                 emitSensitiveSinkFinding(
                                     tier = tier,
                                     sinkKind = "EXT_STORAGE",
-                                    sinkDetail = "${shortClass(dc)}.$mn() writes ${tierLabel(tier, null)} in plaintext to external storage",
+                                    sinkDetail = "${shortClassName(dc)}.$mn() writes ${tierLabel(tier, null)} in plaintext to external storage",
                                     sourceClass = classType,
                                     sourceMethod = methodName
                                 )
@@ -3036,7 +3025,7 @@ class DeepBytecodeSecurityAnalyzer(
                                         emitSensitiveSinkFinding(
                                             tier = tier,
                                             sinkKind = "EXT_STORAGE",
-                                            sinkDetail = "$desc (via ${shortClass(conc ?: dc)}.$mn()) writes ${tierLabel(tier, null)} in plaintext",
+                                            sinkDetail = "$desc (via ${shortClassName(conc ?: dc)}.$mn()) writes ${tierLabel(tier, null)} in plaintext",
                                             sourceClass = classType,
                                             sourceMethod = methodName
                                         )
@@ -3062,7 +3051,7 @@ class DeepBytecodeSecurityAnalyzer(
                                         val actNote = act?.let { " [$it]" } ?: ""
                                         addPattern(
                                             category = "SENSITIVE_DATA_IN_IMPLICIT_INTENT",
-                                            detail = "${shortClass(dc)}.$mn() sends ${tierLabel(tier, null)} in an implicit unprotected Intent$actNote",
+                                            detail = "${shortClassName(dc)}.$mn() sends ${tierLabel(tier, null)} in an implicit unprotected Intent$actNote",
                                             sourceClass = classType,
                                             sourceMethod = methodName
                                         )
@@ -3086,7 +3075,7 @@ class DeepBytecodeSecurityAnalyzer(
                                     if (isPlausibleHardcodedSecretLiteral(lit)) {
                                         addPattern(
                                             category = "HARDCODED_AUTH_CREDENTIALS",
-                                            detail = "${shortClass(classType)}.$methodName() compares proven password input directly against hardcoded constant",
+                                            detail = "${shortClassName(classType)}.$methodName() compares proven password input directly against hardcoded constant",
                                             sourceClass = classType,
                                             sourceMethod = methodName
                                         )
@@ -3149,7 +3138,7 @@ class DeepBytecodeSecurityAnalyzer(
                             emitSensitiveSinkFinding(
                                 tier = tier,
                                 sinkKind = "SMS",
-                                sinkDetail = "${shortClass(rDc)}.$rMn() (via reflection) transmits ${tierLabel(tier, null)} via SMS",
+                                sinkDetail = "${shortClassName(rDc)}.$rMn() (via reflection) transmits ${tierLabel(tier, null)} via SMS",
                                 sourceClass = classType,
                                 sourceMethod = methodName
                             )
@@ -3159,7 +3148,7 @@ class DeepBytecodeSecurityAnalyzer(
                             emitSensitiveSinkFinding(
                                 tier = tier,
                                 sinkKind = "NETWORK_LEAK",
-                                sinkDetail = "${shortClass(rDc)}.setRequestProperty() (via reflection) transmits ${tierLabel(tier, null)} in HTTP request header",
+                                sinkDetail = "${shortClassName(rDc)}.setRequestProperty() (via reflection) transmits ${tierLabel(tier, null)} in HTTP request header",
                                 sourceClass = classType,
                                 sourceMethod = methodName
                             )
@@ -3179,7 +3168,7 @@ class DeepBytecodeSecurityAnalyzer(
                                         emitSensitiveSinkFinding(
                                             tier = tier,
                                             sinkKind = "LOG",
-                                            sinkDetail = "$desc (via reflection -> ${shortClass(tm.definingClass)}.${tm.name}()) logs ${tierLabel(tier, null)} to logcat",
+                                            sinkDetail = "$desc (via reflection -> ${shortClassName(tm.definingClass)}.${tm.name}()) logs ${tierLabel(tier, null)} to logcat",
                                             sourceClass = classType,
                                             sourceMethod = methodName
                                         )
@@ -3191,7 +3180,7 @@ class DeepBytecodeSecurityAnalyzer(
                                             emitSensitiveSinkFinding(
                                                 tier = tier,
                                                 sinkKind = "EXT_STORAGE",
-                                                sinkDetail = "$desc (via reflection -> ${shortClass(tm.definingClass)}.${tm.name}()) writes ${tierLabel(tier, null)} in plaintext",
+                                                sinkDetail = "$desc (via reflection -> ${shortClassName(tm.definingClass)}.${tm.name}()) writes ${tierLabel(tier, null)} in plaintext",
                                                 sourceClass = classType,
                                                 sourceMethod = methodName
                                             )
@@ -3203,7 +3192,7 @@ class DeepBytecodeSecurityAnalyzer(
                                         emitSensitiveSinkFinding(
                                             tier = tier,
                                             sinkKind = "SMS",
-                                            sinkDetail = "$desc (via reflection -> ${shortClass(tm.definingClass)}.${tm.name}()) transmits ${tierLabel(tier, null)} via SMS",
+                                            sinkDetail = "$desc (via reflection -> ${shortClassName(tm.definingClass)}.${tm.name}()) transmits ${tierLabel(tier, null)} via SMS",
                                             sourceClass = classType,
                                             sourceMethod = methodName
                                         )
@@ -3228,7 +3217,7 @@ class DeepBytecodeSecurityAnalyzer(
                                             val actNote = act?.let { " [$it]" } ?: ""
                                             addPattern(
                                                 category = "SENSITIVE_DATA_IN_IMPLICIT_INTENT",
-                                                detail = "${shortClass(tm.definingClass)}.${tm.name}() (via reflection) sends ${tierLabel(tier, null)} in an implicit unprotected Intent$actNote",
+                                                detail = "${shortClassName(tm.definingClass)}.${tm.name}() (via reflection) sends ${tierLabel(tier, null)} in an implicit unprotected Intent$actNote",
                                                 sourceClass = classType,
                                                 sourceMethod = methodName
                                             )
@@ -3299,7 +3288,7 @@ class DeepBytecodeSecurityAnalyzer(
                                     sourceClass = classType,
                                     sourceMethod = methodName,
                                     sinkKind = "SMS",
-                                    sinkDetail = "${shortClass(dc)}.$mn() transmits sensitive data from $channelKind[$channelKey] via SMS",
+                                    sinkDetail = "${shortClassName(dc)}.$mn() transmits sensitive data from $channelKind[$channelKey] via SMS",
                                     channelKind = channelKind,
                                     channelKey = channelKey,
                                     receiverActions = recvActions,
@@ -3317,7 +3306,7 @@ class DeepBytecodeSecurityAnalyzer(
                                     sourceClass = classType,
                                     sourceMethod = methodName,
                                     sinkKind = "EXT_STORAGE",
-                                    sinkDetail = "${shortClass(dc)}.$mn() writes sensitive data from $channelKind[$channelKey] to external storage",
+                                    sinkDetail = "${shortClassName(dc)}.$mn() writes sensitive data from $channelKind[$channelKey] to external storage",
                                     channelKind = channelKind,
                                     channelKey = channelKey,
                                     receiverActions = recvActions,
@@ -3335,7 +3324,7 @@ class DeepBytecodeSecurityAnalyzer(
                                     sourceClass = classType,
                                     sourceMethod = methodName,
                                     sinkKind = "PROCESS_EXEC",
-                                    sinkDetail = "${shortClass(dc)}.$mn() passes sensitive data from $channelKind[$channelKey] to external process",
+                                    sinkDetail = "${shortClassName(dc)}.$mn() passes sensitive data from $channelKind[$channelKey] to external process",
                                     channelKind = channelKind,
                                     channelKey = channelKey,
                                     receiverActions = recvActions,
@@ -3354,7 +3343,7 @@ class DeepBytecodeSecurityAnalyzer(
                                     sourceClass = classType,
                                     sourceMethod = methodName,
                                     sinkKind = "NETWORK_LEAK",
-                                    sinkDetail = "${shortClass(dc)}.$mn() transmits sensitive data from $channelKind[$channelKey]",
+                                    sinkDetail = "${shortClassName(dc)}.$mn() transmits sensitive data from $channelKind[$channelKey]",
                                     channelKind = channelKind,
                                     channelKey = channelKey,
                                     receiverActions = recvActions,
@@ -3439,7 +3428,7 @@ class DeepBytecodeSecurityAnalyzer(
                                     sourceClass = classType,
                                     sourceMethod = methodName,
                                     sinkKind = "SMS",
-                                    sinkDetail = "${shortClass(rDc)}.$rMn() (via reflection) transmits sensitive data from $channelKind[$channelKey] via SMS",
+                                    sinkDetail = "${shortClassName(rDc)}.$rMn() (via reflection) transmits sensitive data from $channelKind[$channelKey] via SMS",
                                     channelKind = channelKind,
                                     channelKey = channelKey,
                                     receiverActions = recvActions,
@@ -3455,7 +3444,7 @@ class DeepBytecodeSecurityAnalyzer(
                                     sourceClass = classType,
                                     sourceMethod = methodName,
                                     sinkKind = "NETWORK_LEAK",
-                                    sinkDetail = "${shortClass(rDc)}.setRequestProperty() (via reflection) transmits sensitive data from $channelKind[$channelKey]",
+                                    sinkDetail = "${shortClassName(rDc)}.setRequestProperty() (via reflection) transmits sensitive data from $channelKind[$channelKey]",
                                     channelKind = channelKind,
                                     channelKey = channelKey,
                                     receiverActions = recvActions,
@@ -3614,7 +3603,7 @@ class DeepBytecodeSecurityAnalyzer(
                             sourceClass = classType,
                             sourceMethod = methodName,
                             sinkKind = sk,
-                            sinkDetail = "${shortClass(dc)}.$mn() leaks stored sensitive field",
+                            sinkDetail = "${shortClassName(dc)}.$mn() leaks stored sensitive field",
                             channelKind = "FIELD",
                             channelKey = fKey,
                             methodKey = methodKey,

@@ -1,7 +1,6 @@
 package com.droidprobe.app.analysis.dex
 
 import android.util.Log
-import com.android.tools.smali.dexlib2.Opcode
 import com.android.tools.smali.dexlib2.Opcodes
 import com.android.tools.smali.dexlib2.dexbacked.DexBackedClassDef
 import com.android.tools.smali.dexlib2.dexbacked.DexBackedDexFile
@@ -113,8 +112,16 @@ class DexAnalyzer {
             }
         }
 
+        val passwordViewIds = LayoutInputAnalyzer.extractPasswordViewIds(validApkPaths)
+        val taintEngine = InterproceduralTaintEngine(
+            classHierarchy = classHierarchy,
+            classIndex = classIndex,
+            passwordViewIds = passwordViewIds,
+            resourceStringsById = arscData.idToString
+        )
+
         // Extract FileProvider XML configs across base + split APKs
-        val fileProviderExtractor = FileProviderExtractor(effectiveManifest, classHierarchy)
+        val fileProviderExtractor = FileProviderExtractor(effectiveManifest, taintEngine)
         fileProviderExtractor.processApkResources(validApkPaths, arscData, binaryManifest)
 
         // All manifest component classes in smali format (exported + non-exported, plus activity-alias targets)
@@ -122,11 +129,11 @@ class DexAnalyzer {
         val manifestProtectedClasses = mutableSetOf<String>()
         fun addComponents(components: List<ExportedComponent>) {
             components.forEach { comp ->
-                val smali = "L${comp.name.replace('.', '/')};"
+                val smali = DexUtils.javaToSmali(comp.name)
                 componentClasses.add(smali)
                 manifestProtectedClasses.add(smali)
                 comp.targetActivity?.let { target ->
-                    val targetSmali = "L${target.replace('.', '/')};"
+                    val targetSmali = DexUtils.javaToSmali(target)
                     componentClasses.add(targetSmali)
                     manifestProtectedClasses.add(targetSmali)
                 }
@@ -136,7 +143,7 @@ class DexAnalyzer {
         addComponents(effectiveManifest.services)
         addComponents(effectiveManifest.receivers)
         effectiveManifest.providers.forEach { p ->
-            manifestProtectedClasses.add("L${p.name.replace('.', '/')};")
+            manifestProtectedClasses.add(DexUtils.javaToSmali(p.name))
         }
 
         // Action / data-scheme / mimeType -> manifest component maps (for outgoing Intent attribution & intra-app ICC)
@@ -147,8 +154,8 @@ class DexAnalyzer {
         val receiverActionsByClass = mutableMapOf<String, MutableSet<String>>()
         for (comp in effectiveManifest.activities + effectiveManifest.services + effectiveManifest.receivers) {
             if (!comp.isEnabled) continue
-            val compSmali = "L${comp.name.replace('.', '/')};"
-            val targetSmali = comp.targetActivity?.let { "L${it.replace('.', '/')};" }
+            val compSmali = DexUtils.javaToSmali(comp.name)
+            val targetSmali = comp.targetActivity?.let { DexUtils.javaToSmali(it) }
             for (filter in comp.intentFilters) {
                 for (act in filter.actions) {
                     val list = actionToComponents.getOrPut(act) { mutableListOf() }
@@ -168,7 +175,7 @@ class DexAnalyzer {
         }
         for (rec in effectiveManifest.receivers) {
             if (!rec.isEnabled) continue
-            val recSmali = "L${rec.name.replace('.', '/')};"
+            val recSmali = DexUtils.javaToSmali(rec.name)
             for (filter in rec.intentFilters) {
                 for (act in filter.actions) {
                     receiverActionsByClass.getOrPut(recSmali) { linkedSetOf() }.add(act)
@@ -176,45 +183,23 @@ class DexAnalyzer {
             }
         }
 
-        val passwordViewIds = LayoutInputAnalyzer.extractPasswordViewIds(validApkPaths)
-
-        // Shared static field tables populated in Pass 1.5
-        val staticUriFields = mutableMapOf<String, String>()
-        val staticStringArrays = mutableMapOf<String, List<String>>()
-
-        val uriExtractor = UriPatternExtractor(effectiveManifest, classIndex, staticUriFields)
+        val uriExtractor = UriPatternExtractor(effectiveManifest, taintEngine)
         val intentExtractor = IntentExtraExtractor(
-            classHierarchy = classHierarchy,
+            taintEngine = taintEngine,
             componentClasses = componentClasses,
-            classIndex = classIndex,
-            actionToComponents = actionToComponents,
-            staticUriFields = staticUriFields
+            actionToComponents = actionToComponents
         )
         intentExtractor.addShortcutIntents(binaryManifest.shortcutIntents)
 
-        val callExtractor = ContentProviderCallExtractor(staticUriFields, staticStringArrays)
-        val crudExtractor = ContentProviderCrudExtractor(
-            classHierarchy = classHierarchy,
-            manifestAnalysis = effectiveManifest,
-            classIndex = classIndex,
-            sharedStaticStringArrays = staticStringArrays
-        )
-        val orderedBroadcastExtractor = OrderedBroadcastExtractor(classHierarchy)
-        val urlExtractor = UrlExtractor(classIndex)
-        val dynamicReceiverExtractor = DynamicReceiverExtractor(classHierarchy, classIndex)
-        val webViewBridgeExtractor = WebViewBridgeExtractor(classHierarchy)
-        val taintEngine = InterproceduralTaintEngine(
-            classHierarchy = classHierarchy,
-            classIndex = classIndex,
-            staticUriFields = staticUriFields,
-            passwordViewIds = passwordViewIds,
-            resourceStringsById = arscData.idToString
-        )
+        val callExtractor = ContentProviderCallExtractor(taintEngine)
+        val crudExtractor = ContentProviderCrudExtractor(taintEngine, effectiveManifest)
+        val orderedBroadcastExtractor = OrderedBroadcastExtractor(taintEngine)
+        val urlExtractor = UrlExtractor(taintEngine)
+        val dynamicReceiverExtractor = DynamicReceiverExtractor(taintEngine)
+        val webViewBridgeExtractor = WebViewBridgeExtractor(taintEngine)
         val securityDetector = SecurityPatternDetector(
-            classHierarchy = classHierarchy,
-            packageName = effectiveManifest.packageName,
-            classIndex = classIndex,
-            taintEngine = taintEngine
+            taintEngine = taintEngine,
+            packageName = effectiveManifest.packageName
         )
         val deepSecurityAnalyzer = DeepBytecodeSecurityAnalyzer(
             engine = taintEngine,
@@ -224,10 +209,11 @@ class DexAnalyzer {
             manifestComponentsByMimeType = manifestComponentsByMimeType
         )
 
-        // --- Pass 1.4: Structural fingerprinting of R8-obfuscated HTTP libraries & registerReceiver wrappers ---
+        // --- Pass 1.4: Structural fingerprinting of R8 HTTP libraries & multi-hop wrappers ---
         coroutineContext.ensureActive()
         urlExtractor.fingerprintHttpLibraries()
         dynamicReceiverExtractor.preScanWrappers()
+        intentExtractor.preScanForWrappers()
 
         // --- Pass 1.5: Pre-scan static URIs/arrays, @JavascriptInterface, wrappers, and Retrofit builders ---
         for (dexFile in dexFiles) {
@@ -248,7 +234,6 @@ class DexAnalyzer {
                 uriExtractor.preScanForUriMatcherWrappers(classDef)
                 uriExtractor.preScanForWrappers(classDef)
                 uriExtractor.preScanForBulkParamReaders(classDef)
-                intentExtractor.preScanForWrappers(classDef)
                 urlExtractor.preScanRetrofitBuilders(classDef)
             }
         }
@@ -287,20 +272,21 @@ class DexAnalyzer {
                 DexDebugLog.logVerbose(className,
                     "[DexAnalyzer] Processing class $className (dex ${dexIndex + 1}, class ${classIdx + 1}/${classes.size})")
 
-                val methodContexts = MethodContext.buildForClass(classDef)
-
-                stringCollector.process(classDef, methodContexts)
-                uriExtractor.process(classDef, methodContexts)
-                intentExtractor.process(classDef, methodContexts)
-                fileProviderExtractor.process(classDef, methodContexts)
-                callExtractor.process(classDef, methodContexts)
-                crudExtractor.process(classDef, methodContexts)
-                orderedBroadcastExtractor.process(classDef, methodContexts)
-                urlExtractor.process(classDef, methodContexts)
-                dynamicReceiverExtractor.process(classDef, methodContexts)
-                webViewBridgeExtractor.process(classDef, methodContexts)
-                securityDetector.process(classDef, methodContexts)
-                deepSecurityAnalyzer.process(classDef, methodContexts)
+                val methodContexts = MethodContext.buildForClass(classDef, taintEngine)
+                taintEngine.withActiveClassContexts(className, methodContexts) {
+                    stringCollector.process(classDef, methodContexts)
+                    uriExtractor.process(classDef, methodContexts)
+                    intentExtractor.process(classDef, methodContexts)
+                    fileProviderExtractor.process(classDef, methodContexts)
+                    callExtractor.process(classDef, methodContexts)
+                    crudExtractor.process(classDef, methodContexts)
+                    orderedBroadcastExtractor.process(classDef, methodContexts)
+                    urlExtractor.process(classDef, methodContexts)
+                    dynamicReceiverExtractor.process(classDef, methodContexts)
+                    webViewBridgeExtractor.process(classDef, methodContexts)
+                    securityDetector.process(classDef, methodContexts)
+                    deepSecurityAnalyzer.process(classDef, methodContexts)
+                }
             }
         }
 
@@ -314,13 +300,12 @@ class DexAnalyzer {
         val helperToExportedComponent = mutableMapOf<String, String>()
 
         for (comp in allExportedComponents) {
-            val compSmali = "L${comp.name.replace('.', '/')};"
-            val scanSmali = comp.targetActivity?.let { "L${it.replace('.', '/')};" } ?: compSmali
+            val compSmali = DexUtils.javaToSmali(comp.name)
+            val scanSmali = comp.targetActivity?.let { DexUtils.javaToSmali(it) } ?: compSmali
 
             val reachableHelpers = collectDirectedIpcCallTargets(
                 rootSmali = scanSmali,
-                classHierarchy = classHierarchy,
-                classIndex = classIndex,
+                taintEngine = taintEngine,
                 maxDepth = 3
             )
             reachableHelpersByExported[comp.name] = reachableHelpers
@@ -378,8 +363,8 @@ class DexAnalyzer {
 
         for (comp in allExportedComponents) {
             if (orphanedParams.isEmpty()) break
-            val compSmali = "L${comp.name.replace('.', '/')};"
-            val scanSmali = comp.targetActivity?.let { "L${it.replace('.', '/')};" } ?: compSmali
+            val compSmali = DexUtils.javaToSmali(comp.name)
+            val scanSmali = comp.targetActivity?.let { DexUtils.javaToSmali(it) } ?: compSmali
 
             val alreadyHasParams = deepLinks.any {
                 (it.sourceClass == compSmali || it.sourceClass == scanSmali) &&
@@ -419,8 +404,8 @@ class DexAnalyzer {
         if (orphanedParams.isNotEmpty()) {
             val validatedHosts = uriExtractor.getValidatedHostsByClass()
             for (comp in allExportedComponents) {
-                val compSmali = "L${comp.name.replace('.', '/')};"
-                val scanSmali = comp.targetActivity?.let { "L${it.replace('.', '/')};" } ?: compSmali
+                val compSmali = DexUtils.javaToSmali(comp.name)
+                val scanSmali = comp.targetActivity?.let { DexUtils.javaToSmali(it) } ?: compSmali
 
                 val alreadyHasParams = deepLinks.any {
                     (it.sourceClass == compSmali || it.sourceClass == scanSmali) &&
@@ -485,7 +470,7 @@ class DexAnalyzer {
 
         val sensitiveValues = mergedSecretsByValue.keys.toSet()
         val flowAnalyzer = SensitiveStringFlowAnalyzer(
-            classIndex = classIndex,
+            taintEngine = taintEngine,
             okhttpHeaderMethods = urlExtractor.getDiscoveredOkHttpHeaderMethods(),
             okhttpUrlMethods = urlExtractor.getDiscoveredOkHttpUrlMethods(),
             retrofitMethodUrls = urlExtractor.getRetrofitMethodUrls()
@@ -558,9 +543,9 @@ class DexAnalyzer {
         // (e.g. exported DeeplinkActivity launching non-exported WebViewActivity with tainted URL extra)
         val exportedSmaliToName = mutableMapOf<String, String>()
         for (comp in allExportedComponents) {
-            val smali = "L${comp.name.replace('.', '/')};"
+            val smali = DexUtils.javaToSmali(comp.name)
             exportedSmaliToName[smali] = comp.name
-            comp.targetActivity?.let { ta -> exportedSmaliToName.putIfAbsent("L${ta.replace('.', '/')};", comp.name) }
+            comp.targetActivity?.let { ta -> exportedSmaliToName.putIfAbsent(DexUtils.javaToSmali(ta), comp.name) }
         }
         val enrichedHelperToExported = helperToExportedComponent.toMutableMap()
         val transitionsBySource = securityDetector.getInternalTaintedTransitions()
@@ -599,10 +584,10 @@ class DexAnalyzer {
         val unprotectedHelperToComp = mutableMapOf<String, String>()
         for (comp in allExportedComponents) {
             if (comp.permission != null) continue
-            val compSmali = "L${comp.name.replace('.', '/')};"
+            val compSmali = DexUtils.javaToSmali(comp.name)
             unprotectedExportedBySmali[compSmali] = comp.name
             comp.targetActivity?.let { ta ->
-                unprotectedExportedBySmali.putIfAbsent("L${ta.replace('.', '/')};", comp.name)
+                unprotectedExportedBySmali.putIfAbsent(DexUtils.javaToSmali(ta), comp.name)
             }
             for (helper in reachableHelpersByExported[comp.name].orEmpty()) {
                 unprotectedHelperToComp.putIfAbsent(helper, comp.name)
@@ -649,7 +634,7 @@ class DexAnalyzer {
         )
 
         // Inter-procedural DEX runtime access-control & receiver-impact profiles
-        val accessAnalyzer = ComponentAccessAnalyzer(classIndex, classHierarchy)
+        val accessAnalyzer = ComponentAccessAnalyzer(taintEngine)
         val providerAccessProfiles = effectiveManifest.providers
             .filter { it.isExported }
             .mapNotNull { p -> accessAnalyzer.analyzeProvider(p, effectiveManifest)?.let { p.name to it } }
@@ -815,10 +800,11 @@ class DexAnalyzer {
      */
     private fun collectDirectedIpcCallTargets(
         rootSmali: String,
-        classHierarchy: Map<String, String>,
-        classIndex: Map<String, DexBackedClassDef>,
+        taintEngine: InterproceduralTaintEngine,
         maxDepth: Int = 3
     ): Set<String> {
+        val classHierarchy = taintEngine.classHierarchy
+        val classIndex = taintEngine.classIndex
         val reached = mutableSetOf<String>()
         val scanned = mutableSetOf<String>()
 
@@ -838,15 +824,13 @@ class DexAnalyzer {
                 val clsStem = cls.removeSuffix(";")
 
                 for (method in classDef.methods) {
-                    val impl = method.implementation ?: continue
-                    for (instr in impl.instructions) {
-                        val op = instr.opcode
-                        if (op != Opcode.INVOKE_VIRTUAL && op != Opcode.INVOKE_VIRTUAL_RANGE &&
-                            op != Opcode.INVOKE_DIRECT && op != Opcode.INVOKE_DIRECT_RANGE &&
-                            op != Opcode.INVOKE_STATIC && op != Opcode.INVOKE_STATIC_RANGE &&
-                            op != Opcode.INVOKE_INTERFACE && op != Opcode.INVOKE_INTERFACE_RANGE &&
-                            op != Opcode.INVOKE_SUPER && op != Opcode.INVOKE_SUPER_RANGE
-                        ) continue
+                    val mCtx = taintEngine.getMethodContext(method) ?: continue
+                    val instructions = mCtx.instructions
+                    val reachable = mCtx.feasibleFlow.reachable
+                    for (i in instructions.indices) {
+                        if (!reachable[i]) continue
+                        val instr = instructions[i]
+                        if (!DexUtils.isInvokeOpcode(instr.opcode)) continue
 
                         val ref = (instr as? ReferenceInstruction)?.reference as? MethodReference ?: continue
                         val target = ref.definingClass

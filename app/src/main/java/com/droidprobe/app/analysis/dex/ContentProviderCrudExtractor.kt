@@ -4,7 +4,6 @@ import com.android.tools.smali.dexlib2.dexbacked.DexBackedClassDef
 import com.android.tools.smali.dexlib2.dexbacked.DexBackedMethod
 import com.android.tools.smali.dexlib2.iface.instruction.Instruction
 import com.android.tools.smali.dexlib2.iface.instruction.ReferenceInstruction
-import com.android.tools.smali.dexlib2.iface.instruction.TwoRegisterInstruction
 import com.android.tools.smali.dexlib2.iface.reference.MethodReference
 import com.android.tools.smali.dexlib2.iface.reference.StringReference
 import com.droidprobe.app.data.model.ContentProviderCallInfo
@@ -16,11 +15,13 @@ import com.droidprobe.app.data.model.ManifestAnalysis
  * match-code-scoped projection columns, and provider-side `call()` methods.
  */
 class ContentProviderCrudExtractor(
-    private val classHierarchy: Map<String, String>,
-    private val manifestAnalysis: ManifestAnalysis? = null,
-    private val classIndex: Map<String, DexBackedClassDef> = emptyMap(),
-    private val sharedStaticStringArrays: MutableMap<String, List<String>> = mutableMapOf()
+    private val taintEngine: InterproceduralTaintEngine,
+    private val manifestAnalysis: ManifestAnalysis? = null
 ) {
+    private val classHierarchy: Map<String, String> get() = taintEngine.classHierarchy
+    private val staticStringArrays: MutableMap<String, List<String>> get() = taintEngine.staticStringArrays
+
+    private val preScannedClasses = HashSet<String>()
     private val results = mutableListOf<CrudOperationInfo>()
     private val resultIndex = mutableMapOf<String, Int>() // "class:OP" -> index in results
     private val providerCallResults = mutableListOf<ContentProviderCallInfo>()
@@ -34,17 +35,11 @@ class ContentProviderCrudExtractor(
         manifestAnalysis?.providers?.forEach { p ->
             val auth = p.authority?.split(";")?.firstOrNull()?.trim()
             if (!auth.isNullOrEmpty()) {
-                map["L${p.name.replace('.', '/')};"] = auth
+                map[DexUtils.javaToSmali(p.name)] = auth
             }
         }
         map
     }
-
-    private val PROVIDER_BASE_CLASSES = setOf(
-        "Landroid/content/ContentProvider;",
-        "Landroid/provider/DocumentsProvider;",
-        "Landroid/content/SearchRecentSuggestionsProvider;"
-    )
 
     private val QUERY_METHOD_NAMES = setOf(
         "query", "queryRoots", "queryDocument", "queryChildDocuments", "querySearchDocuments"
@@ -68,21 +63,21 @@ class ContentProviderCrudExtractor(
      * Pass 1.5: Pre-scan static `String[]` fields (e.g., `DEFAULT_PROJECTION`, `ALL_COLUMNS`).
      */
     fun preScanStaticArrays(classDef: DexBackedClassDef) {
-        DexUtils.extractStaticStringArrayFields(classDef, sharedStaticStringArrays)
+        if (preScannedClasses.add(classDef.type)) {
+            DexUtils.extractStaticStringArrayFields(classDef, staticStringArrays, taintEngine)
+        }
     }
-
-    fun getStaticStringArrays(): Map<String, List<String>> = sharedStaticStringArrays
 
     fun process(
         classDef: DexBackedClassDef,
         methodContexts: Map<String, MethodContext>
     ) {
-        if (!isContentProviderClass(classDef.type)) return
+        if (!DexUtils.isSubclassOfAny(classDef.type, DexUtils.PROVIDER_BASE_CLASSES, classHierarchy)) return
 
-        DexUtils.extractStaticStringArrayFields(classDef, sharedStaticStringArrays)
+        if (preScannedClasses.add(classDef.type)) {
+            DexUtils.extractStaticStringArrayFields(classDef, staticStringArrays, taintEngine)
+        }
 
-        // Pass A: Scan helper methods on this provider class first so query()/insert()/update()
-        // can attribute each helper's columns and ContentValues keys to the exact calling method.
         val helperColumnsByMethodKey = mutableMapOf<String, Set<String>>()
         val helperCvKeysByMethodKey = mutableMapOf<String, Set<String>>()
         val helperQueryCols = mutableSetOf<String>()
@@ -94,16 +89,16 @@ class ContentProviderCrudExtractor(
         var hasQueryMethod = false
 
         for (method in classDef.methods) {
-            val impl = method.implementation ?: continue
+            if (method.implementation == null) continue
             val ctx = methodContexts[MethodContext.keyFor(method)]
-            val instructions = ctx?.instructions ?: impl.instructions.toList()
+                ?: taintEngine.getMethodContext(method)
+                ?: continue
+            val instructions = ctx.instructions
             if (instructions.isEmpty()) continue
 
             val methodName = method.name
             if (methodName == "call" && isProviderCallOverride(method)) {
-                val cfg = ctx?.cfg ?: MethodCFG(instructions, impl.tryBlocks)
-                val cfgStrings = ctx?.cfgStrings ?: cfg.computeStringRegisters()
-                processProviderCallOverride(classDef, method, impl.registerCount, instructions, cfgStrings, cfg.successors)
+                processProviderCallOverride(classDef, method, ctx)
                 continue
             }
 
@@ -129,22 +124,17 @@ class ContentProviderCrudExtractor(
 
             if (operation == "QUERY" || operation == "INSERT" || operation == "UPDATE") continue
 
-            val cfg = ctx?.cfg ?: MethodCFG(instructions, impl.tryBlocks)
-            val cfgStrings = ctx?.cfgStrings ?: cfg.computeStringRegisters()
-
             if (operation != null) {
                 when (operation) {
-                    "OPEN_FILE" -> processOpenFile(classDef, method, impl.registerCount, instructions, cfg, cfgStrings)
-                    else -> processLegacy(classDef, methodName, operation, instructions, cfgStrings, emptyMap())
+                    "OPEN_FILE" -> processOpenFile(classDef, method, ctx)
+                    else -> processLegacy(classDef, methodName, operation, ctx, emptyMap())
                 }
             } else if (methodName != "<clinit>") {
                 val mKey = MethodContext.keyFor(method)
                 val mCols = mutableSetOf<String>()
                 collectQuerySignals(
                     classDef = classDef,
-                    instructions = instructions,
-                    cfg = cfg,
-                    cfgStrings = cfgStrings,
+                    ctx = ctx,
                     dispatch = null,
                     helperColumnsByMethodKey = emptyMap(),
                     projectionColumns = mCols,
@@ -156,36 +146,29 @@ class ContentProviderCrudExtractor(
                     helperQueryCols.addAll(mCols)
                 }
                 val mCvKeys = mutableSetOf<String>()
-                collectContentValuesKeys(instructions, cfgStrings, mCvKeys)
+                collectContentValuesKeys(ctx, mCvKeys)
                 if (mCvKeys.isNotEmpty()) {
                     helperCvKeysByMethodKey[mKey] = mCvKeys
                 }
             }
         }
 
-        // Pass B: Process query() with UriMatcher match-code scoping and insert()/update() with helper attribution
         for (method in queryMethods) {
-            val impl = method.implementation ?: continue
             val ctx = methodContexts[MethodContext.keyFor(method)]
-            val instructions = ctx?.instructions ?: impl.instructions.toList()
-            if (instructions.isEmpty()) continue
-            val cfg = ctx?.cfg ?: MethodCFG(instructions, impl.tryBlocks)
-            val cfgStrings = ctx?.cfgStrings ?: cfg.computeStringRegisters()
-            val cfgInts = ctx?.cfgInts ?: cfg.computeIntRegisters()
-            processQuery(classDef, method.name, instructions, cfg, cfgStrings, cfgInts, helperColumnsByMethodKey)
+                ?: taintEngine.getMethodContext(method)
+                ?: continue
+            if (ctx.instructions.isEmpty()) continue
+            processQuery(classDef, method.name, ctx, helperColumnsByMethodKey)
         }
 
         for ((method, op) in writeMethods) {
-            val impl = method.implementation ?: continue
             val ctx = methodContexts[MethodContext.keyFor(method)]
-            val instructions = ctx?.instructions ?: impl.instructions.toList()
-            if (instructions.isEmpty()) continue
-            val cfg = ctx?.cfg ?: MethodCFG(instructions, impl.tryBlocks)
-            val cfgStrings = ctx?.cfgStrings ?: cfg.computeStringRegisters()
-            processLegacy(classDef, method.name, op, instructions, cfgStrings, helperCvKeysByMethodKey)
+                ?: taintEngine.getMethodContext(method)
+                ?: continue
+            if (ctx.instructions.isEmpty()) continue
+            processLegacy(classDef, method.name, op, ctx, helperCvKeysByMethodKey)
         }
 
-        // Merge helper-discovered query signals into the provider's aggregate QUERY op
         if (helperQueryCols.isNotEmpty() || helperSelections.isNotEmpty() || helperSortOrders.isNotEmpty()) {
             if (hasQueryMethod || helperQueryCols.isNotEmpty()) {
                 mergeOrAddCrud(
@@ -211,23 +194,28 @@ class ContentProviderCrudExtractor(
     private fun processProviderCallOverride(
         classDef: DexBackedClassDef,
         method: DexBackedMethod,
-        registerCount: Int,
-        instructions: List<Instruction>,
-        cfgStrings: Array<Map<Int, String>?>,
-        successors: Array<IntArray>
+        ctx: MethodContext
     ) {
         val paramCount = method.parameterTypes.size
         val methodParamIdx = if (paramCount == 4) 1 else 0
-        val totalWords = 1 + paramCount
-        val methodParamReg = registerCount - totalWords + 1 + methodParamIdx
-        if (methodParamReg < 0) return
+        val firstReg = DexUtils.firstParamReg(
+            method.parameterTypes, isStatic = false, registerCount = ctx.implementation.registerCount
+        )
+        val methodParamReg = firstReg + DexUtils.paramIndexToWordPos(
+            method.parameterTypes, isStatic = false, paramIndex = methodParamIdx
+        )
+        if (firstReg < 0 || methodParamReg < 0) return
 
-        val scan = ForwardValueScanner.scanStringValues(instructions, 0, methodParamReg, cfgStrings, successors)
+        val instructions = ctx.instructions
+        val resolvedStrings = ctx.resolvedStrings
+        val successors = ctx.feasibleSuccessors
+
+        val scan = ForwardValueScanner.scanStringValues(instructions, 0, methodParamReg, resolvedStrings, successors)
         val discoveredMethods = scan.values.toMutableSet()
         if (discoveredMethods.isEmpty()) {
             discoveredMethods.addAll(
                 ForwardValueScanner.resolveStringEnumValues(
-                    classIndex, instructions, 0, methodParamReg, cfgStrings, successors
+                    taintEngine, instructions, 0, methodParamReg, successors
                 )
             )
         }
@@ -250,19 +238,26 @@ class ContentProviderCrudExtractor(
         }
     }
 
+    private fun resolveString(ctx: MethodContext, idx: Int, reg: Int): String? =
+        ctx.resolvedStrings[idx]?.get(reg) ?: DexUtils.resolveStringOrStaticField(
+            ctx.instructions, ctx.cfg, ctx.resolvedStrings, idx, reg, taintEngine::resolveStaticStringField
+        )
+
     private fun processLegacy(
         classDef: DexBackedClassDef,
         methodName: String,
         operation: String,
-        instructions: List<Instruction>,
-        cfgStrings: Array<Map<Int, String>?>,
+        ctx: MethodContext,
         helperCvKeysByMethodKey: Map<String, Set<String>>
     ) {
+        val instructions = ctx.instructions
+        val reachable = ctx.feasibleFlow.reachable
         val contentValuesKeys = mutableSetOf<String>()
         val mimeTypes = mutableSetOf<String>()
         val selectionTemplates = mutableSetOf<String>()
 
         for ((i, instr) in instructions.withIndex()) {
+            if (!reachable[i]) continue
             if (instr !is ReferenceInstruction) continue
             when (val ref = instr.reference) {
                 is MethodReference -> {
@@ -270,7 +265,7 @@ class ContentProviderCrudExtractor(
                         (ref.name.startsWith("get") || ref.name == "containsKey" || ref.name == "put")
                     ) {
                         val keyReg = DexUtils.getArgReg(instr, 1) ?: continue
-                        val key = cfgStrings[i]?.get(keyReg) ?: continue
+                        val key = resolveString(ctx, i, keyReg) ?: continue
                         if (key.isNotBlank()) contentValuesKeys.add(key)
                     } else if (ref.definingClass == classDef.type && helperCvKeysByMethodKey.isNotEmpty()) {
                         val key = "${ref.name}(${ref.parameterTypes.joinToString("")})${ref.returnType}"
@@ -316,18 +311,19 @@ class ContentProviderCrudExtractor(
     }
 
     private fun collectContentValuesKeys(
-        instructions: List<Instruction>,
-        cfgStrings: Array<Map<Int, String>?>,
+        ctx: MethodContext,
         contentValuesKeys: MutableSet<String>
     ) {
-        for ((i, instr) in instructions.withIndex()) {
+        val reachable = ctx.feasibleFlow.reachable
+        for ((i, instr) in ctx.instructions.withIndex()) {
+            if (!reachable[i]) continue
             if (instr !is ReferenceInstruction) continue
             val ref = instr.reference as? MethodReference ?: continue
             if (ref.definingClass == "Landroid/content/ContentValues;" &&
                 (ref.name.startsWith("get") || ref.name == "containsKey" || ref.name == "put")
             ) {
                 val keyReg = DexUtils.getArgReg(instr, 1) ?: continue
-                val key = cfgStrings[i]?.get(keyReg) ?: continue
+                val key = resolveString(ctx, i, keyReg) ?: continue
                 if (key.isNotBlank()) contentValuesKeys.add(key)
             }
         }
@@ -336,22 +332,17 @@ class ContentProviderCrudExtractor(
     private fun processQuery(
         classDef: DexBackedClassDef,
         methodName: String,
-        instructions: List<Instruction>,
-        cfg: MethodCFG,
-        cfgStrings: Array<Map<Int, String>?>,
-        cfgInts: Array<Map<Int, Int>?>,
+        ctx: MethodContext,
         helperColumnsByMethodKey: Map<String, Set<String>>
     ) {
         val projectionColumns = mutableSetOf<String>()
         val selectionTemplates = mutableSetOf<String>()
         val sortOrders = mutableSetOf<String>()
-        val dispatch = DexUtils.detectUriMatcherDispatch(instructions, cfg, cfgInts)
+        val dispatch = DexUtils.detectUriMatcherDispatch(ctx.instructions, ctx.cfg, ctx.cfgInts)
 
         collectQuerySignals(
             classDef = classDef,
-            instructions = instructions,
-            cfg = cfg,
-            cfgStrings = cfgStrings,
+            ctx = ctx,
             dispatch = dispatch,
             helperColumnsByMethodKey = helperColumnsByMethodKey,
             projectionColumns = projectionColumns,
@@ -375,15 +366,19 @@ class ContentProviderCrudExtractor(
 
     private fun collectQuerySignals(
         classDef: DexBackedClassDef,
-        instructions: List<Instruction>,
-        cfg: MethodCFG,
-        cfgStrings: Array<Map<Int, String>?>,
+        ctx: MethodContext,
         dispatch: DexUtils.UriMatcherDispatch?,
         helperColumnsByMethodKey: Map<String, Set<String>>,
         projectionColumns: MutableSet<String>,
         selectionTemplates: MutableSet<String>,
         sortOrders: MutableSet<String>
     ) {
+        val instructions = ctx.instructions
+        val cfg = ctx.cfg
+        val resolvedStrings = ctx.resolvedStrings
+        val cfgInts = ctx.cfgInts
+        val reachable = ctx.feasibleFlow.reachable
+
         fun recordColumns(instrIndex: Int, cols: Collection<String>) {
             if (cols.isEmpty()) return
             projectionColumns.addAll(cols)
@@ -395,6 +390,7 @@ class ContentProviderCrudExtractor(
         }
 
         for ((i, instr) in instructions.withIndex()) {
+            if (!reachable[i]) continue
             if (instr !is ReferenceInstruction) continue
             when (val ref = instr.reference) {
                 is MethodReference -> {
@@ -408,7 +404,9 @@ class ContentProviderCrudExtractor(
                         if (arrayReg != null) {
                             recordColumns(
                                 i,
-                                DexUtils.extractStringArray(instructions, cfg, cfgStrings, i, arrayReg, sharedStaticStringArrays)
+                                DexUtils.extractStringArray(
+                                    instructions, cfg, resolvedStrings, i, arrayReg, staticStringArrays, cfgInts
+                                )
                             )
                         }
                     }
@@ -420,7 +418,7 @@ class ContentProviderCrudExtractor(
                         ref.parameterTypes[0].toString() == "Ljava/lang/String;"
                     ) {
                         val colReg = DexUtils.getArgReg(instr, 1)
-                        val col = colReg?.let { cfgStrings[i]?.get(it) }
+                        val col = colReg?.let { resolveString(ctx, i, it) }
                         if (!col.isNullOrBlank()) recordColumns(i, listOf(col))
                     }
 
@@ -433,7 +431,9 @@ class ContentProviderCrudExtractor(
                             if (arrayReg != null) {
                                 recordColumns(
                                     i,
-                                    DexUtils.extractStringArray(instructions, cfg, cfgStrings, i, arrayReg, sharedStaticStringArrays)
+                                    DexUtils.extractStringArray(
+                                        instructions, cfg, resolvedStrings, i, arrayReg, staticStringArrays, cfgInts
+                                    )
                                 )
                             }
                         }
@@ -463,96 +463,27 @@ class ContentProviderCrudExtractor(
     private fun processOpenFile(
         classDef: DexBackedClassDef,
         method: DexBackedMethod,
-        registerCount: Int,
-        instructions: List<Instruction>,
-        cfg: MethodCFG,
-        cfgStrings: Array<Map<Int, String>?>
+        ctx: MethodContext
     ) {
-        // openFile(Uri, String mode[, CancellationSignal]),
-        // openDocument(String docId, String mode, CancellationSignal),
-        // openAssetFile(Uri, String mode[, CancellationSignal]) all pass mode at paramIndex = 1.
-        // openTypedAssetFile(Uri, String mimeTypeFilter, Bundle[, CancellationSignal]) does not take a mode.
         if (method.name == "openTypedAssetFile") return
         val params = method.parameterTypes
         if (params.size < 2 || params[1].toString() != "Ljava/lang/String;") return
 
-        var totalWords = 1
-        for (pt in params) {
-            val s = pt.toString()
-            totalWords += if (s == "J" || s == "D") 2 else 1
-        }
-        val modeParamReg = registerCount - totalWords +
-            DexUtils.paramIndexToWordPos(params, isStatic = false, paramIndex = 1)
-        if (modeParamReg < 0) return
+        val firstReg = DexUtils.firstParamReg(
+            params, isStatic = false, registerCount = ctx.implementation.registerCount
+        )
+        val modeParamReg = firstReg + DexUtils.paramIndexToWordPos(params, isStatic = false, paramIndex = 1)
+        if (firstReg < 0 || modeParamReg < 0) return
 
-        val modes = mutableSetOf<String>()
-
-        // 1. CFG-tracked equality / switch / startsWith comparisons on the mode parameter register
-        val scan = ForwardValueScanner.scanStringValues(instructions, 0, modeParamReg, cfgStrings, cfg.successors)
-        for (v in scan.values) {
-            if (v in validOpenFileModes) modes.add(v)
-        }
-
-        // 2. Also trace String.contains / StringsKt.contains on the mode parameter register via CFG
-        val visited = mutableSetOf<Long>()
-        val queue = ArrayDeque<Long>()
-        fun pack(idx: Int, reg: Int): Long = (idx.toLong() shl 32) or (reg.toLong() and 0xFFFFFFFFL)
-        if (instructions.isNotEmpty()) {
-            val init = pack(0, modeParamReg)
-            visited.add(init)
-            queue.add(init)
-        }
-        while (queue.isNotEmpty()) {
-            val st = queue.removeFirst()
-            val idx = (st ushr 32).toInt()
-            val reg = st.toInt()
-            val instr = instructions[idx]
-
-            if (DexUtils.isMoveObject(instr.opcode) && instr is TwoRegisterInstruction) {
-                when {
-                    instr.registerB == reg -> {
-                        for (s in cfg.successors[idx]) {
-                            val a = pack(s, instr.registerA)
-                            if (visited.add(a)) queue.add(a)
-                            if (instr.registerA != reg) {
-                                val b = pack(s, reg)
-                                if (visited.add(b)) queue.add(b)
-                            }
-                        }
-                    }
-                    instr.registerA == reg -> Unit
-                    else -> for (s in cfg.successors[idx]) {
-                        val n = pack(s, reg)
-                        if (visited.add(n)) queue.add(n)
-                    }
-                }
-                continue
-            }
-            if (DexUtils.overwritesRegister(instr, reg)) continue
-
-            if (instr is ReferenceInstruction) {
-                val ref = instr.reference as? MethodReference
-                if (ref != null) {
-                    val isContains = (ref.definingClass == "Ljava/lang/String;" &&
-                        (ref.name == "contains" || ref.name == "indexOf")) ||
-                        (ref.definingClass == "Lkotlin/text/StringsKt;" &&
-                            (ref.name == "contains" || ref.name == "contains\$default"))
-                    if (isContains && DexUtils.getArgReg(instr, 0) == reg) {
-                        val needleReg = DexUtils.getArgReg(instr, 1)
-                        val needle = needleReg?.let { cfgStrings[idx]?.get(it) }
-                        if (needle != null && needle in validOpenFileModes) {
-                            modes.add(needle)
-                        }
-                    }
-                }
-            }
-
-            for (s in cfg.successors[idx]) {
-                val n = pack(s, reg)
-                if (visited.add(n)) queue.add(n)
-            }
-        }
-
+        val scan = ForwardValueScanner.scanStringValues(
+            instructions = ctx.instructions,
+            startIndex = 0,
+            resultReg = modeParamReg,
+            cfgStrings = ctx.resolvedStrings,
+            successors = ctx.feasibleSuccessors,
+            includeContainsChecks = true
+        )
+        val modes = scan.values.filterTo(mutableSetOf()) { it in validOpenFileModes }
         if (modes.isEmpty()) return
 
         mergeOrAddCrud(
@@ -588,14 +519,4 @@ class ContentProviderCrudExtractor(
     fun getProviderCallResults(): List<ContentProviderCallInfo> = providerCallResults.toList()
     fun getColumnsByMatchCode(): Map<String, List<String>> =
         columnsByMatchCode.mapValues { (_, cols) -> cols.toList() }
-
-    private fun isContentProviderClass(className: String): Boolean {
-        var current: String? = className
-        val visited = mutableSetOf<String>()
-        while (current != null && visited.add(current)) {
-            if (current in PROVIDER_BASE_CLASSES) return true
-            current = classHierarchy[current]
-        }
-        return false
-    }
 }

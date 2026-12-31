@@ -9,11 +9,13 @@ import com.droidprobe.app.data.model.WebViewBridgeInfo
 
 /**
  * Extracts WebView JS-to-Native bridges (`@JavascriptInterface` methods + `WebView.addJavascriptInterface`
- * registrations) using CFG string and concrete-type resolution.
+ * registrations) using [MethodContext] feasible-flow, dynamic string, and concrete-type resolution.
  */
 class WebViewBridgeExtractor(
-    private val classHierarchy: Map<String, String>
+    private val taintEngine: InterproceduralTaintEngine
 ) {
+    private val classHierarchy: Map<String, String> get() = taintEngine.classHierarchy
+
     // Smali class -> list of @JavascriptInterface method signatures
     private val jsInterfaceMethodsByClass = linkedMapOf<String, MutableList<String>>()
     private val matchedBridgeClasses = mutableSetOf<String>()
@@ -42,36 +44,45 @@ class WebViewBridgeExtractor(
         methodContexts: Map<String, MethodContext>
     ) {
         for (method in classDef.methods) {
-            val impl = method.implementation ?: continue
+            if (method.implementation == null) continue
             val ctx = methodContexts[MethodContext.keyFor(method)]
-            val instructions = ctx?.instructions ?: impl.instructions.toList()
+                ?: taintEngine.getMethodContext(method)
+                ?: continue
+            val instructions = ctx.instructions
             if (instructions.isEmpty()) continue
 
             val hasAddJs = instructions.any { ins ->
                 val ref = (ins as? ReferenceInstruction)?.reference as? MethodReference ?: return@any false
-                ref.name == "addJavascriptInterface" && ref.parameterTypes.size == 2 && isWebViewClass(ref.definingClass)
+                ref.name == "addJavascriptInterface" && ref.parameterTypes.size == 2 &&
+                    DexUtils.isSubclassOf(ref.definingClass, DexUtils.WEBVIEW_CLASS, classHierarchy)
             }
             if (!hasAddJs) continue
 
-            val cfg = ctx?.cfg ?: MethodCFG(instructions, impl.tryBlocks)
-            val cfgStrings = ctx?.cfgStrings ?: cfg.computeStringRegisters()
+            val cfg = ctx.cfg
+            val feasibleFlow = ctx.feasibleFlow
+            val resolvedStrings = ctx.resolvedStrings
 
             for ((i, instr) in instructions.withIndex()) {
+                if (!feasibleFlow.reachable[i]) continue
                 if (instr !is ReferenceInstruction) continue
                 val ref = instr.reference as? MethodReference ?: continue
                 if (ref.name != "addJavascriptInterface" || ref.parameterTypes.size != 2) continue
-                if (!isWebViewClass(ref.definingClass)) continue
+                if (!DexUtils.isSubclassOf(ref.definingClass, DexUtils.WEBVIEW_CLASS, classHierarchy)) continue
 
                 val objReg = DexUtils.getArgReg(instr, 1)
                 val nameReg = DexUtils.getArgReg(instr, 2)
 
                 val jsName = nameReg?.let { reg ->
-                    cfgStrings[i]?.get(reg) ?: cfg.findReachingDefs(i, reg).firstNotNullOfOrNull { defIdx ->
-                        val d = instructions[defIdx]
-                        if ((d.opcode == Opcode.CONST_STRING || d.opcode == Opcode.CONST_STRING_JUMBO) &&
-                            d is ReferenceInstruction
-                        ) (d.reference as? StringReference)?.string else null
-                    }
+                    resolvedStrings[i]?.get(reg)
+                        ?: DexUtils.resolveStringOrStaticField(
+                            instructions, cfg, resolvedStrings, i, reg, taintEngine::resolveStaticStringField
+                        )
+                        ?: cfg.findReachingDefs(i, reg).firstNotNullOfOrNull { defIdx ->
+                            val d = instructions[defIdx]
+                            if ((d.opcode == Opcode.CONST_STRING || d.opcode == Opcode.CONST_STRING_JUMBO) &&
+                                d is ReferenceInstruction
+                            ) (d.reference as? StringReference)?.string else null
+                        }
                 }
 
                 val bridgeClass = objReg?.let { reg ->
@@ -82,7 +93,7 @@ class WebViewBridgeExtractor(
                         reg = reg,
                         definingClass = classDef.type,
                         method = method,
-                        impl = impl,
+                        impl = ctx.implementation,
                         excludedBaseTypes = setOf("Ljava/lang/Object;")
                     )
                 }
@@ -155,21 +166,9 @@ class WebViewBridgeExtractor(
         }
     }
 
-    private fun isWebViewClass(type: String): Boolean {
-        if (type == "Landroid/webkit/WebView;") return true
-        var cur: String? = type
-        val visited = mutableSetOf<String>()
-        while (cur != null && visited.add(cur)) {
-            if (cur == "Landroid/webkit/WebView;") return true
-            cur = classHierarchy[cur]
-        }
-        return false
-    }
-
     private fun formatShortType(smaliType: String): String = when {
         smaliType.startsWith("[") -> "${formatShortType(smaliType.substring(1))}[]"
-        smaliType.startsWith("L") && smaliType.endsWith(";") ->
-            smaliType.removePrefix("L").removeSuffix(";").substringAfterLast('/')
+        smaliType.startsWith("L") && smaliType.endsWith(";") -> DexUtils.shortClassName(smaliType)
         smaliType == "Z" -> "boolean"
         smaliType == "B" -> "byte"
         smaliType == "S" -> "short"

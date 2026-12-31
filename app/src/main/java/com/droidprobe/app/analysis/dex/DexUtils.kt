@@ -72,6 +72,140 @@ object DexUtils {
             opcode == Opcode.MOVE_FROM16 ||
             opcode == Opcode.MOVE_16
 
+    fun isMoveWide(op: Opcode): Boolean =
+        op == Opcode.MOVE_WIDE || op == Opcode.MOVE_WIDE_FROM16 || op == Opcode.MOVE_WIDE_16
+
+    fun isReturnValueOpcode(op: Opcode): Boolean =
+        op == Opcode.RETURN_OBJECT || op == Opcode.RETURN || op == Opcode.RETURN_WIDE
+
+    fun isIgetOpcode(op: Opcode): Boolean =
+        op == Opcode.IGET_OBJECT || op == Opcode.IGET || op == Opcode.IGET_WIDE ||
+            op == Opcode.IGET_BOOLEAN || op == Opcode.IGET_BYTE ||
+            op == Opcode.IGET_CHAR || op == Opcode.IGET_SHORT
+
+    fun isSgetOpcode(op: Opcode): Boolean =
+        op == Opcode.SGET_OBJECT || op == Opcode.SGET || op == Opcode.SGET_WIDE ||
+            op == Opcode.SGET_BOOLEAN || op == Opcode.SGET_BYTE ||
+            op == Opcode.SGET_CHAR || op == Opcode.SGET_SHORT
+
+    fun isIputOpcode(op: Opcode): Boolean =
+        op == Opcode.IPUT_OBJECT || op == Opcode.IPUT || op == Opcode.IPUT_WIDE ||
+            op == Opcode.IPUT_BOOLEAN || op == Opcode.IPUT_BYTE ||
+            op == Opcode.IPUT_CHAR || op == Opcode.IPUT_SHORT
+
+    fun isSputOpcode(op: Opcode): Boolean =
+        op == Opcode.SPUT_OBJECT || op == Opcode.SPUT || op == Opcode.SPUT_WIDE ||
+            op == Opcode.SPUT_BOOLEAN || op == Opcode.SPUT_BYTE ||
+            op == Opcode.SPUT_CHAR || op == Opcode.SPUT_SHORT
+
+    fun isNumericCastOpcode(op: Opcode): Boolean =
+        op == Opcode.INT_TO_LONG || op == Opcode.INT_TO_FLOAT || op == Opcode.INT_TO_DOUBLE ||
+            op == Opcode.LONG_TO_INT || op == Opcode.LONG_TO_FLOAT || op == Opcode.LONG_TO_DOUBLE ||
+            op == Opcode.FLOAT_TO_INT || op == Opcode.FLOAT_TO_LONG || op == Opcode.FLOAT_TO_DOUBLE ||
+            op == Opcode.DOUBLE_TO_INT || op == Opcode.DOUBLE_TO_LONG || op == Opcode.DOUBLE_TO_FLOAT ||
+            op == Opcode.INT_TO_BYTE || op == Opcode.INT_TO_CHAR || op == Opcode.INT_TO_SHORT
+
+    fun isAputOpcode(op: Opcode): Boolean =
+        op == Opcode.APUT_OBJECT || op == Opcode.APUT || op == Opcode.APUT_WIDE ||
+            op == Opcode.APUT_BOOLEAN || op == Opcode.APUT_BYTE ||
+            op == Opcode.APUT_CHAR || op == Opcode.APUT_SHORT
+
+    fun isAgetOpcode(op: Opcode): Boolean =
+        op == Opcode.AGET_OBJECT || op == Opcode.AGET || op == Opcode.AGET_WIDE ||
+            op == Opcode.AGET_BOOLEAN || op == Opcode.AGET_BYTE ||
+            op == Opcode.AGET_CHAR || op == Opcode.AGET_SHORT
+
+    fun isInvokeOpcode(op: Opcode): Boolean =
+        op == Opcode.INVOKE_VIRTUAL || op == Opcode.INVOKE_VIRTUAL_RANGE ||
+            op == Opcode.INVOKE_DIRECT || op == Opcode.INVOKE_DIRECT_RANGE ||
+            op == Opcode.INVOKE_STATIC || op == Opcode.INVOKE_STATIC_RANGE ||
+            op == Opcode.INVOKE_INTERFACE || op == Opcode.INVOKE_INTERFACE_RANGE ||
+            op == Opcode.INVOKE_SUPER || op == Opcode.INVOKE_SUPER_RANGE
+
+    /** Get `move-result` / `move-result-object` / `move-result-wide` destination register after a call. */
+    fun getMoveResultRegister(instructions: List<Instruction>, callIndex: Int): Int? {
+        if (callIndex + 1 >= instructions.size) return null
+        val next = instructions[callIndex + 1]
+        val op = next.opcode
+        return if ((op == Opcode.MOVE_RESULT_OBJECT || op == Opcode.MOVE_RESULT || op == Opcode.MOVE_RESULT_WIDE) &&
+            next is OneRegisterInstruction
+        ) next.registerA else null
+    }
+
+    /** True if any argument register starting at [startPos] is present in [regs]. */
+    fun hasAnyRegIn(instr: Instruction, regs: Set<Int>, startPos: Int = 0): Boolean {
+        val count = getArgCount(instr)
+        for (pos in startPos until count) {
+            val r = getArgReg(instr, pos) ?: break
+            if (r in regs) return true
+        }
+        return false
+    }
+
+    /** Monotonically merge [incoming] register IDs into `arr[target]` and schedule [target] if changed. */
+    fun mergeIntSet(
+        arr: Array<MutableSet<Int>?>,
+        wl: ArrayDeque<Int>,
+        inWl: BooleanArray,
+        target: Int,
+        incoming: Set<Int>
+    ) {
+        if (target !in arr.indices) return
+        val existing = arr[target]
+        if (existing == null) {
+            arr[target] = incoming.toMutableSet()
+            if (!inWl[target]) {
+                wl.add(target)
+                inWl[target] = true
+            }
+        } else if (existing.addAll(incoming)) {
+            if (!inWl[target]) {
+                wl.add(target)
+                inWl[target] = true
+            }
+        }
+    }
+
+    /** Total argument register word count (including `this` for instance methods). */
+    fun totalParamWords(paramTypes: List<CharSequence>, isStatic: Boolean): Int {
+        var total = if (isStatic) 0 else 1
+        for (pt in paramTypes) {
+            val s = pt.toString()
+            total += if (s == "J" || s == "D") 2 else 1
+        }
+        return total
+    }
+
+    /** Starting register index for parameter word 0 (`p0`), or negative if invalid. */
+    fun firstParamReg(paramTypes: List<CharSequence>, isStatic: Boolean, registerCount: Int): Int =
+        registerCount - totalParamWords(paramTypes, isStatic)
+
+    /** Starting register index for parameter word 0 (`p0`) of [method]/[impl], or negative if invalid. */
+    fun firstParamReg(
+        method: com.android.tools.smali.dexlib2.iface.Method,
+        impl: com.android.tools.smali.dexlib2.iface.MethodImplementation
+    ): Int = firstParamReg(method.parameterTypes, (method.accessFlags and 0x0008) != 0, impl.registerCount)
+
+    /** Map 0-based parameter word index (0 = `this` for instance methods) to Dalvik register number. */
+    fun parameterWordToReg(
+        method: com.android.tools.smali.dexlib2.iface.Method,
+        impl: com.android.tools.smali.dexlib2.iface.MethodImplementation
+    ): Map<Int, Int> {
+        val isStatic = (method.accessFlags and 0x0008) != 0
+        val totalWords = totalParamWords(method.parameterTypes, isStatic)
+        val first = impl.registerCount - totalWords
+        if (first < 0) return emptyMap()
+        val map = LinkedHashMap<Int, Int>(method.parameterTypes.size + 1)
+        if (!isStatic) map[0] = first
+        var word = if (isStatic) 0 else 1
+        for (pt in method.parameterTypes) {
+            map[word] = first + word
+            val s = pt.toString()
+            word += if (s == "J" || s == "D") 2 else 1
+        }
+        return map
+    }
+
     /**
      * Map an invoke argument word slot (0-based, including `this` for instance calls)
      * to the explicit parameter index in `ref.parameterTypes`, accounting for wide (`J`/`D`) params.
@@ -99,6 +233,25 @@ object DexUtils {
         return pos
     }
 
+    fun smaliToJava(smali: String): String =
+        smali.removePrefix("L").removeSuffix(";").replace('/', '.')
+
+    fun javaToSmali(javaName: String): String =
+        if (javaName.startsWith("L") && javaName.endsWith(";")) javaName
+        else "L${javaName.replace('.', '/')};"
+
+    fun shortClassName(smali: String): String =
+        smali.removePrefix("L").removeSuffix(";").substringAfterLast('/')
+
+    fun methodSignatureKey(cls: String, name: String, paramTypes: List<CharSequence>): String =
+        "$cls->$name(${paramTypes.joinToString("")})"
+
+    fun methodSignatureKey(ref: MethodReference): String =
+        methodSignatureKey(ref.definingClass, ref.name, ref.parameterTypes)
+
+    fun methodRefKey(ref: MethodReference): String =
+        "${ref.definingClass}->${ref.name}(${ref.parameterTypes.joinToString("")})${ref.returnType}"
+
     /**
      * Resolve a `Uri` register back to its string value along CFG reaching definitions
      * (via `Uri.parse`, `Uri.withAppendedPath`, or a known static `CONTENT_URI` field map).
@@ -110,6 +263,7 @@ object DexUtils {
         fromIdx: Int,
         reg: Int,
         staticUriFields: Map<String, String> = emptyMap(),
+        staticStringResolver: ((FieldReference) -> String?)? = null,
         depth: Int = 0
     ): String? {
         if (depth > 4) return null
@@ -124,15 +278,25 @@ object DexUtils {
                 val ref = (invoke as? ReferenceInstruction)?.reference as? MethodReference ?: continue
                 if (ref.definingClass == "Landroid/net/Uri;" && ref.name == "parse" && ref.parameterTypes.size == 1) {
                     val argReg = getArgReg(invoke, 0) ?: continue
-                    cfgStrings[defIdx - 1]?.get(argReg)?.let { return it }
+                    val resolved = cfgStrings[defIdx - 1]?.get(argReg)
+                        ?: staticStringResolver?.let {
+                            resolveStringOrStaticField(instructions, cfg, cfgStrings, defIdx - 1, argReg, it)
+                        }
+                    resolved?.let { return it }
                 } else if (ref.definingClass == "Landroid/net/Uri;" &&
                     ref.name == "withAppendedPath" && ref.parameterTypes.size == 2
                 ) {
                     val baseReg = getArgReg(invoke, 0) ?: continue
                     val segReg = getArgReg(invoke, 1) ?: continue
-                    val seg = cfgStrings[defIdx - 1]?.get(segReg) ?: continue
-                    val base = resolveUriString(instructions, cfg, cfgStrings, defIdx - 1, baseReg, staticUriFields, depth + 1)
+                    val seg = cfgStrings[defIdx - 1]?.get(segReg)
+                        ?: staticStringResolver?.let {
+                            resolveStringOrStaticField(instructions, cfg, cfgStrings, defIdx - 1, segReg, it)
+                        }
                         ?: continue
+                    val base = resolveUriString(
+                        instructions, cfg, cfgStrings, defIdx - 1, baseReg,
+                        staticUriFields, staticStringResolver, depth + 1
+                    ) ?: continue
                     return "${base.trimEnd('/')}/${seg.trimStart('/')}"
                 }
             }
@@ -470,12 +634,7 @@ object DexUtils {
         // Fall back to incoming method parameter / `this` type when reg reaches method entry unmodified
         if (method != null && impl != null && definingClass != null) {
             val isStatic = (method.accessFlags and 0x0008) != 0
-            var totalWords = if (isStatic) 0 else 1
-            for (pt in method.parameterTypes) {
-                val s = pt.toString()
-                totalWords += if (s == "J" || s == "D") 2 else 1
-            }
-            val firstParamReg = impl.registerCount - totalWords
+            val firstParamReg = firstParamReg(method.parameterTypes, isStatic, impl.registerCount)
             if (firstParamReg >= 0) {
                 val paramTypeByReg = mutableMapOf<Int, String>()
                 var wordOff = 0
@@ -512,17 +671,19 @@ object DexUtils {
      */
     fun extractStaticStringArrayFields(
         classDef: DexBackedClassDef,
-        targetMap: MutableMap<String, List<String>>
+        targetMap: MutableMap<String, List<String>>,
+        engine: InterproceduralTaintEngine? = null
     ) {
         val hasStringArrayField = classDef.staticFields.any { it.type == "[Ljava/lang/String;" }
         if (!hasStringArrayField) return
         val clinit = classDef.methods.find { it.name == "<clinit>" } ?: return
         val impl = clinit.implementation ?: return
-        val instructions = impl.instructions.toList()
+        val ctx = engine?.getMethodContext(clinit)
+        val instructions = ctx?.instructions ?: impl.instructions.toList()
         if (instructions.isEmpty()) return
 
-        val cfg = MethodCFG(instructions, impl.tryBlocks)
-        val cfgStrings = cfg.computeStringRegisters()
+        val cfg = ctx?.cfg ?: MethodCFG(instructions, impl.tryBlocks)
+        val cfgStrings = ctx?.resolvedStrings ?: cfg.computeStringRegisters()
 
         for ((i, instr) in instructions.withIndex()) {
             if (instr.opcode != Opcode.SPUT_OBJECT) continue
@@ -530,7 +691,7 @@ object DexUtils {
             val fieldRef = instr.reference as? FieldReference ?: continue
             if (fieldRef.type != "[Ljava/lang/String;") continue
 
-            val items = extractStringArray(instructions, cfg, cfgStrings, i, instr.registerA)
+            val items = extractStringArray(instructions, cfg, cfgStrings, i, instr.registerA, cfgInts = ctx?.cfgInts)
             if (items.isNotEmpty()) {
                 targetMap["${fieldRef.definingClass}->${fieldRef.name}"] = items
             }
@@ -606,7 +767,7 @@ object DexUtils {
         }
         if (matchCallIdx < 0) return null
 
-        val matchReg = ForwardValueScanner.getMoveResultRegister(instructions, matchCallIdx) ?: return null
+        val matchReg = getMoveResultRegister(instructions, matchCallIdx) ?: return null
         return resolveIntDispatchBranches(instructions, cfg, matchCallIdx + 2, matchReg, cfgInts)
     }
 
@@ -836,5 +997,81 @@ object DexUtils {
             type.startsWith("Lretrofit2/") ||
             type.startsWith("Lokhttp3/") ||
             type.startsWith("Lcom/squareup/okhttp/")
+    }
+
+    /** True if [className] is [ancestor] or extends [ancestor] along [classHierarchy]. */
+    fun isSubclassOf(
+        className: String,
+        ancestor: String,
+        classHierarchy: Map<String, String>
+    ): Boolean {
+        var cur: String? = className
+        val visited = mutableSetOf<String>()
+        while (cur != null && visited.add(cur)) {
+            if (cur == ancestor) return true
+            cur = classHierarchy[cur]
+        }
+        return false
+    }
+
+    /** True if [className] is in [ancestors] or extends any class in [ancestors] along [classHierarchy]. */
+    fun isSubclassOfAny(
+        className: String,
+        ancestors: Set<String>,
+        classHierarchy: Map<String, String>
+    ): Boolean {
+        var cur: String? = className
+        val visited = mutableSetOf<String>()
+        while (cur != null && visited.add(cur)) {
+            if (cur in ancestors) return true
+            cur = classHierarchy[cur]
+        }
+        return false
+    }
+
+    val CONTEXT_CLASSES: Set<String> = setOf(
+        "Landroid/content/Context;",
+        "Landroid/content/ContextWrapper;",
+        "Landroid/view/ContextThemeWrapper;",
+        "Landroid/app/Application;",
+        "Landroid/app/Activity;",
+        "Landroid/app/Service;",
+        "Landroid/app/IntentService;",
+        "Landroidx/activity/ComponentActivity;",
+        "Landroidx/fragment/app/FragmentActivity;",
+        "Landroidx/appcompat/app/AppCompatActivity;"
+    )
+
+    val PROVIDER_BASE_CLASSES: Set<String> = setOf(
+        "Landroid/content/ContentProvider;",
+        "Landroid/provider/DocumentsProvider;",
+        "Landroid/content/SearchRecentSuggestionsProvider;"
+    )
+
+    val RECEIVER_BASE_CLASSES: Set<String> = setOf(
+        "Landroid/content/BroadcastReceiver;",
+        "Landroid/appwidget/AppWidgetProvider;",
+        "Landroid/app/admin/DeviceAdminReceiver;",
+        "Landroidx/legacy/content/WakefulBroadcastReceiver;"
+    )
+
+    val FILE_PROVIDER_BASE_TYPES: Set<String> = setOf(
+        "Landroidx/core/content/FileProvider;",
+        "Landroid/support/v4/content/FileProvider;"
+    )
+
+    val BUNDLE_CLASSES: Set<String> = setOf(
+        "Landroid/os/Bundle;",
+        "Landroid/os/BaseBundle;",
+        "Landroid/os/PersistableBundle;"
+    )
+
+    const val WEBVIEW_CLASS: String = "Landroid/webkit/WebView;"
+
+    fun <T> commonPrefix(a: List<T>, b: List<T>): List<T> {
+        val len = minOf(a.size, b.size)
+        var k = 0
+        while (k < len && a[k] == b[k]) k++
+        return if (k == a.size) a else a.subList(0, k)
     }
 }
