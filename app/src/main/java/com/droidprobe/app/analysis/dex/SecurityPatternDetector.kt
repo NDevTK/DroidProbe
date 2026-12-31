@@ -1000,6 +1000,8 @@ class SecurityPatternDetector(
         val targetPackages: MutableSet<String> = linkedSetOf(),
         val targetComponents: MutableSet<String> = linkedSetOf(),
         val actions: MutableSet<String> = linkedSetOf(),
+        val extraKeys: MutableSet<String> = linkedSetOf(),
+        val mimeTypes: MutableSet<String> = linkedSetOf(),
         var carriesIncomingData: Boolean = false,
         var isOwnPackageBound: Boolean = false
     )
@@ -1212,7 +1214,30 @@ class SecurityPatternDetector(
                         }
                     }
                 }
+                "setType" -> {
+                    val mime = DexUtils.getArgReg(instr, 1)?.let { cfgStrings[i]?.get(it) }
+                    if (!mime.isNullOrEmpty()) {
+                        for (id in intentIds) {
+                            intentAccByObj.getOrPut(id) { OutgoingTargetAcc() }.mimeTypes.add(mime)
+                        }
+                    }
+                }
                 "putExtra", "putExtras", "setData", "setDataAndType" -> {
+                    if (mn == "putExtra") {
+                        val key = DexUtils.getArgReg(instr, 1)?.let { cfgStrings[i]?.get(it) }
+                        if (!key.isNullOrEmpty()) {
+                            for (id in intentIds) {
+                                intentAccByObj.getOrPut(id) { OutgoingTargetAcc() }.extraKeys.add(key)
+                            }
+                        }
+                    } else if (mn == "setDataAndType") {
+                        val mime = DexUtils.getArgReg(instr, 2)?.let { cfgStrings[i]?.get(it) }
+                        if (!mime.isNullOrEmpty()) {
+                            for (id in intentIds) {
+                                intentAccByObj.getOrPut(id) { OutgoingTargetAcc() }.mimeTypes.add(mime)
+                            }
+                        }
+                    }
                     if (taintedHere != null && hasAnyTaintedArg(instr, taintedHere, startPos = 1)) {
                         for (id in intentIds) {
                             intentAccByObj.getOrPut(id) { OutgoingTargetAcc() }.carriesIncomingData = true
@@ -1257,6 +1282,8 @@ class SecurityPatternDetector(
                 val pkgs = acc.targetPackages.ifEmpty { setOf<String?>(null) }
                 val comps = acc.targetComponents.ifEmpty { setOf<String?>(null) }
                 val acts = acc.actions.ifEmpty { setOf<String?>(null) }
+                val extraKeysList = acc.extraKeys.toList()
+                val mimeType = acc.mimeTypes.firstOrNull()
                 for (p in pkgs) {
                     if (ownPkg != null && p == ownPkg) {
                         if (acc.carriesIncomingData) {
@@ -1272,7 +1299,7 @@ class SecurityPatternDetector(
                     for (c in comps) {
                         for (a in acts) {
                             if (p == null && c == null && a == null) continue
-                            val key = "$classType|$methodName|${ref.name}|${p.orEmpty()}|${c.orEmpty()}|${a.orEmpty()}|${acc.carriesIncomingData}"
+                            val key = "$classType|$methodName|${ref.name}|${p.orEmpty()}|${c.orEmpty()}|${a.orEmpty()}|${extraKeysList.joinToString(",")}|${mimeType.orEmpty()}|${acc.carriesIncomingData}"
                             if (!seenOutgoing.add(key)) continue
                             outgoingIntents.add(
                                 OutgoingIntentInfo(
@@ -1282,6 +1309,8 @@ class SecurityPatternDetector(
                                     targetPackage = p,
                                     targetComponent = c,
                                     action = a,
+                                    extraKeys = extraKeysList,
+                                    mimeType = mimeType,
                                     carriesIncomingData = acc.carriesIncomingData
                                 )
                             )

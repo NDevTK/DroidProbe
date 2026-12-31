@@ -456,6 +456,257 @@ class SecurityAnalyzer {
                         )
                     }
                 }
+
+                "INTENT_RESULT_PROXY" -> {
+                    if (exportedComp == null) continue
+                    if (isSignatureProtected(exportedComp.permission, manifest)) continue
+                    if (seen.add("INTENT_RESULT_PROXY:${exportedComp.name}:${pattern.sourceMethod}")) {
+                        val hasPrivateGrantProvider = manifest.providers.any { !it.isExported && it.grantUriPermissions }
+                        val severity = if (hasPrivateGrantProvider) Severity.CRITICAL else Severity.HIGH
+                        val grantNote = if (hasPrivateGrantProvider) {
+                            " This app declares non-exported grantUriPermissions=true provider(s) that can be read/written via FLAG_GRANT_READ/WRITE_URI_PERMISSION."
+                        } else ""
+                        warnings.add(
+                            SecurityWarning(
+                                severity = severity,
+                                category = "INTENT_RESULT_PROXY",
+                                title = "Exported Activity echoes Intent via setResult()",
+                                description = "Exported ${exportedComp.name.substringAfterLast('.')} returns an attacker-influenced " +
+                                    "Intent through setResult(), enabling URI permission theft or result spoofing.$grantNote",
+                                componentName = exportedComp.name,
+                                sourceClass = pattern.sourceClass,
+                                evidence = pattern.detail
+                            )
+                        )
+                    }
+                }
+
+                "UNTRUSTED_PACKAGE_CODE_LOAD" -> {
+                    if (seen.add("UNTRUSTED_PACKAGE_CODE_LOAD:${pattern.sourceClass}:${pattern.sourceMethod}")) {
+                        val srcJava = smaliToJava(pattern.sourceClass)
+                        warnings.add(
+                            SecurityWarning(
+                                severity = Severity.CRITICAL,
+                                category = "UNTRUSTED_PACKAGE_CODE_LOAD",
+                                title = "Dynamic code loading from unverified package",
+                                description = "${srcJava.substringAfterLast('.')} calls " +
+                                    "createPackageContext() with CONTEXT_INCLUDE_CODE without verifying the target package's signing certificate, " +
+                                    "allowing arbitrary code execution by an attacker-installed app.",
+                                componentName = srcJava,
+                                sourceClass = pattern.sourceClass,
+                                evidence = pattern.detail
+                            )
+                        )
+                    }
+                }
+
+                "EXTERNAL_DEX_LOAD" -> {
+                    if (seen.add("EXTERNAL_DEX_LOAD:${pattern.sourceClass}:${pattern.sourceMethod}")) {
+                        val srcJava = smaliToJava(pattern.sourceClass)
+                        warnings.add(
+                            SecurityWarning(
+                                severity = Severity.CRITICAL,
+                                category = "EXTERNAL_DEX_LOAD",
+                                title = "Dynamic code loading from external/untrusted storage",
+                                description = "${srcJava.substringAfterLast('.')} loads DEX/native code " +
+                                    "from external storage or an untrusted path, enabling arbitrary code execution via file tampering.",
+                                componentName = srcJava,
+                                sourceClass = pattern.sourceClass,
+                                evidence = pattern.detail
+                            )
+                        )
+                    }
+                }
+
+                "ARBITRARY_FILE_WRITE" -> {
+                    if (exportedComp == null) continue
+                    if (isSignatureProtected(exportedComp.permission, manifest)) continue
+                    if (seen.add("ARBITRARY_FILE_WRITE:${exportedComp.name}:${pattern.sourceMethod}")) {
+                        val severity = if (exportedComp.permission == null) Severity.CRITICAL else Severity.HIGH
+                        warnings.add(
+                            SecurityWarning(
+                                severity = severity,
+                                category = "ARBITRARY_FILE_WRITE",
+                                title = "Arbitrary file write via incoming Intent/Uri",
+                                description = "Exported ${exportedComp.name.substringAfterLast('.')} passes attacker-controlled " +
+                                    "Intent/Uri path or filename data into a file-write sink without canonical-path validation, " +
+                                    "allowing arbitrary app file overwrite.",
+                                componentName = exportedComp.name,
+                                sourceClass = pattern.sourceClass,
+                                evidence = pattern.detail
+                            )
+                        )
+                    }
+                }
+
+                "UNTRUSTED_URI_EXTERNAL_COPY" -> {
+                    if (seen.add("UNTRUSTED_URI_EXTERNAL_COPY:${pattern.sourceClass}:${pattern.sourceMethod}")) {
+                        val srcJava = smaliToJava(pattern.sourceClass)
+                        warnings.add(
+                            SecurityWarning(
+                                severity = Severity.HIGH,
+                                category = "UNTRUSTED_URI_EXTERNAL_COPY",
+                                title = "Untrusted result Uri copied to external storage",
+                                description = "${srcJava.substringAfterLast('.')}.onActivityResult() copies " +
+                                    "a returned Uri from an implicit startActivityForResult() into external storage without validating " +
+                                    "the URI scheme, allowing a malicious picker app to exfiltrate private app files via file:// URIs.",
+                                componentName = srcJava,
+                                sourceClass = pattern.sourceClass,
+                                evidence = pattern.detail
+                            )
+                        )
+                    }
+                }
+
+                "CONTENT_PROVIDER_SQL_INJECTION" -> {
+                    val provider = resolveProvider(pattern.sourceClass, providersBySmali, classHierarchy)
+                    if (provider == null && providersBySmali.isNotEmpty() && classHierarchy.isNotEmpty()) continue
+                    if (provider != null && !provider.isExported && !provider.grantUriPermissions) continue
+                    val guardPerm = provider?.let { it.permission ?: it.readPermission ?: it.writePermission }
+                    if (isSignatureProtected(guardPerm, manifest)) continue
+                    if (seen.add("CONTENT_PROVIDER_SQL_INJECTION:${provider?.name ?: pattern.sourceClass}:${pattern.sourceMethod}")) {
+                        warnings.add(
+                            SecurityWarning(
+                                severity = Severity.HIGH,
+                                category = "CONTENT_PROVIDER_SQL_INJECTION",
+                                title = "SQL injection in ContentProvider",
+                                description = "Untrusted ContentProvider URI data in ${(provider?.name ?: smaliToJava(pattern.sourceClass)).substringAfterLast('.')} " +
+                                    "is concatenated directly into a SQLite query/selection clause without parameterization or numeric parsing.",
+                                componentName = provider?.name ?: smaliToJava(pattern.sourceClass),
+                                sourceClass = pattern.sourceClass,
+                                evidence = pattern.detail
+                            )
+                        )
+                    }
+                }
+
+                "WEAK_CRYPTO_ECB" -> {
+                    if (seen.add("WEAK_CRYPTO_ECB:${pattern.sourceClass}:${pattern.sourceMethod}:${pattern.detail}")) {
+                        val srcJava = smaliToJava(pattern.sourceClass)
+                        warnings.add(
+                            SecurityWarning(
+                                severity = Severity.MEDIUM,
+                                category = "WEAK_CRYPTO_ECB",
+                                title = "Insecure symmetric cipher mode (ECB)",
+                                description = "${srcJava.substringAfterLast('.')} initializes a symmetric " +
+                                    "Cipher in ECB mode (or bare block cipher defaulting to ECB), leaking plaintext block equality.",
+                                componentName = srcJava,
+                                sourceClass = pattern.sourceClass,
+                                evidence = pattern.detail
+                            )
+                        )
+                    }
+                }
+
+                "HARDCODED_CRYPTO_KEY" -> {
+                    if (seen.add("HARDCODED_CRYPTO_KEY:${pattern.sourceClass}:${pattern.sourceMethod}")) {
+                        val srcJava = smaliToJava(pattern.sourceClass)
+                        warnings.add(
+                            SecurityWarning(
+                                severity = Severity.HIGH,
+                                category = "HARDCODED_CRYPTO_KEY",
+                                title = "Hardcoded symmetric encryption key",
+                                description = "${srcJava.substringAfterLast('.')} constructs a SecretKeySpec " +
+                                    "from hardcoded constant bytes embedded in the APK, allowing trivial offline decryption.",
+                                componentName = srcJava,
+                                sourceClass = pattern.sourceClass,
+                                evidence = pattern.detail
+                            )
+                        )
+                    }
+                }
+
+                "UNSAFE_DESERIALIZATION" -> {
+                    if (seen.add("UNSAFE_DESERIALIZATION:${pattern.sourceClass}:${pattern.sourceMethod}")) {
+                        val srcJava = smaliToJava(pattern.sourceClass)
+                        warnings.add(
+                            SecurityWarning(
+                                severity = Severity.HIGH,
+                                category = "UNSAFE_DESERIALIZATION",
+                                title = "Unsafe deserialization gadget",
+                                description = "${srcJava.substringAfterLast('.')} performs dangerous " +
+                                    "reflection, file/command execution, or native pointer freeing on untrusted deserialized data.",
+                                componentName = srcJava,
+                                sourceClass = pattern.sourceClass,
+                                evidence = pattern.detail
+                            )
+                        )
+                    }
+                }
+
+                "CREDENTIAL_LOG_LEAK" -> {
+                    if (seen.add("CREDENTIAL_LOG_LEAK:${pattern.sourceClass}:${pattern.sourceMethod}")) {
+                        val srcJava = smaliToJava(pattern.sourceClass)
+                        warnings.add(
+                            SecurityWarning(
+                                severity = Severity.MEDIUM,
+                                category = "CREDENTIAL_LOG_LEAK",
+                                title = "Credentials logged to Android logcat",
+                                description = "${srcJava.substringAfterLast('.')} writes dynamic " +
+                                    "password/credential values to Android system logs.",
+                                componentName = srcJava,
+                                sourceClass = pattern.sourceClass,
+                                evidence = pattern.detail
+                            )
+                        )
+                    }
+                }
+
+                "HARDCODED_AUTH_CREDENTIALS" -> {
+                    if (seen.add("HARDCODED_AUTH_CREDENTIALS:${pattern.sourceClass}:${pattern.sourceMethod}")) {
+                        val srcJava = smaliToJava(pattern.sourceClass)
+                        warnings.add(
+                            SecurityWarning(
+                                severity = Severity.HIGH,
+                                category = "HARDCODED_AUTH_CREDENTIALS",
+                                title = "Hardcoded authentication credentials",
+                                description = "${srcJava.substringAfterLast('.')} validates user " +
+                                    "credentials against hardcoded constants embedded in bytecode.",
+                                componentName = srcJava,
+                                sourceClass = pattern.sourceClass,
+                                evidence = pattern.detail
+                            )
+                        )
+                    }
+                }
+
+                "TAINTED_PREF_NETWORK_URL" -> {
+                    if (exportedComp == null) continue
+                    if (isSignatureProtected(exportedComp.permission, manifest)) continue
+                    if (seen.add("TAINTED_PREF_NETWORK_URL:${exportedComp.name}:${pattern.detail}")) {
+                        warnings.add(
+                            SecurityWarning(
+                                severity = Severity.HIGH,
+                                category = "TAINTED_PREF_NETWORK_URL",
+                                title = "Attacker-controlled Intent/Uri hijacks network endpoint URL",
+                                description = "Untrusted data from exported ${exportedComp.name.substringAfterLast('.')} " +
+                                    "persists into SharedPreferences and flows into an HTTP/Retrofit request URL, " +
+                                    "allowing credential or API traffic hijacking.",
+                                componentName = exportedComp.name,
+                                sourceClass = pattern.sourceClass,
+                                evidence = pattern.detail
+                            )
+                        )
+                    }
+                }
+
+                "SENSITIVE_DATA_IN_IMPLICIT_INTENT" -> {
+                    if (seen.add("SENSITIVE_DATA_IN_IMPLICIT_INTENT:${pattern.sourceClass}:${pattern.sourceMethod}:${pattern.detail}")) {
+                        warnings.add(
+                            SecurityWarning(
+                                severity = Severity.HIGH,
+                                category = "SENSITIVE_DATA_IN_IMPLICIT_INTENT",
+                                title = "Sensitive data sent via unprotected implicit Intent",
+                                description = "${smaliToJava(pattern.sourceClass).substringAfterLast('.')} places sensitive " +
+                                    "device, location, or credential data into an implicit Intent without pinning a target package/component " +
+                                    "or requiring a receiver permission, allowing any app to intercept it.",
+                                componentName = componentName ?: smaliToJava(pattern.sourceClass),
+                                sourceClass = pattern.sourceClass,
+                                evidence = pattern.detail
+                            )
+                        )
+                    }
+                }
             }
         }
     }
@@ -595,12 +846,30 @@ class SecurityAnalyzer {
         val thisExportedComponents = allThisComponents.filter { it.isExported }
         val thisExportedComponentsByName = thisExportedComponents.associateBy { it.name }
 
+        val customExtrasByThisComp = mutableMapOf<String, MutableSet<String>>()
+        for (extra in dex.intentExtras) {
+            val key = extra.extraKey
+            if (key.isEmpty() || CrossAppSummary.isStandardExtraKey(key)) continue
+            val srcComp = smaliToJava(extra.sourceClass).substringBefore('$')
+            customExtrasByThisComp.getOrPut(srcComp) { linkedSetOf() }.add(key)
+        }
+
         val customActionToComponents = mutableMapOf<String, MutableList<ExportedComponent>>()
+        val genericActionToComponents = mutableMapOf<String, MutableList<Pair<ExportedComponent, Set<String>>>>()
+        val compMimeTypes = mutableMapOf<String, MutableSet<String>>()
         for (comp in thisExportedComponents) {
+            val compExtras = linkedSetOf<String>()
+            customExtrasByThisComp[comp.name]?.let { compExtras.addAll(it) }
+            comp.targetActivity?.let { customExtrasByThisComp[it]?.let { s -> compExtras.addAll(s) } }
+
             for (filter in comp.intentFilters) {
+                val requiresDataScheme = filter.dataSchemes.isNotEmpty()
                 for (act in filter.actions) {
                     if (!isGenericStandardAction(act)) {
                         customActionToComponents.getOrPut(act) { mutableListOf() }.add(comp)
+                    } else if (act != "android.intent.action.MAIN" && !requiresDataScheme && compExtras.isNotEmpty()) {
+                        genericActionToComponents.getOrPut(act) { mutableListOf() }.add(comp to compExtras)
+                        compMimeTypes.getOrPut("${comp.name}|$act") { linkedSetOf() }.addAll(filter.mimeTypes)
                     }
                 }
             }
@@ -655,6 +924,7 @@ class SecurityAnalyzer {
                 if (out.targetPackage != null && out.targetPackage != manifest.packageName) continue
 
                 val matchedTargets = linkedSetOf<ExportedComponent>()
+                val sharedExtrasByTarget = mutableMapOf<String, List<String>>()
                 out.targetComponent?.let { tc ->
                     val packageMatches = out.targetPackage == manifest.packageName ||
                         (out.targetPackage == null && tc.startsWith("${manifest.packageName}."))
@@ -669,6 +939,21 @@ class SecurityAnalyzer {
                 }
                 if (matchedTargets.isEmpty() && out.action != null && !isGenericStandardAction(out.action)) {
                     customActionToComponents[out.action]?.let { matchedTargets.addAll(it) }
+                }
+                if (matchedTargets.isEmpty() && out.targetPackage == null && out.targetComponent == null &&
+                    out.action != null && isGenericStandardAction(out.action) && out.action != "android.intent.action.MAIN"
+                ) {
+                    val outCustomExtras = out.extraKeys.filter { !CrossAppSummary.isStandardExtraKey(it) }.toSet()
+                    if (outCustomExtras.isNotEmpty()) {
+                        for ((comp, compExtras) in genericActionToComponents[out.action].orEmpty()) {
+                            val shared = outCustomExtras.intersect(compExtras)
+                            if (shared.isEmpty()) continue
+                            val mimes = compMimeTypes["${comp.name}|${out.action}"].orEmpty()
+                            if (!mimeTypesCompatible(out.mimeType, mimes)) continue
+                            matchedTargets.add(comp)
+                            sharedExtrasByTarget[comp.name] = shared.sorted()
+                        }
+                    }
                 }
 
                 // Match dynamically registered BroadcastReceivers on custom actions
@@ -697,6 +982,8 @@ class SecurityAnalyzer {
 
                 for (target in matchedTargets) {
                     val uidNote = if (!target.isExported && sharesUid) " [sharedUserId]" else ""
+                    val extraNote = sharedExtrasByTarget[target.name]?.takeIf { it.isNotEmpty() }
+                        ?.let { " (extra=${it.joinToString(",")})" } ?: ""
                     val linkKey = "IN_INTENT|${other.packageName}|${out.sourceClass}|${target.name}|${out.action.orEmpty()}"
                     if (seenLinks.add(linkKey)) {
                         ipcLinks.add(
@@ -706,7 +993,7 @@ class SecurityAnalyzer {
                                 direction = "INBOUND_INTENT",
                                 summary = "${other.appName} → ${target.name.substringAfterLast('.')}",
                                 detail = "${smaliToJava(out.sourceClass).substringAfterLast('.')} calls ${out.launchMethod}()" +
-                                    (out.action?.let { " [$it]" } ?: "") + uidNote
+                                    (out.action?.let { " [$it]" } ?: "") + extraNote + uidNote
                             )
                         )
                     }
@@ -792,16 +1079,33 @@ class SecurityAnalyzer {
             }
         }
 
-        // --- Outbound IPC Graph edges from this app -> otherApps (explicit package OR custom action) ---
+        // --- Outbound IPC Graph edges from this app -> otherApps (explicit, custom action, or generic action + custom extra) ---
         for (out in dex.outgoingIntents) {
-            val matchedOthers = linkedSetOf<CrossAppSummary>()
+            val matchedOthers = linkedSetOf<Pair<CrossAppSummary, String?>>() // (other, extraNote)
             val explicitTarget = out.targetPackage?.takeIf { it != manifest.packageName }?.let { otherByPackage[it] }
             if (explicitTarget != null) {
-                matchedOthers.add(explicitTarget)
+                matchedOthers.add(explicitTarget to null)
             } else if (out.targetPackage == null && out.action != null && !isGenericStandardAction(out.action)) {
-                otherByCustomAction[out.action]?.let { matchedOthers.addAll(it) }
+                otherByCustomAction[out.action]?.forEach { matchedOthers.add(it to null) }
+            } else if (out.targetPackage == null && out.targetComponent == null &&
+                out.action != null && isGenericStandardAction(out.action) && out.action != "android.intent.action.MAIN"
+            ) {
+                val outCustomExtras = out.extraKeys.filter { !CrossAppSummary.isStandardExtraKey(it) }.toSet()
+                if (outCustomExtras.isNotEmpty()) {
+                    for (other in otherApps) {
+                        if (other.packageName == manifest.packageName) continue
+                        for (target in other.exportedGenericActionTargets) {
+                            if (out.action !in target.actions) continue
+                            val shared = outCustomExtras.intersect(target.customExtraKeys.toSet())
+                            if (shared.isEmpty()) continue
+                            if (!mimeTypesCompatible(out.mimeType, target.mimeTypes)) continue
+                            matchedOthers.add(other to " (extra=${shared.sorted().joinToString(",")})")
+                            break
+                        }
+                    }
+                }
             }
-            for (targetOther in matchedOthers) {
+            for ((targetOther, extraNote) in matchedOthers) {
                 val targetLabel = out.targetComponent?.substringAfterLast('.') ?: out.action ?: targetOther.appName
                 val linkKey = "OUT_INTENT|${targetOther.packageName}|${out.sourceClass}|$targetLabel"
                 if (seenLinks.add(linkKey)) {
@@ -811,7 +1115,7 @@ class SecurityAnalyzer {
                             otherAppName = targetOther.appName,
                             direction = "OUTBOUND_INTENT",
                             summary = "${smaliToJava(out.sourceClass).substringAfterLast('.')} → ${targetOther.appName} ($targetLabel)",
-                            detail = "${out.launchMethod}()" + (out.action?.let { " [$it]" } ?: "")
+                            detail = "${out.launchMethod}()" + (out.action?.let { " [$it]" } ?: "") + (extraNote ?: "")
                         )
                     )
                 }
@@ -857,6 +1161,18 @@ class SecurityAnalyzer {
             warnings = warnings.sortedWith(compareBy({ it.severity.ordinal }, { it.category })),
             ipcLinks = ipcLinks.sortedWith(compareBy({ it.direction }, { it.otherAppName }, { it.summary }))
         )
+    }
+
+    private fun mimeTypesCompatible(senderMime: String?, targetMimes: Collection<String>): Boolean {
+        if (senderMime.isNullOrEmpty() || targetMimes.isEmpty()) return true
+        val sLow = senderMime.lowercase()
+        val sType = sLow.substringBefore('/')
+        return targetMimes.any { raw ->
+            val tLow = raw.lowercase()
+            tLow == "*/*" || tLow == sLow ||
+                (tLow.endsWith("/*") && tLow.substringBefore('/') == sType) ||
+                (sLow.endsWith("/*") && tLow.substringBefore('/') == sType)
+        }
     }
 
     // ==================== Helpers ====================

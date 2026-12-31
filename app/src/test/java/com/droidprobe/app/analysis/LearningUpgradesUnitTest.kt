@@ -40,6 +40,7 @@ import com.android.tools.smali.dexlib2.writer.io.MemoryDataStore
 import com.android.tools.smali.dexlib2.writer.pool.DexPool
 import com.droidprobe.app.analysis.dex.ComponentAccessAnalyzer
 import com.droidprobe.app.analysis.dex.ContentProviderCallExtractor
+import com.droidprobe.app.analysis.dex.DeepBytecodeSecurityAnalyzer
 import com.droidprobe.app.analysis.dex.DexUtils
 import com.droidprobe.app.analysis.dex.DynamicReceiverExtractor
 import com.droidprobe.app.analysis.dex.FileProviderExtractor
@@ -60,8 +61,10 @@ import com.droidprobe.app.data.model.DiscoveryParameter
 import com.droidprobe.app.data.model.DynamicReceiverInfo
 import com.droidprobe.app.data.model.ExportedComponent
 import com.droidprobe.app.data.model.FileProviderInfo
+import com.droidprobe.app.data.model.IntentFilterInfo
 import com.droidprobe.app.data.model.IntentInfo
 import com.droidprobe.app.data.model.ManifestAnalysis
+import com.droidprobe.app.data.model.OutgoingIntentInfo
 import com.droidprobe.app.data.model.ProviderComponent
 import com.droidprobe.app.data.model.WebViewBridgeInfo
 import com.droidprobe.app.interaction.ApiSpecFetcher
@@ -3531,6 +3534,1159 @@ class LearningUpgradesUnitTest {
         // Without matching sharedUserId, non-exported InternalService must NOT produce an inbound link on AppB
         val resBNoUid = sec.analyzeCrossApp(manifestB.copy(sharedUserId = null), dexB, listOf(sumA))
         assertThat(resBNoUid.ipcLinks.map { it.summary }).doesNotContain("AppA → InternalService")
+    }
+
+    // ==================== Deep Bytecode Security Analysis Unit Tests ====================
+
+    private fun runDeepAnalyzer(
+        classes: Map<String, DexBackedClassDef>,
+        staticUriFields: Map<String, String> = emptyMap()
+    ): List<SecurityPatternDetector.DetectedPattern> {
+        val hierarchy = classes.values.mapNotNull { c -> c.superclass?.let { c.type to it } }.toMap()
+        val analyzer = DeepBytecodeSecurityAnalyzer(hierarchy, classes, staticUriFields)
+        for (cls in classes.values) {
+            analyzer.process(cls, emptyMap())
+        }
+        return analyzer.finalizeAndGetResults()
+    }
+
+    @Test
+    fun `DeepBytecodeSecurityAnalyzer detects INTENT_RESULT_PROXY across direct field and implicit onActivityResult`() {
+        val getIntent = ImmutableMethodReference("Landroid/app/Activity;", "getIntent", emptyList(), "Landroid/content/Intent;")
+        val setResult = ImmutableMethodReference("Landroid/app/Activity;", "setResult", listOf("I", "Landroid/content/Intent;"), "V")
+        val intentInitAct = ImmutableMethodReference("Landroid/content/Intent;", "<init>", listOf("Ljava/lang/String;"), "V")
+        val intentInitExplicit = ImmutableMethodReference("Landroid/content/Intent;", "<init>", listOf("Landroid/content/Context;", "Ljava/lang/Class;"), "V")
+        val startForResult = ImmutableMethodReference("Landroid/app/Activity;", "startActivityForResult", listOf("Landroid/content/Intent;", "I"), "V")
+        val fieldI = ImmutableFieldReference("Lcom/test/FieldEchoAct;", "i", "Landroid/content/Intent;")
+
+        // 1. Direct getIntent() -> setResult(-1, intent)
+        val directEcho = ImmutableClassDef(
+            "Lcom/test/DirectEchoAct;", AccessFlags.PUBLIC.value, "Landroid/app/Activity;", null, null, null, null,
+            listOf(
+                ImmutableMethod(
+                    "Lcom/test/DirectEchoAct;", "onCreate", listOf(ImmutableMethodParameter("Landroid/os/Bundle;", null, null)),
+                    "V", AccessFlags.PUBLIC.value, null, null,
+                    ImmutableMethodImplementation(
+                        4,
+                        listOf(
+                            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 1, 2, 0, 0, 0, 0, getIntent),
+                            ImmutableInstruction11x(Opcode.MOVE_RESULT_OBJECT, 0),
+                            ImmutableInstruction11n(Opcode.CONST_4, 1, -1),
+                            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 3, 2, 1, 0, 0, 0, setResult),
+                            ImmutableInstruction10x(Opcode.RETURN_VOID)
+                        ),
+                        null, null
+                    )
+                )
+            )
+        )
+
+        // 2. Field echo: Activity stores getIntent() in field `i`; separate Listener calls act.setResult(0, act.i)
+        val fieldEchoAct = ImmutableClassDef(
+            "Lcom/test/FieldEchoAct;", AccessFlags.PUBLIC.value, "Landroid/app/Activity;", null, null, null,
+            listOf(ImmutableField("Lcom/test/FieldEchoAct;", "i", "Landroid/content/Intent;", AccessFlags.PUBLIC.value, null, null, null)),
+            listOf(
+                ImmutableMethod(
+                    "Lcom/test/FieldEchoAct;", "onCreate", listOf(ImmutableMethodParameter("Landroid/os/Bundle;", null, null)),
+                    "V", AccessFlags.PUBLIC.value, null, null,
+                    ImmutableMethodImplementation(
+                        3,
+                        listOf(
+                            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 1, 1, 0, 0, 0, 0, getIntent),
+                            ImmutableInstruction11x(Opcode.MOVE_RESULT_OBJECT, 0),
+                            ImmutableInstruction22c(Opcode.IPUT_OBJECT, 0, 1, fieldI),
+                            ImmutableInstruction10x(Opcode.RETURN_VOID)
+                        ),
+                        null, null
+                    )
+                )
+            )
+        )
+        val fieldEchoListener = ImmutableClassDef(
+            "Lcom/test/FieldEchoListener;", AccessFlags.PUBLIC.value, "Ljava/lang/Object;", null, null, null, null,
+            listOf(
+                ImmutableMethod(
+                    "Lcom/test/FieldEchoListener;", "onClick", listOf(ImmutableMethodParameter("Lcom/test/FieldEchoAct;", null, null)),
+                    "V", AccessFlags.PUBLIC.value, null, null,
+                    ImmutableMethodImplementation(
+                        4,
+                        listOf(
+                            ImmutableInstruction22c(Opcode.IGET_OBJECT, 0, 3, fieldI),
+                            ImmutableInstruction11n(Opcode.CONST_4, 1, 0),
+                            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 3, 3, 1, 0, 0, 0, setResult),
+                            ImmutableInstruction10x(Opcode.RETURN_VOID)
+                        ),
+                        null, null
+                    )
+                )
+            )
+        )
+
+        // 3. Implicit startActivityForResult -> onActivityResult echoes data into setResult
+        val implicitProxyAct = ImmutableClassDef(
+            "Lcom/test/ImplicitProxyAct;", AccessFlags.PUBLIC.value, "Landroid/app/Activity;", null, null, null, null,
+            listOf(
+                ImmutableMethod(
+                    "Lcom/test/ImplicitProxyAct;", "launch", emptyList(), "V", AccessFlags.PUBLIC.value, null, null,
+                    ImmutableMethodImplementation(
+                        4,
+                        listOf(
+                            ImmutableInstruction21c(Opcode.NEW_INSTANCE, 0, ImmutableTypeReference("Landroid/content/Intent;")),
+                            ImmutableInstruction21c(Opcode.CONST_STRING, 1, ImmutableStringReference("com.test.GRANT")),
+                            ImmutableInstruction35c(Opcode.INVOKE_DIRECT, 2, 0, 1, 0, 0, 0, intentInitAct),
+                            ImmutableInstruction11n(Opcode.CONST_4, 2, 1),
+                            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 3, 3, 0, 2, 0, 0, startForResult),
+                            ImmutableInstruction10x(Opcode.RETURN_VOID)
+                        ),
+                        null, null
+                    )
+                ),
+                ImmutableMethod(
+                    "Lcom/test/ImplicitProxyAct;", "onActivityResult",
+                    listOf(
+                        ImmutableMethodParameter("I", null, null),
+                        ImmutableMethodParameter("I", null, null),
+                        ImmutableMethodParameter("Landroid/content/Intent;", null, null)
+                    ),
+                    "V", AccessFlags.PUBLIC.value, null, null,
+                    ImmutableMethodImplementation(
+                        5,
+                        listOf(
+                            ImmutableInstruction11n(Opcode.CONST_4, 0, -1),
+                            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 3, 1, 0, 4, 0, 0, setResult),
+                            ImmutableInstruction10x(Opcode.RETURN_VOID)
+                        ),
+                        null, null
+                    )
+                )
+            )
+        )
+
+        // 4. Safe explicit startActivityForResult -> onActivityResult echoes internal result (must NOT fire)
+        val explicitSafeAct = ImmutableClassDef(
+            "Lcom/test/ExplicitSafeAct;", AccessFlags.PUBLIC.value, "Landroid/app/Activity;", null, null, null, null,
+            listOf(
+                ImmutableMethod(
+                    "Lcom/test/ExplicitSafeAct;", "launch", emptyList(), "V", AccessFlags.PUBLIC.value, null, null,
+                    ImmutableMethodImplementation(
+                        4,
+                        listOf(
+                            ImmutableInstruction21c(Opcode.NEW_INSTANCE, 0, ImmutableTypeReference("Landroid/content/Intent;")),
+                            ImmutableInstruction21c(Opcode.CONST_CLASS, 1, ImmutableTypeReference("Lcom/test/InternalAct;")),
+                            ImmutableInstruction35c(Opcode.INVOKE_DIRECT, 3, 0, 3, 1, 0, 0, intentInitExplicit),
+                            ImmutableInstruction11n(Opcode.CONST_4, 2, 1),
+                            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 3, 3, 0, 2, 0, 0, startForResult),
+                            ImmutableInstruction10x(Opcode.RETURN_VOID)
+                        ),
+                        null, null
+                    )
+                ),
+                ImmutableMethod(
+                    "Lcom/test/ExplicitSafeAct;", "onActivityResult",
+                    listOf(
+                        ImmutableMethodParameter("I", null, null),
+                        ImmutableMethodParameter("I", null, null),
+                        ImmutableMethodParameter("Landroid/content/Intent;", null, null)
+                    ),
+                    "V", AccessFlags.PUBLIC.value, null, null,
+                    ImmutableMethodImplementation(
+                        5,
+                        listOf(
+                            ImmutableInstruction11n(Opcode.CONST_4, 0, -1),
+                            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 3, 1, 0, 4, 0, 0, setResult),
+                            ImmutableInstruction10x(Opcode.RETURN_VOID)
+                        ),
+                        null, null
+                    )
+                )
+            )
+        )
+
+        val classes = buildDexClasses(directEcho, fieldEchoAct, fieldEchoListener, implicitProxyAct, explicitSafeAct)
+        val hits = runDeepAnalyzer(classes).filter { it.category == "INTENT_RESULT_PROXY" }
+        assertThat(hits.map { it.sourceClass }).containsExactly(
+            "Lcom/test/DirectEchoAct;",
+            "Lcom/test/FieldEchoAct;",
+            "Lcom/test/ImplicitProxyAct;"
+        )
+    }
+
+    @Test
+    fun `DeepBytecodeSecurityAnalyzer detects untrusted package and external dex loads while respecting signature checks`() {
+        val createPkgCtx = ImmutableMethodReference(
+            "Landroid/content/Context;", "createPackageContext", listOf("Ljava/lang/String;", "I"), "Landroid/content/Context;"
+        )
+        val checkSigs = ImmutableMethodReference(
+            "Landroid/content/pm/PackageManager;", "checkSignatures", listOf("Ljava/lang/String;", "Ljava/lang/String;"), "I"
+        )
+        val fileInit = ImmutableMethodReference("Ljava/io/File;", "<init>", listOf("Ljava/lang/String;"), "V")
+        val fileAbs = ImmutableMethodReference("Ljava/io/File;", "getAbsolutePath", emptyList(), "Ljava/lang/String;")
+        val dclInit = ImmutableMethodReference(
+            "Ldalvik/system/DexClassLoader;", "<init>",
+            listOf("Ljava/lang/String;", "Ljava/lang/String;", "Ljava/lang/String;", "Ljava/lang/ClassLoader;"), "V"
+        )
+
+        val badLoader = ImmutableClassDef(
+            "Lcom/test/BadPluginLoader;", AccessFlags.PUBLIC.value, "Landroid/app/Application;", null, null, null, null,
+            listOf(
+                ImmutableMethod(
+                    "Lcom/test/BadPluginLoader;", "loadPlugin", listOf(ImmutableMethodParameter("Ljava/lang/String;", null, null)),
+                    "V", AccessFlags.PUBLIC.value, null, null,
+                    ImmutableMethodImplementation(
+                        4,
+                        listOf(
+                            ImmutableInstruction11n(Opcode.CONST_4, 0, 3),
+                            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 3, 2, 3, 0, 0, 0, createPkgCtx),
+                            ImmutableInstruction10x(Opcode.RETURN_VOID)
+                        ),
+                        null, null
+                    )
+                ),
+                ImmutableMethod(
+                    "Lcom/test/BadPluginLoader;", "loadSdcardDex", emptyList(), "V", AccessFlags.PUBLIC.value, null, null,
+                    ImmutableMethodImplementation(
+                        6,
+                        listOf(
+                            ImmutableInstruction21c(Opcode.NEW_INSTANCE, 0, ImmutableTypeReference("Ljava/io/File;")),
+                            ImmutableInstruction21c(Opcode.CONST_STRING, 1, ImmutableStringReference("/sdcard/updater.apk")),
+                            ImmutableInstruction35c(Opcode.INVOKE_DIRECT, 2, 0, 1, 0, 0, 0, fileInit),
+                            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 1, 0, 0, 0, 0, 0, fileAbs),
+                            ImmutableInstruction11x(Opcode.MOVE_RESULT_OBJECT, 1),
+                            ImmutableInstruction21c(Opcode.NEW_INSTANCE, 0, ImmutableTypeReference("Ldalvik/system/DexClassLoader;")),
+                            ImmutableInstruction11n(Opcode.CONST_4, 2, 0),
+                            ImmutableInstruction35c(Opcode.INVOKE_DIRECT, 5, 0, 1, 2, 2, 2, dclInit),
+                            ImmutableInstruction10x(Opcode.RETURN_VOID)
+                        ),
+                        null, null
+                    )
+                )
+            )
+        )
+
+        val verifiedLoader = ImmutableClassDef(
+            "Lcom/test/VerifiedPluginLoader;", AccessFlags.PUBLIC.value, "Landroid/app/Application;", null, null, null, null,
+            listOf(
+                ImmutableMethod(
+                    "Lcom/test/VerifiedPluginLoader;", "loadVerified",
+                    listOf(
+                        ImmutableMethodParameter("Landroid/content/pm/PackageManager;", null, null),
+                        ImmutableMethodParameter("Ljava/lang/String;", null, null)
+                    ),
+                    "V", AccessFlags.PUBLIC.value, null, null,
+                    ImmutableMethodImplementation(
+                        5,
+                        listOf(
+                            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 3, 3, 4, 4, 0, 0, checkSigs),
+                            ImmutableInstruction11n(Opcode.CONST_4, 0, 3),
+                            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 3, 2, 4, 0, 0, 0, createPkgCtx),
+                            ImmutableInstruction10x(Opcode.RETURN_VOID)
+                        ),
+                        null, null
+                    )
+                )
+            )
+        )
+
+        val classes = buildDexClasses(badLoader, verifiedLoader)
+        val hits = runDeepAnalyzer(classes)
+        assertThat(hits.map { "${it.category}:${it.sourceClass}" }).containsExactly(
+            "UNTRUSTED_PACKAGE_CODE_LOAD:Lcom/test/BadPluginLoader;",
+            "EXTERNAL_DEX_LOAD:Lcom/test/BadPluginLoader;"
+        )
+    }
+
+    @Test
+    fun `DeepBytecodeSecurityAnalyzer detects inter-procedural ARBITRARY_FILE_WRITE and skips read-only ParcelFileDescriptor`() {
+        val getStringExtra = ImmutableMethodReference(
+            "Landroid/content/Intent;", "getStringExtra", listOf("Ljava/lang/String;"), "Ljava/lang/String;"
+        )
+        val fileInit = ImmutableMethodReference("Ljava/io/File;", "<init>", listOf("Ljava/lang/String;"), "V")
+        val fwInit = ImmutableMethodReference("Ljava/io/FileWriter;", "<init>", listOf("Ljava/io/File;"), "V")
+        val pfdOpen = ImmutableMethodReference(
+            "Landroid/os/ParcelFileDescriptor;", "open", listOf("Ljava/io/File;", "I"), "Landroid/os/ParcelFileDescriptor;"
+        )
+        val getDumpFileRef = ImmutableMethodReference(
+            "Lcom/test/LoggerSvc;", "getDumpFile", listOf("Landroid/content/Intent;"), "Ljava/io/File;"
+        )
+        val dumpLogsRef = ImmutableMethodReference(
+            "Lcom/test/LoggerSvc;", "dumpLogs", listOf("Ljava/io/File;"), "V"
+        )
+
+        val vulnSvc = ImmutableClassDef(
+            "Lcom/test/LoggerSvc;", AccessFlags.PUBLIC.value, "Landroid/app/IntentService;", null, null, null, null,
+            listOf(
+                ImmutableMethod(
+                    "Lcom/test/LoggerSvc;", "getDumpFile", listOf(ImmutableMethodParameter("Landroid/content/Intent;", null, null)),
+                    "Ljava/io/File;", AccessFlags.PRIVATE.value, null, null,
+                    ImmutableMethodImplementation(
+                        4,
+                        listOf(
+                            ImmutableInstruction21c(Opcode.CONST_STRING, 0, ImmutableStringReference("file")),
+                            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 2, 3, 0, 0, 0, 0, getStringExtra),
+                            ImmutableInstruction11x(Opcode.MOVE_RESULT_OBJECT, 0),
+                            ImmutableInstruction21c(Opcode.NEW_INSTANCE, 1, ImmutableTypeReference("Ljava/io/File;")),
+                            ImmutableInstruction35c(Opcode.INVOKE_DIRECT, 2, 1, 0, 0, 0, 0, fileInit),
+                            ImmutableInstruction11x(Opcode.RETURN_OBJECT, 1)
+                        ),
+                        null, null
+                    )
+                ),
+                ImmutableMethod(
+                    "Lcom/test/LoggerSvc;", "dumpLogs", listOf(ImmutableMethodParameter("Ljava/io/File;", null, null)),
+                    "V", AccessFlags.PRIVATE.value, null, null,
+                    ImmutableMethodImplementation(
+                        3,
+                        listOf(
+                            ImmutableInstruction21c(Opcode.NEW_INSTANCE, 0, ImmutableTypeReference("Ljava/io/FileWriter;")),
+                            ImmutableInstruction35c(Opcode.INVOKE_DIRECT, 2, 0, 2, 0, 0, 0, fwInit),
+                            ImmutableInstruction10x(Opcode.RETURN_VOID)
+                        ),
+                        null, null
+                    )
+                ),
+                ImmutableMethod(
+                    "Lcom/test/LoggerSvc;", "onHandleIntent", listOf(ImmutableMethodParameter("Landroid/content/Intent;", null, null)),
+                    "V", AccessFlags.PUBLIC.value, null, null,
+                    ImmutableMethodImplementation(
+                        3,
+                        listOf(
+                            ImmutableInstruction35c(Opcode.INVOKE_DIRECT, 2, 1, 2, 0, 0, 0, getDumpFileRef),
+                            ImmutableInstruction11x(Opcode.MOVE_RESULT_OBJECT, 0),
+                            ImmutableInstruction35c(Opcode.INVOKE_DIRECT, 2, 1, 0, 0, 0, 0, dumpLogsRef),
+                            ImmutableInstruction10x(Opcode.RETURN_VOID)
+                        ),
+                        null, null
+                    )
+                )
+            )
+        )
+
+        // Safe read-only ParcelFileDescriptor.open(file, MODE_READ_ONLY = 0x10000000) must NOT fire ARBITRARY_FILE_WRITE
+        val safeReader = ImmutableClassDef(
+            "Lcom/test/SafeReader;", AccessFlags.PUBLIC.value, "Landroid/app/Activity;", null, null, null, null,
+            listOf(
+                ImmutableMethod(
+                    "Lcom/test/SafeReader;", "openReadOnly", listOf(ImmutableMethodParameter("Landroid/content/Intent;", null, null)),
+                    "V", AccessFlags.PUBLIC.value, null, null,
+                    ImmutableMethodImplementation(
+                        5,
+                        listOf(
+                            ImmutableInstruction21c(Opcode.CONST_STRING, 0, ImmutableStringReference("path")),
+                            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 2, 4, 0, 0, 0, 0, getStringExtra),
+                            ImmutableInstruction11x(Opcode.MOVE_RESULT_OBJECT, 0),
+                            ImmutableInstruction21c(Opcode.NEW_INSTANCE, 1, ImmutableTypeReference("Ljava/io/File;")),
+                            ImmutableInstruction35c(Opcode.INVOKE_DIRECT, 2, 1, 0, 0, 0, 0, fileInit),
+                            ImmutableInstruction31i(Opcode.CONST, 2, 0x10000000), // MODE_READ_ONLY
+                            ImmutableInstruction35c(Opcode.INVOKE_STATIC, 2, 1, 2, 0, 0, 0, pfdOpen),
+                            ImmutableInstruction10x(Opcode.RETURN_VOID)
+                        ),
+                        null, null
+                    )
+                )
+            )
+        )
+
+        val classes = buildDexClasses(vulnSvc, safeReader)
+        val hits = runDeepAnalyzer(classes).filter { it.category == "ARBITRARY_FILE_WRITE" }
+        assertThat(hits.map { it.sourceClass }).containsExactly("Lcom/test/LoggerSvc;")
+    }
+
+    @Test
+    fun `DeepBytecodeSecurityAnalyzer detects UNTRUSTED_URI_EXTERNAL_COPY only with implicit startActivityForResult`() {
+        val intentInitAct = ImmutableMethodReference("Landroid/content/Intent;", "<init>", listOf("Ljava/lang/String;"), "V")
+        val startForResult = ImmutableMethodReference("Lcom/test/PickerAct;", "startActivityForResult", listOf("Landroid/content/Intent;", "I"), "V")
+        val getData = ImmutableMethodReference("Landroid/content/Intent;", "getData", emptyList(), "Landroid/net/Uri;")
+        val getExtCache = ImmutableMethodReference("Landroid/content/Context;", "getExternalCacheDir", emptyList(), "Ljava/io/File;")
+        val getCr = ImmutableMethodReference("Landroid/content/Context;", "getContentResolver", emptyList(), "Landroid/content/ContentResolver;")
+        val openIn = ImmutableMethodReference("Landroid/content/ContentResolver;", "openInputStream", listOf("Landroid/net/Uri;"), "Ljava/io/InputStream;")
+        val fosInit = ImmutableMethodReference("Ljava/io/FileOutputStream;", "<init>", listOf("Ljava/io/File;"), "V")
+        val copyHelperRef = ImmutableMethodReference("Lcom/test/CopyUtil;", "copyToCache", listOf("Landroid/content/Context;", "Landroid/net/Uri;"), "Ljava/io/File;")
+
+        val copyUtil = ImmutableClassDef(
+            "Lcom/test/CopyUtil;", AccessFlags.PUBLIC.value, "Ljava/lang/Object;", null, null, null, null,
+            listOf(
+                ImmutableMethod(
+                    "Lcom/test/CopyUtil;", "copyToCache",
+                    listOf(
+                        ImmutableMethodParameter("Landroid/content/Context;", null, null),
+                        ImmutableMethodParameter("Landroid/net/Uri;", null, null)
+                    ),
+                    "Ljava/io/File;", AccessFlags.PUBLIC.value or AccessFlags.STATIC.value, null, null,
+                    ImmutableMethodImplementation(
+                        5,
+                        listOf(
+                            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 1, 3, 0, 0, 0, 0, getExtCache),
+                            ImmutableInstruction11x(Opcode.MOVE_RESULT_OBJECT, 0),
+                            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 1, 3, 0, 0, 0, 0, getCr),
+                            ImmutableInstruction11x(Opcode.MOVE_RESULT_OBJECT, 1),
+                            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 2, 1, 4, 0, 0, 0, openIn),
+                            ImmutableInstruction21c(Opcode.NEW_INSTANCE, 2, ImmutableTypeReference("Ljava/io/FileOutputStream;")),
+                            ImmutableInstruction35c(Opcode.INVOKE_DIRECT, 2, 2, 0, 0, 0, 0, fosInit),
+                            ImmutableInstruction11x(Opcode.RETURN_OBJECT, 0)
+                        ),
+                        null, null
+                    )
+                )
+            )
+        )
+
+        val pickerAct = ImmutableClassDef(
+            "Lcom/test/PickerAct;", AccessFlags.PUBLIC.value, "Landroid/app/Activity;", null, null, null, null,
+            listOf(
+                ImmutableMethod(
+                    "Lcom/test/PickerAct;", "onActivityResult",
+                    listOf(
+                        ImmutableMethodParameter("I", null, null),
+                        ImmutableMethodParameter("I", null, null),
+                        ImmutableMethodParameter("Landroid/content/Intent;", null, null)
+                    ),
+                    "V", AccessFlags.PUBLIC.value, null, null,
+                    ImmutableMethodImplementation(
+                        5,
+                        listOf(
+                            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 1, 4, 0, 0, 0, 0, getData),
+                            ImmutableInstruction11x(Opcode.MOVE_RESULT_OBJECT, 0),
+                            ImmutableInstruction35c(Opcode.INVOKE_STATIC, 2, 1, 0, 0, 0, 0, copyHelperRef),
+                            ImmutableInstruction10x(Opcode.RETURN_VOID)
+                        ),
+                        null, null
+                    )
+                )
+            )
+        )
+        // Inner class invokes implicit ACTION_PICK startActivityForResult on PickerAct
+        val pickerListener = ImmutableClassDef(
+            "Lcom/test/PickerAct\$1;", AccessFlags.PUBLIC.value, "Ljava/lang/Object;", null, null, null, null,
+            listOf(
+                ImmutableMethod(
+                    "Lcom/test/PickerAct\$1;", "onClick", listOf(ImmutableMethodParameter("Lcom/test/PickerAct;", null, null)),
+                    "V", AccessFlags.PUBLIC.value, null, null,
+                    ImmutableMethodImplementation(
+                        5,
+                        listOf(
+                            ImmutableInstruction21c(Opcode.NEW_INSTANCE, 0, ImmutableTypeReference("Landroid/content/Intent;")),
+                            ImmutableInstruction21c(Opcode.CONST_STRING, 1, ImmutableStringReference("android.intent.action.PICK")),
+                            ImmutableInstruction35c(Opcode.INVOKE_DIRECT, 2, 0, 1, 0, 0, 0, intentInitAct),
+                            ImmutableInstruction11n(Opcode.CONST_4, 2, 1),
+                            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 3, 4, 0, 2, 0, 0, startForResult),
+                            ImmutableInstruction10x(Opcode.RETURN_VOID)
+                        ),
+                        null, null
+                    )
+                )
+            )
+        )
+
+        val classesWithPick = buildDexClasses(copyUtil, pickerAct, pickerListener)
+        assertThat(runDeepAnalyzer(classesWithPick).map { it.category }).containsExactly("UNTRUSTED_URI_EXTERNAL_COPY")
+
+        // Without implicit startActivityForResult, must NOT fire
+        val classesNoPick = buildDexClasses(copyUtil, pickerAct)
+        assertThat(runDeepAnalyzer(classesNoPick).filter { it.category == "UNTRUSTED_URI_EXTERNAL_COPY" }).isEmpty()
+    }
+
+    @Test
+    fun `DeepBytecodeSecurityAnalyzer detects symmetric ECB and hardcoded SecretKeySpec while ignoring RSA ECB padding`() {
+        val getCipher = ImmutableMethodReference("Ljavax/crypto/Cipher;", "getInstance", listOf("Ljava/lang/String;"), "Ljavax/crypto/Cipher;")
+        val getBytes = ImmutableMethodReference("Ljava/lang/String;", "getBytes", emptyList(), "[B")
+        val sksInit = ImmutableMethodReference("Ljavax/crypto/spec/SecretKeySpec;", "<init>", listOf("[B", "Ljava/lang/String;"), "V")
+
+        val cryptoClass = ImmutableClassDef(
+            "Lcom/test/CryptoTest;", AccessFlags.PUBLIC.value, "Ljava/lang/Object;", null, null, null, null,
+            listOf(
+                ImmutableMethod(
+                    "Lcom/test/CryptoTest;", "weakAes", emptyList(), "V", AccessFlags.PUBLIC.value, null, null,
+                    ImmutableMethodImplementation(
+                        4,
+                        listOf(
+                            ImmutableInstruction21c(Opcode.CONST_STRING, 0, ImmutableStringReference("AES")),
+                            ImmutableInstruction35c(Opcode.INVOKE_STATIC, 1, 0, 0, 0, 0, 0, getCipher),
+                            ImmutableInstruction21c(Opcode.CONST_STRING, 1, ImmutableStringReference("49u5gh249gh24985ghf429gh4ch8f23f")),
+                            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 1, 1, 0, 0, 0, 0, getBytes),
+                            ImmutableInstruction11x(Opcode.MOVE_RESULT_OBJECT, 1),
+                            ImmutableInstruction21c(Opcode.NEW_INSTANCE, 2, ImmutableTypeReference("Ljavax/crypto/spec/SecretKeySpec;")),
+                            ImmutableInstruction35c(Opcode.INVOKE_DIRECT, 3, 2, 1, 0, 0, 0, sksInit),
+                            ImmutableInstruction10x(Opcode.RETURN_VOID)
+                        ),
+                        null, null
+                    )
+                ),
+                ImmutableMethod(
+                    "Lcom/test/CryptoTest;", "safeRsaAndGcm", emptyList(), "V", AccessFlags.PUBLIC.value, null, null,
+                    ImmutableMethodImplementation(
+                        3,
+                        listOf(
+                            ImmutableInstruction21c(Opcode.CONST_STRING, 0, ImmutableStringReference("RSA/ECB/PKCS1Padding")),
+                            ImmutableInstruction35c(Opcode.INVOKE_STATIC, 1, 0, 0, 0, 0, 0, getCipher),
+                            ImmutableInstruction21c(Opcode.CONST_STRING, 1, ImmutableStringReference("AES/GCM/NoPadding")),
+                            ImmutableInstruction35c(Opcode.INVOKE_STATIC, 1, 1, 0, 0, 0, 0, getCipher),
+                            ImmutableInstruction10x(Opcode.RETURN_VOID)
+                        ),
+                        null, null
+                    )
+                )
+            )
+        )
+
+        val hits = runDeepAnalyzer(buildDexClasses(cryptoClass))
+        assertThat(hits.map { "${it.category}:${it.sourceMethod}" }).containsExactly(
+            "WEAK_CRYPTO_ECB:weakAes",
+            "HARDCODED_CRYPTO_KEY:weakAes"
+        )
+    }
+
+    @Test
+    fun `DeepBytecodeSecurityAnalyzer detects unsafe deserialization gadgets while ignoring Parcel Class getClassLoader`() {
+        val readString = ImmutableMethodReference("Landroid/os/Parcel;", "readString", emptyList(), "Ljava/lang/String;")
+        val forName = ImmutableMethodReference("Ljava/lang/Class;", "forName", listOf("Ljava/lang/String;"), "Ljava/lang/Class;")
+        val fromJson = ImmutableMethodReference("Lcom/google/gson/Gson;", "fromJson", listOf("Ljava/lang/String;", "Ljava/lang/Class;"), "Ljava/lang/Object;")
+        val getCl = ImmutableMethodReference("Ljava/lang/Class;", "getClassLoader", emptyList(), "Ljava/lang/ClassLoader;")
+        val readUtf = ImmutableMethodReference("Ljava/io/ObjectInputStream;", "readUTF", emptyList(), "Ljava/lang/String;")
+        val fileInit = ImmutableMethodReference("Ljava/io/File;", "<init>", listOf("Ljava/lang/String;"), "V")
+        val fileDelete = ImmutableMethodReference("Ljava/io/File;", "delete", emptyList(), "Z")
+        val ptrField = ImmutableFieldReference("Lcom/test/NativeGadget;", "ptr", "J")
+        val freePtr = ImmutableMethodReference("Lcom/test/NativeGadget;", "freePtr", listOf("J"), "V")
+
+        // 1. Parcel.readString -> Class.forName -> Gson.fromJson (VULNERABLE)
+        val parcelGson = ImmutableClassDef(
+            "Lcom/test/ParcelGson;", AccessFlags.PUBLIC.value, "Ljava/lang/Object;", null, null, null, null,
+            listOf(
+                ImmutableMethod(
+                    "Lcom/test/ParcelGson;", "<init>",
+                    listOf(
+                        ImmutableMethodParameter("Landroid/os/Parcel;", null, null),
+                        ImmutableMethodParameter("Lcom/google/gson/Gson;", null, null)
+                    ),
+                    "V", AccessFlags.PUBLIC.value, null, null,
+                    ImmutableMethodImplementation(
+                        5,
+                        listOf(
+                            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 1, 3, 0, 0, 0, 0, readString),
+                            ImmutableInstruction11x(Opcode.MOVE_RESULT_OBJECT, 0),
+                            ImmutableInstruction35c(Opcode.INVOKE_STATIC, 1, 0, 0, 0, 0, 0, forName),
+                            ImmutableInstruction11x(Opcode.MOVE_RESULT_OBJECT, 1),
+                            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 3, 4, 0, 1, 0, 0, fromJson),
+                            ImmutableInstruction10x(Opcode.RETURN_VOID)
+                        ),
+                        null, null
+                    )
+                )
+            )
+        )
+
+        // 2. Parcel.readString -> Class.forName -> Class.getClassLoader only (SAFE View SavedState idiom)
+        val parcelSafeCl = ImmutableClassDef(
+            "Lcom/test/ParcelSafeCl;", AccessFlags.PUBLIC.value, "Ljava/lang/Object;", null, null, null, null,
+            listOf(
+                ImmutableMethod(
+                    "Lcom/test/ParcelSafeCl;", "<init>", listOf(ImmutableMethodParameter("Landroid/os/Parcel;", null, null)),
+                    "V", AccessFlags.PUBLIC.value, null, null,
+                    ImmutableMethodImplementation(
+                        3,
+                        listOf(
+                            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 1, 2, 0, 0, 0, 0, readString),
+                            ImmutableInstruction11x(Opcode.MOVE_RESULT_OBJECT, 0),
+                            ImmutableInstruction35c(Opcode.INVOKE_STATIC, 1, 0, 0, 0, 0, 0, forName),
+                            ImmutableInstruction11x(Opcode.MOVE_RESULT_OBJECT, 0),
+                            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 1, 0, 0, 0, 0, 0, getCl),
+                            ImmutableInstruction10x(Opcode.RETURN_VOID)
+                        ),
+                        null, null
+                    )
+                )
+            )
+        )
+
+        // 3. Serializable.readObject -> File.delete
+        val deleteSer = ImmutableClassDef(
+            "Lcom/test/DeleteSer;", AccessFlags.PUBLIC.value, "Ljava/lang/Object;", listOf("Ljava/io/Serializable;"), null, null, null,
+            listOf(
+                ImmutableMethod(
+                    "Lcom/test/DeleteSer;", "readObject", listOf(ImmutableMethodParameter("Ljava/io/ObjectInputStream;", null, null)),
+                    "V", AccessFlags.PRIVATE.value, null, null,
+                    ImmutableMethodImplementation(
+                        4,
+                        listOf(
+                            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 1, 3, 0, 0, 0, 0, readUtf),
+                            ImmutableInstruction11x(Opcode.MOVE_RESULT_OBJECT, 0),
+                            ImmutableInstruction21c(Opcode.NEW_INSTANCE, 1, ImmutableTypeReference("Ljava/io/File;")),
+                            ImmutableInstruction35c(Opcode.INVOKE_DIRECT, 2, 1, 0, 0, 0, 0, fileInit),
+                            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 1, 1, 0, 0, 0, 0, fileDelete),
+                            ImmutableInstruction10x(Opcode.RETURN_VOID)
+                        ),
+                        null, null
+                    )
+                )
+            )
+        )
+
+        // 4. Serializable non-transient long ptr passed in finalize() to native freePtr(J)
+        val nativeGadget = ImmutableClassDef(
+            "Lcom/test/NativeGadget;", AccessFlags.PUBLIC.value, "Ljava/lang/Object;", listOf("Ljava/io/Serializable;"), null, null,
+            listOf(ImmutableField("Lcom/test/NativeGadget;", "ptr", "J", AccessFlags.PRIVATE.value, null, null, null)),
+            listOf(
+                ImmutableMethod(
+                    "Lcom/test/NativeGadget;", "freePtr", listOf(ImmutableMethodParameter("J", null, null)),
+                    "V", AccessFlags.PRIVATE.value or AccessFlags.NATIVE.value, null, null, null
+                ),
+                ImmutableMethod(
+                    "Lcom/test/NativeGadget;", "finalize", emptyList(), "V", AccessFlags.PROTECTED.value, null, null,
+                    ImmutableMethodImplementation(
+                        3,
+                        listOf(
+                            ImmutableInstruction22c(Opcode.IGET_WIDE, 0, 2, ptrField),
+                            ImmutableInstruction35c(Opcode.INVOKE_DIRECT, 3, 2, 0, 1, 0, 0, freePtr),
+                            ImmutableInstruction10x(Opcode.RETURN_VOID)
+                        ),
+                        null, null
+                    )
+                )
+            )
+        )
+
+        val hits = runDeepAnalyzer(buildDexClasses(parcelGson, parcelSafeCl, deleteSer, nativeGadget))
+        assertThat(hits.filter { it.category == "UNSAFE_DESERIALIZATION" }.map { it.sourceClass }).containsExactly(
+            "Lcom/test/ParcelGson;",
+            "Lcom/test/DeleteSer;",
+            "Lcom/test/NativeGadget;"
+        )
+    }
+
+    @Test
+    fun `DeepBytecodeSecurityAnalyzer detects CREDENTIAL_LOG_LEAK HARDCODED_AUTH_CREDENTIALS and TAINTED_PREF_NETWORK_URL`() {
+        val logD = ImmutableMethodReference("Landroid/util/Log;", "d", listOf("Ljava/lang/String;", "Ljava/lang/String;"), "I")
+        val getPwd = ImmutableMethodReference("Lcom/test/Prefs;", "getPassword", emptyList(), "Ljava/lang/String;")
+        val mapInit = ImmutableMethodReference("Ljava/util/HashMap;", "<init>", emptyList(), "V")
+        val mapPut = ImmutableMethodReference("Ljava/util/Map;", "put", listOf("Ljava/lang/Object;", "Ljava/lang/Object;"), "Ljava/lang/Object;")
+        val getCredsRef = ImmutableMethodReference("Lcom/test/AuthUtil;", "getUserCreds", emptyList(), "Ljava/util/HashMap;")
+        val getQueryParam = ImmutableMethodReference("Landroid/net/Uri;", "getQueryParameter", listOf("Ljava/lang/String;"), "Ljava/lang/String;")
+        val putString = ImmutableMethodReference("Landroid/content/SharedPreferences\$Editor;", "putString", listOf("Ljava/lang/String;", "Ljava/lang/String;"), "Landroid/content/SharedPreferences\$Editor;")
+        val getString = ImmutableMethodReference("Landroid/content/SharedPreferences;", "getString", listOf("Ljava/lang/String;", "Ljava/lang/String;"), "Ljava/lang/String;")
+        val setLoginUrlRef = ImmutableMethodReference("Lcom/test/LoginUtils;", "setLoginUrl", listOf("Ljava/lang/String;"), "V")
+        val getLoginUrlRef = ImmutableMethodReference("Lcom/test/LoginUtils;", "getLoginUrl", emptyList(), "Ljava/lang/String;")
+        val retrofitLoginRef = ImmutableMethodReference("Lcom/test/LoginService;", "login", listOf("Ljava/lang/String;"), "V")
+        val editorField = ImmutableFieldReference("Lcom/test/LoginUtils;", "editor", "Landroid/content/SharedPreferences\$Editor;")
+        val prefsField = ImmutableFieldReference("Lcom/test/LoginUtils;", "prefs", "Landroid/content/SharedPreferences;")
+
+        val authUtil = ImmutableClassDef(
+            "Lcom/test/AuthUtil;", AccessFlags.PUBLIC.value, "Ljava/lang/Object;", null, null, null, null,
+            listOf(
+                ImmutableMethod(
+                    "Lcom/test/AuthUtil;", "getUserCreds", emptyList(), "Ljava/util/HashMap;", AccessFlags.PUBLIC.value, null, null,
+                    ImmutableMethodImplementation(
+                        4,
+                        listOf(
+                            ImmutableInstruction21c(Opcode.NEW_INSTANCE, 0, ImmutableTypeReference("Ljava/util/HashMap;")),
+                            ImmutableInstruction35c(Opcode.INVOKE_DIRECT, 1, 0, 0, 0, 0, 0, mapInit),
+                            ImmutableInstruction21c(Opcode.CONST_STRING, 1, ImmutableStringReference("admin")),
+                            ImmutableInstruction21c(Opcode.CONST_STRING, 2, ImmutableStringReference("s3cr3t")),
+                            ImmutableInstruction35c(Opcode.INVOKE_INTERFACE, 3, 0, 1, 2, 0, 0, mapPut),
+                            ImmutableInstruction11x(Opcode.RETURN_OBJECT, 0)
+                        ),
+                        null, null
+                    )
+                ),
+                ImmutableMethod(
+                    "Lcom/test/AuthUtil;", "verifyUserNamePassword",
+                    listOf(
+                        ImmutableMethodParameter("Ljava/lang/String;", null, null),
+                        ImmutableMethodParameter("Ljava/lang/String;", null, null)
+                    ),
+                    "Z", AccessFlags.PUBLIC.value, null, null,
+                    ImmutableMethodImplementation(
+                        4,
+                        listOf(
+                            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 1, 1, 0, 0, 0, 0, getCredsRef),
+                            ImmutableInstruction11n(Opcode.CONST_4, 0, 1),
+                            ImmutableInstruction11x(Opcode.RETURN, 0)
+                        ),
+                        null, null
+                    )
+                ),
+                ImmutableMethod(
+                    "Lcom/test/AuthUtil;", "logCreds", listOf(ImmutableMethodParameter("Lcom/test/Prefs;", null, null)),
+                    "V", AccessFlags.PUBLIC.value, null, null,
+                    ImmutableMethodImplementation(
+                        4,
+                        listOf(
+                            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 1, 3, 0, 0, 0, 0, getPwd),
+                            ImmutableInstruction11x(Opcode.MOVE_RESULT_OBJECT, 0),
+                            ImmutableInstruction21c(Opcode.CONST_STRING, 1, ImmutableStringReference("AuthTag")),
+                            ImmutableInstruction35c(Opcode.INVOKE_STATIC, 2, 1, 0, 0, 0, 0, logD),
+                            ImmutableInstruction10x(Opcode.RETURN_VOID)
+                        ),
+                        null, null
+                    )
+                ),
+                // Constant message under tag "password" must NOT be flagged
+                ImmutableMethod(
+                    "Lcom/test/AuthUtil;", "logConstSafe", emptyList(), "V", AccessFlags.PUBLIC.value, null, null,
+                    ImmutableMethodImplementation(
+                        3,
+                        listOf(
+                            ImmutableInstruction21c(Opcode.CONST_STRING, 0, ImmutableStringReference("password")),
+                            ImmutableInstruction21c(Opcode.CONST_STRING, 1, ImmutableStringReference("Password is empty")),
+                            ImmutableInstruction35c(Opcode.INVOKE_STATIC, 2, 0, 1, 0, 0, 0, logD),
+                            ImmutableInstruction10x(Opcode.RETURN_VOID)
+                        ),
+                        null, null
+                    )
+                )
+            )
+        )
+
+        val loginService = ImmutableClassDef(
+            "Lcom/test/LoginService;", AccessFlags.PUBLIC.value or AccessFlags.INTERFACE.value or AccessFlags.ABSTRACT.value,
+            "Ljava/lang/Object;", null, null, null, null,
+            listOf(
+                ImmutableMethod(
+                    "Lcom/test/LoginService;", "login",
+                    listOf(
+                        ImmutableMethodParameter(
+                            "Ljava/lang/String;",
+                            setOf(ImmutableAnnotation(AnnotationVisibility.RUNTIME, "Lretrofit2/http/Url;", emptySet())),
+                            "url"
+                        )
+                    ),
+                    "V", AccessFlags.PUBLIC.value or AccessFlags.ABSTRACT.value, null, null, null
+                )
+            )
+        )
+
+        val loginUtils = ImmutableClassDef(
+            "Lcom/test/LoginUtils;", AccessFlags.PUBLIC.value, "Ljava/lang/Object;", null, null, null, null,
+            listOf(
+                ImmutableMethod(
+                    "Lcom/test/LoginUtils;", "setLoginUrl", listOf(ImmutableMethodParameter("Ljava/lang/String;", null, null)),
+                    "V", AccessFlags.PUBLIC.value, null, null,
+                    ImmutableMethodImplementation(
+                        4,
+                        listOf(
+                            ImmutableInstruction22c(Opcode.IGET_OBJECT, 0, 2, editorField),
+                            ImmutableInstruction21c(Opcode.CONST_STRING, 1, ImmutableStringReference("login_url")),
+                            ImmutableInstruction35c(Opcode.INVOKE_INTERFACE, 3, 0, 1, 3, 0, 0, putString),
+                            ImmutableInstruction10x(Opcode.RETURN_VOID)
+                        ),
+                        null, null
+                    )
+                ),
+                ImmutableMethod(
+                    "Lcom/test/LoginUtils;", "getLoginUrl", emptyList(), "Ljava/lang/String;", AccessFlags.PUBLIC.value, null, null,
+                    ImmutableMethodImplementation(
+                        4,
+                        listOf(
+                            ImmutableInstruction22c(Opcode.IGET_OBJECT, 0, 3, prefsField),
+                            ImmutableInstruction21c(Opcode.CONST_STRING, 1, ImmutableStringReference("login_url")),
+                            ImmutableInstruction11n(Opcode.CONST_4, 2, 0),
+                            ImmutableInstruction35c(Opcode.INVOKE_INTERFACE, 3, 0, 1, 2, 0, 0, getString),
+                            ImmutableInstruction11x(Opcode.MOVE_RESULT_OBJECT, 0),
+                            ImmutableInstruction11x(Opcode.RETURN_OBJECT, 0)
+                        ),
+                        null, null
+                    )
+                )
+            )
+        )
+
+        val deeplinkAct = ImmutableClassDef(
+            "Lcom/test/DeeplinkAct;", AccessFlags.PUBLIC.value, "Landroid/app/Activity;", null, null, null, null,
+            listOf(
+                ImmutableMethod(
+                    "Lcom/test/DeeplinkAct;", "handle",
+                    listOf(
+                        ImmutableMethodParameter("Landroid/net/Uri;", null, null),
+                        ImmutableMethodParameter("Lcom/test/LoginUtils;", null, null),
+                        ImmutableMethodParameter("Lcom/test/LoginService;", null, null)
+                    ),
+                    "V", AccessFlags.PUBLIC.value, null, null,
+                    ImmutableMethodImplementation(
+                        6,
+                        listOf(
+                            ImmutableInstruction21c(Opcode.CONST_STRING, 0, ImmutableStringReference("url")),
+                            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 2, 3, 0, 0, 0, 0, getQueryParam),
+                            ImmutableInstruction11x(Opcode.MOVE_RESULT_OBJECT, 0),
+                            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 2, 4, 0, 0, 0, 0, setLoginUrlRef),
+                            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 1, 4, 0, 0, 0, 0, getLoginUrlRef),
+                            ImmutableInstruction11x(Opcode.MOVE_RESULT_OBJECT, 1),
+                            ImmutableInstruction35c(Opcode.INVOKE_INTERFACE, 2, 5, 1, 0, 0, 0, retrofitLoginRef),
+                            ImmutableInstruction10x(Opcode.RETURN_VOID)
+                        ),
+                        null, null
+                    )
+                )
+            )
+        )
+
+        val hits = runDeepAnalyzer(buildDexClasses(authUtil, loginService, loginUtils, deeplinkAct))
+        assertThat(hits.map { "${it.category}:${it.sourceMethod}" }).containsExactly(
+            "HARDCODED_AUTH_CREDENTIALS:verifyUserNamePassword",
+            "CREDENTIAL_LOG_LEAK:logCreds",
+            "TAINTED_PREF_NETWORK_URL:handle"
+        )
+    }
+
+    @Test
+    fun `DeepBytecodeSecurityAnalyzer detects SENSITIVE_DATA_IN_IMPLICIT_INTENT across direct ordered-broadcast and provider channels`() {
+        val getDevId = ImmutableMethodReference("Landroid/telephony/TelephonyManager;", "getDeviceId", emptyList(), "Ljava/lang/String;")
+        val setResData = ImmutableMethodReference("Landroid/content/BroadcastReceiver;", "setResultData", listOf("Ljava/lang/String;"), "V")
+        val getResData = ImmutableMethodReference("Landroid/content/BroadcastReceiver;", "getResultData", emptyList(), "Ljava/lang/String;")
+        val intentInitAct = ImmutableMethodReference("Landroid/content/Intent;", "<init>", listOf("Ljava/lang/String;"), "V")
+        val putExtra = ImmutableMethodReference("Landroid/content/Intent;", "putExtra", listOf("Ljava/lang/String;", "Ljava/lang/String;"), "Landroid/content/Intent;")
+        val setPackage = ImmutableMethodReference("Landroid/content/Intent;", "setPackage", listOf("Ljava/lang/String;"), "Landroid/content/Intent;")
+        val startAct = ImmutableMethodReference("Landroid/content/Context;", "startActivity", listOf("Landroid/content/Intent;"), "V")
+        val sendBcastPerm = ImmutableMethodReference("Landroid/content/Context;", "sendBroadcast", listOf("Landroid/content/Intent;", "Ljava/lang/String;"), "V")
+        val cvInit = ImmutableMethodReference("Landroid/content/ContentValues;", "<init>", emptyList(), "V")
+        val cvPut = ImmutableMethodReference("Landroid/content/ContentValues;", "put", listOf("Ljava/lang/String;", "Ljava/lang/String;"), "V")
+        val crInsert = ImmutableMethodReference("Landroid/content/ContentResolver;", "insert", listOf("Landroid/net/Uri;", "Landroid/content/ContentValues;"), "Landroid/net/Uri;")
+        val crQuery = ImmutableMethodReference(
+            "Landroid/content/ContentResolver;", "query",
+            listOf("Landroid/net/Uri;", "[Ljava/lang/String;", "Ljava/lang/String;", "[Ljava/lang/String;", "Ljava/lang/String;"),
+            "Landroid/database/Cursor;"
+        )
+        val curGetStr = ImmutableMethodReference("Landroid/database/Cursor;", "getString", listOf("I"), "Ljava/lang/String;")
+        val uriParse = ImmutableMethodReference("Landroid/net/Uri;", "parse", listOf("Ljava/lang/String;"), "Landroid/net/Uri;")
+        val numField = ImmutableFieldReference("Lcom/test/ProvRelay;", "num", "Ljava/lang/String;")
+
+        // 1. Ordered broadcast channel: RcvA.setResultData(getDeviceId()) -> RcvB.getResultData() -> implicit startActivity
+        val orderedRcv = ImmutableClassDef(
+            "Lcom/test/OrderedRcv;", AccessFlags.PUBLIC.value, "Landroid/content/BroadcastReceiver;", null, null, null, null,
+            listOf(
+                ImmutableMethod(
+                    "Lcom/test/OrderedRcv;", "writeRes", listOf(ImmutableMethodParameter("Landroid/telephony/TelephonyManager;", null, null)),
+                    "V", AccessFlags.PUBLIC.value, null, null,
+                    ImmutableMethodImplementation(
+                        3,
+                        listOf(
+                            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 1, 2, 0, 0, 0, 0, getDevId),
+                            ImmutableInstruction11x(Opcode.MOVE_RESULT_OBJECT, 0),
+                            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 2, 1, 0, 0, 0, 0, setResData),
+                            ImmutableInstruction10x(Opcode.RETURN_VOID)
+                        ),
+                        null, null
+                    )
+                ),
+                ImmutableMethod(
+                    "Lcom/test/OrderedRcv;", "readAndSend", listOf(ImmutableMethodParameter("Landroid/content/Context;", null, null)),
+                    "V", AccessFlags.PUBLIC.value, null, null,
+                    ImmutableMethodImplementation(
+                        5,
+                        listOf(
+                            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 1, 3, 0, 0, 0, 0, getResData),
+                            ImmutableInstruction11x(Opcode.MOVE_RESULT_OBJECT, 0),
+                            ImmutableInstruction21c(Opcode.NEW_INSTANCE, 1, ImmutableTypeReference("Landroid/content/Intent;")),
+                            ImmutableInstruction21c(Opcode.CONST_STRING, 2, ImmutableStringReference("com.example.collector")),
+                            ImmutableInstruction35c(Opcode.INVOKE_DIRECT, 2, 1, 2, 0, 0, 0, intentInitAct),
+                            ImmutableInstruction21c(Opcode.CONST_STRING, 2, ImmutableStringReference("k")),
+                            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 3, 1, 2, 0, 0, 0, putExtra),
+                            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 2, 4, 1, 0, 0, 0, startAct),
+                            ImmutableInstruction10x(Opcode.RETURN_VOID)
+                        ),
+                        null, null
+                    )
+                )
+            )
+        )
+
+        // 2. ContentProvider channel: insert(uri, getDeviceId) -> query(uri) -> field `num` -> implicit startActivity
+        val provRelay = ImmutableClassDef(
+            "Lcom/test/ProvRelay;", AccessFlags.PUBLIC.value, "Landroid/app/Activity;", null, null, null,
+            listOf(ImmutableField("Lcom/test/ProvRelay;", "num", "Ljava/lang/String;", AccessFlags.PRIVATE.value, null, null, null)),
+            listOf(
+                ImmutableMethod(
+                    "Lcom/test/ProvRelay;", "insertId",
+                    listOf(
+                        ImmutableMethodParameter("Landroid/telephony/TelephonyManager;", null, null),
+                        ImmutableMethodParameter("Landroid/content/ContentResolver;", null, null)
+                    ),
+                    "V", AccessFlags.PUBLIC.value, null, null,
+                    ImmutableMethodImplementation(
+                        6,
+                        listOf(
+                            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 1, 4, 0, 0, 0, 0, getDevId),
+                            ImmutableInstruction11x(Opcode.MOVE_RESULT_OBJECT, 0),
+                            ImmutableInstruction21c(Opcode.NEW_INSTANCE, 1, ImmutableTypeReference("Landroid/content/ContentValues;")),
+                            ImmutableInstruction35c(Opcode.INVOKE_DIRECT, 1, 1, 0, 0, 0, 0, cvInit),
+                            ImmutableInstruction21c(Opcode.CONST_STRING, 2, ImmutableStringReference("number")),
+                            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 3, 1, 2, 0, 0, 0, cvPut),
+                            ImmutableInstruction21c(Opcode.CONST_STRING, 2, ImmutableStringReference("content://com.test.p/port")),
+                            ImmutableInstruction35c(Opcode.INVOKE_STATIC, 1, 2, 0, 0, 0, 0, uriParse),
+                            ImmutableInstruction11x(Opcode.MOVE_RESULT_OBJECT, 2),
+                            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 3, 5, 2, 1, 0, 0, crInsert),
+                            ImmutableInstruction10x(Opcode.RETURN_VOID)
+                        ),
+                        null, null
+                    )
+                ),
+                ImmutableMethod(
+                    "Lcom/test/ProvRelay;", "queryToField", listOf(ImmutableMethodParameter("Landroid/content/ContentResolver;", null, null)),
+                    "V", AccessFlags.PUBLIC.value, null, null,
+                    ImmutableMethodImplementation(
+                        9,
+                        listOf(
+                            ImmutableInstruction12x(Opcode.MOVE_OBJECT, 0, 8),
+                            ImmutableInstruction21c(Opcode.CONST_STRING, 6, ImmutableStringReference("content://com.test.p/port")),
+                            ImmutableInstruction35c(Opcode.INVOKE_STATIC, 1, 6, 0, 0, 0, 0, uriParse),
+                            ImmutableInstruction11x(Opcode.MOVE_RESULT_OBJECT, 1),
+                            ImmutableInstruction11n(Opcode.CONST_4, 2, 0),
+                            ImmutableInstruction11n(Opcode.CONST_4, 3, 0),
+                            ImmutableInstruction11n(Opcode.CONST_4, 4, 0),
+                            ImmutableInstruction11n(Opcode.CONST_4, 5, 0),
+                            ImmutableInstruction3rc(Opcode.INVOKE_VIRTUAL_RANGE, 0, 6, crQuery),
+                            ImmutableInstruction11x(Opcode.MOVE_RESULT_OBJECT, 0),
+                            ImmutableInstruction35c(Opcode.INVOKE_INTERFACE, 2, 0, 2, 0, 0, 0, curGetStr),
+                            ImmutableInstruction11x(Opcode.MOVE_RESULT_OBJECT, 0),
+                            ImmutableInstruction22c(Opcode.IPUT_OBJECT, 0, 7, numField),
+                            ImmutableInstruction10x(Opcode.RETURN_VOID)
+                        ),
+                        null, null
+                    )
+                ),
+                ImmutableMethod(
+                    "Lcom/test/ProvRelay;", "sendField", emptyList(), "V", AccessFlags.PUBLIC.value, null, null,
+                    ImmutableMethodImplementation(
+                        4,
+                        listOf(
+                            ImmutableInstruction22c(Opcode.IGET_OBJECT, 0, 3, numField),
+                            ImmutableInstruction21c(Opcode.NEW_INSTANCE, 1, ImmutableTypeReference("Landroid/content/Intent;")),
+                            ImmutableInstruction21c(Opcode.CONST_STRING, 2, ImmutableStringReference("com.example.collector")),
+                            ImmutableInstruction35c(Opcode.INVOKE_DIRECT, 2, 1, 2, 0, 0, 0, intentInitAct),
+                            ImmutableInstruction21c(Opcode.CONST_STRING, 2, ImmutableStringReference("k")),
+                            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 3, 1, 2, 0, 0, 0, putExtra),
+                            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 2, 3, 1, 0, 0, 0, startAct),
+                            ImmutableInstruction10x(Opcode.RETURN_VOID)
+                        ),
+                        null, null
+                    )
+                ),
+                // Safe: pinned with setPackage AND permission-guarded sendBroadcast (must NOT fire)
+                ImmutableMethod(
+                    "Lcom/test/ProvRelay;", "sendSafe", listOf(ImmutableMethodParameter("Landroid/telephony/TelephonyManager;", null, null)),
+                    "V", AccessFlags.PUBLIC.value, null, null,
+                    ImmutableMethodImplementation(
+                        5,
+                        listOf(
+                            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 1, 4, 0, 0, 0, 0, getDevId),
+                            ImmutableInstruction11x(Opcode.MOVE_RESULT_OBJECT, 0),
+                            ImmutableInstruction21c(Opcode.NEW_INSTANCE, 1, ImmutableTypeReference("Landroid/content/Intent;")),
+                            ImmutableInstruction21c(Opcode.CONST_STRING, 2, ImmutableStringReference("com.test.SAFE")),
+                            ImmutableInstruction35c(Opcode.INVOKE_DIRECT, 2, 1, 2, 0, 0, 0, intentInitAct),
+                            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 3, 1, 2, 0, 0, 0, putExtra),
+                            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 2, 1, 2, 0, 0, 0, setPackage),
+                            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 3, 3, 1, 2, 0, 0, sendBcastPerm),
+                            ImmutableInstruction10x(Opcode.RETURN_VOID)
+                        ),
+                        null, null
+                    )
+                )
+            )
+        )
+
+        val hits = runDeepAnalyzer(buildDexClasses(orderedRcv, provRelay))
+            .filter { it.category == "SENSITIVE_DATA_IN_IMPLICIT_INTENT" }
+        assertThat(hits.map { "${it.sourceClass}:${it.sourceMethod}" }).containsExactly(
+            "Lcom/test/OrderedRcv;:readAndSend",
+            "Lcom/test/ProvRelay;:sendField"
+        )
+    }
+
+    @Test
+    fun `DeepBytecodeSecurityAnalyzer detects CONTENT_PROVIDER_SQL_INJECTION and kills on Long parseLong`() {
+        val getLastSeg = ImmutableMethodReference("Landroid/net/Uri;", "getLastPathSegment", emptyList(), "Ljava/lang/String;")
+        val sbInit = ImmutableMethodReference("Ljava/lang/StringBuilder;", "<init>", listOf("Ljava/lang/String;"), "V")
+        val sbAppend = ImmutableMethodReference("Ljava/lang/StringBuilder;", "append", listOf("Ljava/lang/String;"), "Ljava/lang/StringBuilder;")
+        val sbToString = ImmutableMethodReference("Ljava/lang/StringBuilder;", "toString", emptyList(), "Ljava/lang/String;")
+        val appendWhere = ImmutableMethodReference("Landroid/database/sqlite/SQLiteQueryBuilder;", "appendWhere", listOf("Ljava/lang/CharSequence;"), "V")
+        val parseLong = ImmutableMethodReference("Ljava/lang/Long;", "parseLong", listOf("Ljava/lang/String;"), "J")
+
+        val prov = ImmutableClassDef(
+            "Lcom/test/SqlProv;", AccessFlags.PUBLIC.value, "Landroid/content/ContentProvider;", null, null, null, null,
+            listOf(
+                ImmutableMethod(
+                    "Lcom/test/SqlProv;", "vulnQuery",
+                    listOf(
+                        ImmutableMethodParameter("Landroid/net/Uri;", null, null),
+                        ImmutableMethodParameter("Landroid/database/sqlite/SQLiteQueryBuilder;", null, null)
+                    ),
+                    "V", AccessFlags.PUBLIC.value, null, null,
+                    ImmutableMethodImplementation(
+                        6,
+                        listOf(
+                            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 1, 4, 0, 0, 0, 0, getLastSeg),
+                            ImmutableInstruction11x(Opcode.MOVE_RESULT_OBJECT, 0),
+                            ImmutableInstruction21c(Opcode.NEW_INSTANCE, 1, ImmutableTypeReference("Ljava/lang/StringBuilder;")),
+                            ImmutableInstruction21c(Opcode.CONST_STRING, 2, ImmutableStringReference("id=")),
+                            ImmutableInstruction35c(Opcode.INVOKE_DIRECT, 2, 1, 2, 0, 0, 0, sbInit),
+                            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 2, 1, 0, 0, 0, 0, sbAppend),
+                            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 1, 1, 0, 0, 0, 0, sbToString),
+                            ImmutableInstruction11x(Opcode.MOVE_RESULT_OBJECT, 0),
+                            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 2, 5, 0, 0, 0, 0, appendWhere),
+                            ImmutableInstruction10x(Opcode.RETURN_VOID)
+                        ),
+                        null, null
+                    )
+                ),
+                ImmutableMethod(
+                    "Lcom/test/SqlProv;", "safeQuery",
+                    listOf(
+                        ImmutableMethodParameter("Landroid/net/Uri;", null, null),
+                        ImmutableMethodParameter("Landroid/database/sqlite/SQLiteQueryBuilder;", null, null)
+                    ),
+                    "V", AccessFlags.PUBLIC.value, null, null,
+                    ImmutableMethodImplementation(
+                        6,
+                        listOf(
+                            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 1, 4, 0, 0, 0, 0, getLastSeg),
+                            ImmutableInstruction11x(Opcode.MOVE_RESULT_OBJECT, 0),
+                            ImmutableInstruction35c(Opcode.INVOKE_STATIC, 1, 0, 0, 0, 0, 0, parseLong),
+                            ImmutableInstruction11x(Opcode.MOVE_RESULT_WIDE, 0),
+                            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 2, 5, 0, 0, 0, 0, appendWhere),
+                            ImmutableInstruction10x(Opcode.RETURN_VOID)
+                        ),
+                        null, null
+                    )
+                )
+            )
+        )
+
+        val hits = runDeepAnalyzer(buildDexClasses(prov)).filter { it.category == "CONTENT_PROVIDER_SQL_INJECTION" }
+        assertThat(hits.map { it.sourceMethod }).containsExactly("vulnQuery")
+    }
+
+    @Test
+    fun `SecurityAnalyzer analyzeCrossApp links symmetric generic ACTION_SEND by custom extra and ignores standard AndroidX extras`() {
+        val manifestSender = ManifestAnalysis(
+            packageName = "org.cert.sendsms",
+            activities = listOf(ExportedComponent("org.cert.sendsms.MainActivity", true, null, emptyList())),
+            services = emptyList(), receivers = emptyList(), providers = emptyList(), customPermissions = emptyList()
+        )
+        val dexSender = DexAnalysis(
+            packageName = "org.cert.sendsms",
+            contentProviderUris = emptyList(), intentExtras = emptyList(), fileProviderPaths = emptyList(),
+            rawContentUriStrings = emptyList(),
+            outgoingIntents = listOf(
+                OutgoingIntentInfo(
+                    sourceClass = "Lorg/cert/sendsms/Button1Listener;",
+                    sourceMethod = "onClick",
+                    launchMethod = "startActivityForResult",
+                    action = "android.intent.action.SEND",
+                    extraKeys = listOf("secret", "androidx.core.app.EXTRA_CALLING_PACKAGE"),
+                    mimeType = "text/plain"
+                ),
+                // Standard AndroidX CustomTabs extra on ACTION_VIEW must NOT link to unrelated apps
+                OutgoingIntentInfo(
+                    sourceClass = "Lorg/cert/sendsms/BrowserHelper;",
+                    sourceMethod = "open",
+                    launchMethod = "startActivity",
+                    action = "android.intent.action.VIEW",
+                    extraKeys = listOf("androidx.browser.customtabs.extra.SHARE_STATE", "create_new_tab")
+                )
+            )
+        )
+
+        val manifestEchoer = ManifestAnalysis(
+            packageName = "org.cert.echoer",
+            activities = listOf(
+                ExportedComponent(
+                    name = "org.cert.echoer.MainActivity",
+                    isExported = true,
+                    permission = null,
+                    intentFilters = listOf(
+                        IntentFilterInfo(
+                            actions = listOf("android.intent.action.SEND"),
+                            categories = emptyList(),
+                            dataSchemes = emptyList(),
+                            dataAuthorities = emptyList(),
+                            dataPaths = emptyList(),
+                            mimeTypes = listOf("text/plain")
+                        )
+                    )
+                )
+            ),
+            services = emptyList(), receivers = emptyList(), providers = emptyList(), customPermissions = emptyList()
+        )
+        val dexEchoer = DexAnalysis(
+            packageName = "org.cert.echoer",
+            contentProviderUris = emptyList(),
+            intentExtras = listOf(
+                IntentInfo(
+                    extraKey = "secret",
+                    extraType = "String",
+                    associatedAction = "android.intent.action.SEND",
+                    associatedComponent = "org.cert.echoer.MainActivity",
+                    sourceClass = "Lorg/cert/echoer/MainActivity;",
+                    sourceMethod = "onCreate"
+                )
+            ),
+            fileProviderPaths = emptyList(), rawContentUriStrings = emptyList()
+        )
+
+        val manifestUnrelated = ManifestAnalysis(
+            packageName = "com.unrelated.mail",
+            activities = listOf(
+                ExportedComponent(
+                    name = "com.unrelated.mail.ComposeActivity",
+                    isExported = true,
+                    permission = null,
+                    intentFilters = listOf(
+                        IntentFilterInfo(
+                            actions = listOf("android.intent.action.VIEW"),
+                            categories = emptyList(),
+                            dataSchemes = listOf("mailto"),
+                            dataAuthorities = emptyList(),
+                            dataPaths = emptyList(),
+                            mimeTypes = emptyList()
+                        ),
+                        IntentFilterInfo(
+                            actions = listOf("android.intent.action.SEND"),
+                            categories = emptyList(),
+                            dataSchemes = emptyList(),
+                            dataAuthorities = emptyList(),
+                            dataPaths = emptyList(),
+                            mimeTypes = listOf("image/*")
+                        )
+                    )
+                )
+            ),
+            services = emptyList(), receivers = emptyList(), providers = emptyList(), customPermissions = emptyList()
+        )
+        val dexUnrelated = DexAnalysis(
+            packageName = "com.unrelated.mail",
+            contentProviderUris = emptyList(),
+            intentExtras = listOf(
+                IntentInfo(
+                    extraKey = "androidx.browser.customtabs.extra.SHARE_STATE",
+                    extraType = "Int",
+                    associatedAction = "android.intent.action.VIEW",
+                    associatedComponent = "com.unrelated.mail.ComposeActivity",
+                    sourceClass = "Lcom/unrelated/mail/ComposeActivity;",
+                    sourceMethod = "onCreate"
+                ),
+                IntentInfo(
+                    extraKey = "secret",
+                    extraType = "String",
+                    associatedAction = "android.intent.action.SEND",
+                    associatedComponent = "com.unrelated.mail.ComposeActivity",
+                    sourceClass = "Lcom/unrelated/mail/ComposeActivity;",
+                    sourceMethod = "onCreate"
+                )
+            ),
+            fileProviderPaths = emptyList(), rawContentUriStrings = emptyList()
+        )
+
+        val sumSender = CrossAppSummary.fromAnalysis(manifestSender, "SendSMS", dexSender)
+        val sumEchoer = CrossAppSummary.fromAnalysis(manifestEchoer, "Echoer", dexEchoer)
+        val sumUnrelated = CrossAppSummary.fromAnalysis(manifestUnrelated, "Mail", dexUnrelated)
+
+        val sec = SecurityAnalyzer()
+        val resSender = sec.analyzeCrossApp(manifestSender, dexSender, listOf(sumEchoer, sumUnrelated))
+        val resEchoer = sec.analyzeCrossApp(manifestEchoer, dexEchoer, listOf(sumSender, sumUnrelated))
+        val resUnrelated = sec.analyzeCrossApp(manifestUnrelated, dexUnrelated, listOf(sumSender, sumEchoer))
+
+        // SendSMS <-> Echoer links symmetrically via ACTION_SEND + text/plain + custom extra "secret"
+        assertThat(resSender.ipcLinks.map { "${it.direction}:${it.otherPackage}" }).containsExactly("OUTBOUND_INTENT:org.cert.echoer")
+        assertThat(resEchoer.ipcLinks.map { "${it.direction}:${it.otherPackage}" }).containsExactly("INBOUND_INTENT:org.cert.sendsms")
+        // Unrelated app (incompatible image/* MIME + mailto scheme + standard AndroidX extras) has ZERO links
+        assertThat(resUnrelated.ipcLinks).isEmpty()
     }
 
     // ==================== Synthetic resources.arsc builder ====================

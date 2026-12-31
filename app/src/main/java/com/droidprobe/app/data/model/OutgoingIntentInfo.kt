@@ -14,6 +14,8 @@ data class OutgoingIntentInfo(
     val targetPackage: String? = null,
     val targetComponent: String? = null,
     val action: String? = null,
+    val extraKeys: List<String> = emptyList(),
+    val mimeType: String? = null,
     val carriesIncomingData: Boolean = false,
     val sourceExportedComponent: String? = null
 )

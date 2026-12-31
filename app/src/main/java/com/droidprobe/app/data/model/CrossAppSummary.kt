@@ -14,7 +14,22 @@ data class CrossAppOutgoingIntent(
     val targetPackage: String? = null,
     val targetComponent: String? = null,
     val action: String? = null,
+    val extraKeys: List<String> = emptyList(),
+    val mimeType: String? = null,
     val carriesIncomingData: Boolean = false
+)
+
+/**
+ * Exported component handling a generic standard action (e.g. `ACTION_SEND`, `ACTION_VIEW`)
+ * along with its declared MIME types and non-standard custom extra keys read in DEX bytecode,
+ * enabling high-precision cross-app matching without false edges across unrelated share targets.
+ */
+@Serializable
+data class CrossAppGenericActionTarget(
+    val componentName: String,
+    val actions: List<String>,
+    val mimeTypes: List<String> = emptyList(),
+    val customExtraKeys: List<String> = emptyList()
 )
 
 /**
@@ -63,6 +78,7 @@ data class CrossAppSummary(
     val requestedPermissions: List<String> = emptyList(),
     val exportedAuthorities: List<String> = emptyList(),
     val exportedCustomActions: List<String> = emptyList(),
+    val exportedGenericActionTargets: List<CrossAppGenericActionTarget> = emptyList(),
     val outgoingIntents: List<CrossAppOutgoingIntent> = emptyList(),
     val providerAccesses: List<CrossAppProviderAccess> = emptyList()
 ) {
@@ -101,12 +117,45 @@ data class CrossAppSummary(
                 .filter { it.isNotEmpty() }
                 .distinct()
 
+            // Index custom (non-standard) extra keys read directly by each component class (or its inner classes)
+            val extrasByCompName = mutableMapOf<String, MutableSet<String>>()
+            for (extra in dex.intentExtras) {
+                val key = extra.extraKey
+                if (key.isEmpty() || isStandardExtraKey(key)) continue
+                val srcComp = extra.sourceClass.removePrefix("L").removeSuffix(";").replace('/', '.').substringBefore('$')
+                extrasByCompName.getOrPut(srcComp) { linkedSetOf() }.add(key)
+            }
+
             val exportedCustomActions = linkedSetOf<String>()
+            val genericActionTargets = mutableListOf<CrossAppGenericActionTarget>()
             for (comp in manifest.activities + manifest.services + manifest.receivers) {
                 if (!comp.isExported) continue
+                val genericActs = linkedSetOf<String>()
+                val mimeTypes = linkedSetOf<String>()
                 for (filter in comp.intentFilters) {
+                    val requiresDataScheme = filter.dataSchemes.isNotEmpty()
                     for (act in filter.actions) {
-                        if (!isGenericStandardAction(act)) exportedCustomActions.add(act)
+                        if (!isGenericStandardAction(act)) {
+                            exportedCustomActions.add(act)
+                        } else if (act != "android.intent.action.MAIN" && !requiresDataScheme) {
+                            genericActs.add(act)
+                            mimeTypes.addAll(filter.mimeTypes)
+                        }
+                    }
+                }
+                if (genericActs.isNotEmpty()) {
+                    val compExtras = linkedSetOf<String>()
+                    extrasByCompName[comp.name]?.let { compExtras.addAll(it) }
+                    comp.targetActivity?.let { extrasByCompName[it]?.let { s -> compExtras.addAll(s) } }
+                    if (compExtras.isNotEmpty()) {
+                        genericActionTargets.add(
+                            CrossAppGenericActionTarget(
+                                componentName = comp.name,
+                                actions = genericActs.toList(),
+                                mimeTypes = mimeTypes.toList(),
+                                customExtraKeys = compExtras.toList()
+                            )
+                        )
                     }
                 }
             }
@@ -128,6 +177,8 @@ data class CrossAppSummary(
                         targetPackage = out.targetPackage,
                         targetComponent = out.targetComponent,
                         action = out.action,
+                        extraKeys = out.extraKeys.filter { !isStandardExtraKey(it) }.distinct(),
+                        mimeType = out.mimeType,
                         carriesIncomingData = out.carriesIncomingData
                     )
                 }.distinct()
@@ -164,10 +215,18 @@ data class CrossAppSummary(
                 requestedPermissions = manifest.requestedPermissions.distinct(),
                 exportedAuthorities = exportedAuthorities,
                 exportedCustomActions = exportedCustomActions.toList(),
+                exportedGenericActionTargets = genericActionTargets,
                 outgoingIntents = outgoing,
                 providerAccesses = providerAccesses
             )
         }
+
+        fun isStandardExtraKey(key: String): Boolean =
+            key.startsWith("android.") ||
+                key.startsWith("androidx.") ||
+                key.startsWith("com.android.") ||
+                key.startsWith("com.google.android.") ||
+                key == "create_new_tab"
 
         private fun isGenericStandardAction(action: String): Boolean =
             action.startsWith("android.") ||

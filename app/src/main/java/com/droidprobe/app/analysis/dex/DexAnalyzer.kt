@@ -171,6 +171,7 @@ class DexAnalyzer {
         val dynamicReceiverExtractor = DynamicReceiverExtractor(classHierarchy, classIndex)
         val webViewBridgeExtractor = WebViewBridgeExtractor(classHierarchy)
         val securityDetector = SecurityPatternDetector(classHierarchy, effectiveManifest.packageName, classIndex)
+        val deepSecurityAnalyzer = DeepBytecodeSecurityAnalyzer(classHierarchy, classIndex, staticUriFields)
 
         // --- Pass 1.4: Structural fingerprinting of R8-obfuscated HTTP libraries & registerReceiver wrappers ---
         coroutineContext.ensureActive()
@@ -247,6 +248,7 @@ class DexAnalyzer {
                 dynamicReceiverExtractor.process(classDef, methodContexts)
                 webViewBridgeExtractor.process(classDef, methodContexts)
                 securityDetector.process(classDef, methodContexts)
+                deepSecurityAnalyzer.process(classDef, methodContexts)
             }
         }
 
@@ -612,10 +614,11 @@ class DexAnalyzer {
             }
             .toMap()
 
+        val allDexPatterns = securityDetector.getResults() + deepSecurityAnalyzer.finalizeAndGetResults()
         val securityWarnings = SecurityAnalyzer().analyze(
             manifest = effectiveManifest,
             dex = partialDex,
-            dexPatterns = securityDetector.getResults(),
+            dexPatterns = allDexPatterns,
             helperToExportedComponent = enrichedHelperToExported,
             jsEnabledClasses = securityDetector.getJsEnabledClasses(),
             fileAccessClasses = securityDetector.getFileAccessClasses(),
