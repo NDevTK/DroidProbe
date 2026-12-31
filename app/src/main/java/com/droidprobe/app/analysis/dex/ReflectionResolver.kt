@@ -258,6 +258,15 @@ class ReflectionResolver(private val engine: InterproceduralTaintEngine) {
                 if (r in (sbKeyOfReg ?: pre.sbKeyOfReg)) mutSbKey().remove(r)
             }
 
+            fun invalidateFields(fields: Set<String>) {
+                if (fields.isEmpty()) return
+                val cur = fieldStr ?: pre.fieldStr
+                if (cur.isEmpty()) return
+                for (f in fields) {
+                    if (f in cur) mutFieldStr().remove(f)
+                }
+            }
+
             var resStr: String? = null
             var resSbKey: String? = null
             var hasMoveResultOverride = false
@@ -275,6 +284,8 @@ class ReflectionResolver(private val engine: InterproceduralTaintEngine) {
                         val k = "SB:$idx"
                         mutSbKey()[ins.registerA] = k
                         mutSbContent()[k] = ""
+                    } else if (type != null && !DexUtils.isFrameworkClass(type) && (fieldStr ?: pre.fieldStr).isNotEmpty()) {
+                        invalidateFields(modifiedFieldsOfClinit(type))
                     }
                 }
                 DexUtils.isMoveObject(op) && ins is TwoRegisterInstruction -> {
@@ -297,6 +308,12 @@ class ReflectionResolver(private val engine: InterproceduralTaintEngine) {
                 }
                 op == Opcode.SPUT_OBJECT && ins is OneRegisterInstruction -> {
                     pre.sbKeyOfReg[ins.registerA]?.let { if (it in (sbContent ?: pre.sbContent)) mutSbContent().remove(it) }
+                    if (ins is ReferenceInstruction && (fieldStr ?: pre.fieldStr).isNotEmpty()) {
+                        val fRef = ins.reference as? FieldReference
+                        if (fRef != null && !DexUtils.isFrameworkClass(fRef.definingClass)) {
+                            invalidateFields(modifiedFieldsOfClinit(fRef.definingClass))
+                        }
+                    }
                 }
                 op == Opcode.APUT_OBJECT && ins is ThreeRegisterInstruction -> {
                     pre.sbKeyOfReg[ins.registerA]?.let { if (it in (sbContent ?: pre.sbContent)) mutSbContent().remove(it) }
@@ -312,8 +329,21 @@ class ReflectionResolver(private val engine: InterproceduralTaintEngine) {
                 op == Opcode.SGET_OBJECT && ins is OneRegisterInstruction && ins is ReferenceInstruction -> {
                     clearReg(ins.registerA)
                     val fRef = ins.reference as? FieldReference
-                    if (fRef != null && fRef.type == "Ljava/lang/String;" && !DexUtils.isFrameworkClass(fRef.definingClass)) {
-                        engine.resolveStaticStringField(fRef)?.let { mutStr()[ins.registerA] = it }
+                    if (fRef != null && !DexUtils.isFrameworkClass(fRef.definingClass)) {
+                        if ((fieldStr ?: pre.fieldStr).isNotEmpty()) {
+                            invalidateFields(modifiedFieldsOfClinit(fRef.definingClass))
+                        }
+                        if (fRef.type == "Ljava/lang/String;") {
+                            engine.resolveStaticStringField(fRef)?.let { mutStr()[ins.registerA] = it }
+                        }
+                    }
+                }
+                (DexUtils.isSgetOpcode(op) || DexUtils.isSputOpcode(op)) && ins is ReferenceInstruction -> {
+                    if ((fieldStr ?: pre.fieldStr).isNotEmpty()) {
+                        val fRef = ins.reference as? FieldReference
+                        if (fRef != null && !DexUtils.isFrameworkClass(fRef.definingClass)) {
+                            invalidateFields(modifiedFieldsOfClinit(fRef.definingClass))
+                        }
                     }
                 }
                 ins is ReferenceInstruction && ins.reference is MethodReference -> {
@@ -336,6 +366,12 @@ class ReflectionResolver(private val engine: InterproceduralTaintEngine) {
                         hasMoveResultOverride = true
                     } else if (!outcome.handled) {
                         invalidateEscapedStringBuilders(ins, ref, pre.sbKeyOfReg, sbContent ?: pre.sbContent, ::mutSbContent)
+                        if (!DexUtils.isFrameworkClass(ref.definingClass) && (fieldStr ?: pre.fieldStr).isNotEmpty()) {
+                            if (op == Opcode.INVOKE_STATIC || op == Opcode.INVOKE_STATIC_RANGE) {
+                                invalidateFields(modifiedFieldsOfClinit(ref.definingClass))
+                            }
+                            invalidateFields(modifiedFieldsOfMethod(ref))
+                        }
                     }
                 }
             }
@@ -686,6 +722,21 @@ class ReflectionResolver(private val engine: InterproceduralTaintEngine) {
                 return types
             }
 
+            fun hasTrackedFields(): Boolean =
+                fieldStr.isNotEmpty() || fieldCls.isNotEmpty() || fieldInst.isNotEmpty() ||
+                    fieldMethod.isNotEmpty() || fieldCtor.isNotEmpty()
+
+            fun invalidateFields(fields: Set<String>) {
+                if (fields.isEmpty() || !hasTrackedFields()) return
+                for (f in fields) {
+                    fieldStr.remove(f)
+                    fieldCls.remove(f)
+                    fieldInst.remove(f)
+                    fieldMethod.remove(f)
+                    fieldCtor.remove(f)
+                }
+            }
+
             // Pending result overrides for immediately following MOVE_RESULT_OBJECT
             var resStr: String? = null
             var resSbKey: String? = null
@@ -717,6 +768,8 @@ class ReflectionResolver(private val engine: InterproceduralTaintEngine) {
                             sbContent[k] = ""
                         } else if (type in LIST_CLASSES) {
                             listKeyOfReg[ins.registerA] = "LIST:$idx"
+                        } else if (!DexUtils.isFrameworkClass(type) && hasTrackedFields()) {
+                            invalidateFields(modifiedFieldsOfClinit(type))
                         }
                     }
                 }
@@ -796,6 +849,12 @@ class ReflectionResolver(private val engine: InterproceduralTaintEngine) {
                 }
                 op == Opcode.SPUT_OBJECT && ins is OneRegisterInstruction -> {
                     pre.sbKeyOfReg[ins.registerA]?.let { sbContent.remove(it) }
+                    if (ins is ReferenceInstruction && hasTrackedFields()) {
+                        val fRef = ins.reference as? FieldReference
+                        if (fRef != null && !DexUtils.isFrameworkClass(fRef.definingClass)) {
+                            invalidateFields(modifiedFieldsOfClinit(fRef.definingClass))
+                        }
+                    }
                 }
                 op == Opcode.IGET_OBJECT && ins is TwoRegisterInstruction && ins is ReferenceInstruction -> {
                     clearReg(ins.registerA)
@@ -822,11 +881,22 @@ class ReflectionResolver(private val engine: InterproceduralTaintEngine) {
                     clearReg(ins.registerA)
                     val fRef = ins.reference as? FieldReference
                     if (fRef != null) {
+                        if (!DexUtils.isFrameworkClass(fRef.definingClass) && hasTrackedFields()) {
+                            invalidateFields(modifiedFieldsOfClinit(fRef.definingClass))
+                        }
                         val primType = BOXED_PRIMITIVE_TYPE_FIELD[fRef.definingClass to fRef.name]
                         if (primType != null) {
                             clsReg[ins.registerA] = primType
                         } else if (fRef.type == "Ljava/lang/String;" && !DexUtils.isFrameworkClass(fRef.definingClass)) {
                             engine.resolveStaticStringField(fRef)?.let { strReg[ins.registerA] = it }
+                        }
+                    }
+                }
+                (DexUtils.isSgetOpcode(op) || DexUtils.isSputOpcode(op)) && ins is ReferenceInstruction -> {
+                    if (hasTrackedFields()) {
+                        val fRef = ins.reference as? FieldReference
+                        if (fRef != null && !DexUtils.isFrameworkClass(fRef.definingClass)) {
+                            invalidateFields(modifiedFieldsOfClinit(fRef.definingClass))
                         }
                     }
                 }
@@ -856,6 +926,10 @@ class ReflectionResolver(private val engine: InterproceduralTaintEngine) {
                         }
                     } else {
                         invalidateEscapedStringBuilders(ins, ref, pre.sbKeyOfReg, sbContent) { sbContent }
+                        if (!DexUtils.isFrameworkClass(dc) && hasTrackedFields()) {
+                            if (isSt) invalidateFields(modifiedFieldsOfClinit(dc))
+                            invalidateFields(modifiedFieldsOfMethod(ref))
+                        }
                         when {
                         // List<Class> add/get (e.g. cl.add(Activity2.class); cl.get(0))
                         dc in LIST_CLASSES && mn == "add" && ref.parameterTypes.size == 1 -> {
@@ -1093,6 +1167,123 @@ class ReflectionResolver(private val engine: InterproceduralTaintEngine) {
             invokeSites = invokeSites,
             ctorSites = ctorSites
         )
+    }
+
+    private val clinitModifiedFieldsCache = HashMap<String, Set<String>>()
+    private val methodModifiedFieldsCache = HashMap<String, Set<String>>()
+
+    private fun modifiedFieldsOfClinit(classType: String): Set<String> {
+        if (DexUtils.isFrameworkClass(classType)) return emptySet()
+        clinitModifiedFieldsCache[classType]?.let { return it }
+        val result = HashSet<String>()
+        val visitedClasses = HashSet<String>()
+        val visitedMethods = HashSet<String>()
+        var cur: String? = classType
+        while (cur != null && !DexUtils.isFrameworkClass(cur) && visitedClasses.add(cur)) {
+            val clinit = engine.classIndex[cur]?.methods?.firstOrNull {
+                it.name == "<clinit>" && it.parameterTypes.isEmpty()
+            }
+            if (clinit != null) {
+                collectModifiedAppFields(clinit, depth = 0, visitedMethods = visitedMethods, out = result)
+            }
+            cur = engine.classHierarchy[cur]
+        }
+        val finalSet = if (result.isEmpty()) emptySet() else result
+        clinitModifiedFieldsCache[classType] = finalSet
+        return finalSet
+    }
+
+    private fun modifiedFieldsOfMethod(ref: MethodReference): Set<String> {
+        val dc = ref.definingClass
+        if (DexUtils.isFrameworkClass(dc)) return emptySet()
+        val key = DexUtils.methodRefKey(ref)
+        methodModifiedFieldsCache[key]?.let { return it }
+        val result = HashSet<String>()
+        val visitedMethods = HashSet<String>()
+        val resolved = engine.resolveMethod(dc, ref.name, ref.parameterTypes)
+        if (resolved != null && resolved.implementation != null) {
+            collectModifiedAppFields(resolved, depth = 0, visitedMethods = visitedMethods, out = result)
+        }
+        if (ref.name != "<init>" && ref.name != "<clinit>") {
+            val queue = ArrayDeque<String>()
+            val seenSub = HashSet<String>()
+            seenSub.add(dc)
+            engine.getDirectSubtypeClasses(dc).forEach { sub ->
+                if (!DexUtils.isFrameworkClass(sub.type) && seenSub.add(sub.type)) queue.add(sub.type)
+            }
+            var checkedOverrides = 0
+            while (queue.isNotEmpty() && checkedOverrides < 8) {
+                val subType = queue.removeFirst()
+                val override = engine.classIndex[subType]?.methods?.firstOrNull { m ->
+                    m.implementation != null && m.name == ref.name &&
+                        m.parameterTypes.size == ref.parameterTypes.size &&
+                        m.parameterTypes.zip(ref.parameterTypes).all { (a, b) -> a.toString() == b.toString() }
+                }
+                if (override != null) {
+                    checkedOverrides++
+                    collectModifiedAppFields(override, depth = 0, visitedMethods = visitedMethods, out = result)
+                }
+                engine.getDirectSubtypeClasses(subType).forEach { sub ->
+                    if (!DexUtils.isFrameworkClass(sub.type) && seenSub.add(sub.type)) queue.add(sub.type)
+                }
+            }
+        }
+        val finalSet = if (result.isEmpty()) emptySet() else result
+        methodModifiedFieldsCache[key] = finalSet
+        return finalSet
+    }
+
+    private fun collectModifiedAppFields(
+        method: DexBackedMethod,
+        depth: Int,
+        visitedMethods: MutableSet<String>,
+        out: MutableSet<String>
+    ) {
+        val mKey = "${method.definingClass}->${MethodContext.keyFor(method)}"
+        if (!visitedMethods.add(mKey)) return
+        val impl = method.implementation ?: return
+        fun walkClinit(type: String) {
+            if (depth >= 2 || DexUtils.isFrameworkClass(type)) return
+            val clinit = engine.classIndex[type]?.methods?.firstOrNull {
+                it.name == "<clinit>" && it.parameterTypes.isEmpty()
+            }
+            if (clinit != null) collectModifiedAppFields(clinit, depth + 1, visitedMethods, out)
+        }
+        for (ins in impl.instructions) {
+            val op = ins.opcode
+            when {
+                op == Opcode.IPUT_OBJECT && ins is ReferenceInstruction -> {
+                    val fRef = ins.reference as? FieldReference ?: continue
+                    if (!DexUtils.isFrameworkClass(fRef.definingClass)) {
+                        out.add(engine.canonicalFieldKey(fRef.definingClass, fRef.name))
+                    }
+                }
+                (DexUtils.isSputOpcode(op) || DexUtils.isSgetOpcode(op)) && ins is ReferenceInstruction -> {
+                    val fRef = ins.reference as? FieldReference ?: continue
+                    if (!DexUtils.isFrameworkClass(fRef.definingClass)) {
+                        if (op == Opcode.SPUT_OBJECT) {
+                            out.add(engine.canonicalFieldKey(fRef.definingClass, fRef.name))
+                        }
+                        walkClinit(fRef.definingClass)
+                    }
+                }
+                op == Opcode.NEW_INSTANCE && ins is ReferenceInstruction -> {
+                    val type = (ins.reference as? TypeReference)?.type ?: continue
+                    walkClinit(type)
+                }
+                ins is ReferenceInstruction && ins.reference is MethodReference && depth < 2 -> {
+                    val ref = ins.reference as MethodReference
+                    if (DexUtils.isFrameworkClass(ref.definingClass)) continue
+                    if (op == Opcode.INVOKE_STATIC || op == Opcode.INVOKE_STATIC_RANGE) {
+                        walkClinit(ref.definingClass)
+                    }
+                    val callee = engine.resolveMethod(ref.definingClass, ref.name, ref.parameterTypes)
+                    if (callee != null && callee.implementation != null) {
+                        collectModifiedAppFields(callee, depth + 1, visitedMethods, out)
+                    }
+                }
+            }
+        }
     }
 
     private fun resolveStaticIntForReg(

@@ -31,21 +31,7 @@ object LayoutInputAnalyzer {
     private const val TYPE_TEXT_VARIATION_WEB_PASSWORD = 0x000000e0
     private const val TYPE_NUMBER_VARIATION_PASSWORD = 0x00000010
 
-    private val PASSWORD_XML_HINT_STRINGS = setOf("inputType", "password", "autofillHints", "hint")
-
-    private val PASSWORD_HINT_WORDS = setOf("password", "passphrase", "passcode")
-    private val PASSWORD_HINT_MODIFIERS = setOf(
-        "enter", "your", "new", "old", "current", "confirm", "retype", "repeat",
-        "user", "account", "login", "app", "master", "secret", "encrypt", "decrypt"
-    )
-
-    internal fun isPasswordHintText(hint: String?): Boolean {
-        if (hint.isNullOrBlank() || hint.length > 48) return false
-        val words = hint.lowercase().split(Regex("[^a-z0-9]+")).filter { it.isNotEmpty() }
-        if (words.isEmpty() || words.size > 4) return false
-        if (words.none { it in PASSWORD_HINT_WORDS }) return false
-        return words.all { it in PASSWORD_HINT_WORDS || it in PASSWORD_HINT_MODIFIERS }
-    }
+    private val PASSWORD_XML_HINT_STRINGS = setOf("inputType", "password", "autofillHints")
 
     /**
      * Returns true iff [flags] represents an Android `InputType` password variation.
@@ -86,10 +72,7 @@ object LayoutInputAnalyzer {
      * Scan compiled layout XMLs across [apkPaths] and return the set of Android `android:id`
      * resource IDs (`0x7fXXXXXX`) declared on password input views.
      */
-    fun extractPasswordViewIds(
-        apkPaths: List<String>,
-        resourceStringsById: Map<Int, String> = emptyMap()
-    ): Set<Int> {
+    fun extractPasswordViewIds(apkPaths: List<String>): Set<Int> {
         val parser = AxmlParser()
         val result = linkedSetOf<Int>()
         for (apkPath in apkPaths) {
@@ -113,7 +96,7 @@ object LayoutInputAnalyzer {
                             continue
                         }
                         val events = parser.parseIfContainsAny(bytes, PASSWORD_XML_HINT_STRINGS) ?: continue
-                        extractFromEvents(events, result, resourceStringsById)
+                        extractFromEvents(events, result)
                     }
                 }
             } catch (e: Exception) {
@@ -128,8 +111,7 @@ object LayoutInputAnalyzer {
      */
     fun extractFromEvents(
         events: List<AxmlParser.XmlEvent>,
-        out: MutableSet<Int>,
-        resourceStringsById: Map<Int, String> = emptyMap()
+        out: MutableSet<Int>
     ) {
         for (ev in events) {
             if (ev !is AxmlParser.XmlEvent.StartElement) continue
@@ -137,21 +119,9 @@ object LayoutInputAnalyzer {
             val autofill = attrs["autofillHints"]?.lowercase()
             val hasPasswordAutofill = autofill != null &&
                 (autofill == "password" || autofill == "newpassword" || autofill.split(',', '|', ' ').any { it == "password" || it == "newpassword" })
-            val isEditText = ev.name.substringAfterLast('.').endsWith("EditText")
-            val hasPasswordHint = if (isEditText) {
-                val rawHint = attrs["hint"]
-                val resolvedHint = rawHint?.let { h ->
-                    val refId = if (h.startsWith("@0x", ignoreCase = true) || h.startsWith("0x", ignoreCase = true)) {
-                        parseResourceIdRef(h)
-                    } else null
-                    if (refId != null) resourceStringsById[refId] else h
-                }
-                isPasswordHintText(resolvedHint)
-            } else false
             val isPassword = isPasswordInputTypeAttr(attrs["inputType"]) ||
                 attrs["password"].equals("true", ignoreCase = true) ||
-                hasPasswordAutofill ||
-                hasPasswordHint
+                hasPasswordAutofill
             if (!isPassword) continue
             val idRaw = attrs["id"] ?: continue
             parseResourceIdRef(idRaw)?.let { out.add(it) }

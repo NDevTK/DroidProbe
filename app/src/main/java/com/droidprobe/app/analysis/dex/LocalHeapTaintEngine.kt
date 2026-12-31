@@ -232,7 +232,8 @@ class LocalHeapTaintEngine(private val engine: InterproceduralTaintEngine) {
     data class HeapTaintResult(
         val taintedRegsAt: Array<Set<Int>?>,
         val fieldWrites: List<FieldWriteRecord>,
-        val taintedReflectedArgs: Map<Int, Set<Int>> = emptyMap()
+        val taintedReflectedArgs: Map<Int, Set<Int>> = emptyMap(),
+        val taintedExceptionControlInstrs: Set<Int> = emptySet()
     )
 
     private class PartitionBucket {
@@ -564,6 +565,7 @@ class LocalHeapTaintEngine(private val engine: InterproceduralTaintEngine) {
         var cdMap: Array<IntArray?>? = null
         var cdTaintedArithInstrs: BooleanArray? = null
         var cdExpandedBranches: BooleanArray? = null
+        val taintedBoundsThrowHandlers = mutableSetOf<Pair<Int, Int>>()
 
         while (heapSize > 0 && !earlyStop) {
             val idx = heapPop()
@@ -799,6 +801,10 @@ class LocalHeapTaintEngine(private val engine: InterproceduralTaintEngine) {
                     op == Opcode.NEW_ARRAY && ins is TwoRegisterInstruction -> {
                         setPts(ins.registerA, setOf(idx))
                         removeTaint(ins.registerA)
+                        if (config.propagateNumericToString) {
+                            if (ins.registerB in pre.taintedRegs) addFieldTaint(idx to ARRAY_LENGTH_TAINT_SLOT)
+                            else removeFieldTaint(idx to ARRAY_LENGTH_TAINT_SLOT)
+                        }
                     }
 
                     // Moves & Check-Cast
@@ -1061,6 +1067,19 @@ class LocalHeapTaintEngine(private val engine: InterproceduralTaintEngine) {
                         val arrIds = pre.pts[ins.registerB].orEmpty()
                         val constIdx = intervalsHere?.get(ins.registerC)?.constVal()
 
+                        if (config.propagateNumericToString && cfg.handlersAtInstruction[idx].isNotEmpty() &&
+                            (ins.registerC in pre.taintedRegs ||
+                                (pre.fieldTaint.isNotEmpty() && arrIds.any { (it to ARRAY_LENGTH_TAINT_SLOT) in pre.fieldTaint }))
+                        ) {
+                            for (h in cfg.handlersAtInstruction[idx]) {
+                                if (h.exceptionType == "Ljava/lang/ArrayIndexOutOfBoundsException;" ||
+                                    h.exceptionType == "Ljava/lang/IndexOutOfBoundsException;"
+                                ) {
+                                    taintedBoundsThrowHandlers.add(idx to h.handlerIdx)
+                                }
+                            }
+                        }
+
                         if (arrIds.size == 1) {
                             val aid = arrIds.first()
                             val cur = curArrayTaint(aid) ?: IndexTaint()
@@ -1117,6 +1136,18 @@ class LocalHeapTaintEngine(private val engine: InterproceduralTaintEngine) {
                         val constIdx = idxInterval?.constVal()
 
                         val idxTainted = idxReg in pre.taintedRegs
+                        if (config.propagateNumericToString && cfg.handlersAtInstruction[idx].isNotEmpty() &&
+                            (idxTainted ||
+                                (pre.fieldTaint.isNotEmpty() && arrIds.any { (it to ARRAY_LENGTH_TAINT_SLOT) in pre.fieldTaint }))
+                        ) {
+                            for (h in cfg.handlersAtInstruction[idx]) {
+                                if (h.exceptionType == "Ljava/lang/ArrayIndexOutOfBoundsException;" ||
+                                    h.exceptionType == "Ljava/lang/IndexOutOfBoundsException;"
+                                ) {
+                                    taintedBoundsThrowHandlers.add(idx to h.handlerIdx)
+                                }
+                            }
+                        }
                         val elemTainted = idxTainted ||
                             arrReg in pre.taintedRegs ||
                             (pre.arrayTaint.isNotEmpty() &&
@@ -2468,10 +2499,40 @@ class LocalHeapTaintEngine(private val engine: InterproceduralTaintEngine) {
             if (out.isEmpty()) null else out
         }
 
+        val taintedExceptionControlInstrs: Set<Int> = if (taintedBoundsThrowHandlers.isEmpty()) {
+            emptySet()
+        } else {
+            val cd = cdMap ?: MethodCFG.computeControlDependence(succEdges, feasibleFlow.reachable)
+                .also { cdMap = it }
+            val out = LinkedHashSet<Int>()
+            for ((throwIdx, handlerIdx) in taintedBoundsThrowHandlers) {
+                val depArr = cd[throwIdx] ?: continue
+                val depSet = HashSet<Int>(depArr.size * 2)
+                for (d in depArr) depSet.add(d)
+                if (handlerIdx !in depSet) continue
+                val q = ArrayDeque<Int>()
+                val seen = HashSet<Int>()
+                q.add(handlerIdx)
+                seen.add(handlerIdx)
+                while (q.isNotEmpty()) {
+                    val cur = q.removeFirst()
+                    if (cur in 0 until n && inScope[cur]) {
+                        out.add(cur)
+                        cd[cur]?.forEach { nested -> depSet.add(nested) }
+                        for (s in succEdges[cur]) {
+                            if (s in depSet && seen.add(s)) q.add(s)
+                        }
+                    }
+                }
+            }
+            out
+        }
+
         return HeapTaintResult(
             taintedRegsAt = unionTainted,
             fieldWrites = fieldWrites.toList(),
-            taintedReflectedArgs = taintedReflectedArgs
+            taintedReflectedArgs = taintedReflectedArgs,
+            taintedExceptionControlInstrs = taintedExceptionControlInstrs
         )
     }
 
@@ -2483,6 +2544,7 @@ class LocalHeapTaintEngine(private val engine: InterproceduralTaintEngine) {
         private const val FORMATTER_OUT_SLOT = "<formatter_out>"
         private const val BUFFER_TAINT_SLOT = "<buf_taint>"
         private const val CANON_ORIGIN_SLOT = "<canon_origin>"
+        private const val ARRAY_LENGTH_TAINT_SLOT = "<arr_len_taint>"
         private const val CANON_REG_BASE = -50_000
 
         private val EMPTY_PTS_KEY = PtsKey(emptyMap())

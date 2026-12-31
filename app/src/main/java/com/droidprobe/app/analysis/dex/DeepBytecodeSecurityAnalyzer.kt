@@ -275,7 +275,7 @@ class DeepBytecodeSecurityAnalyzer(
             var hasWeakDigestOp = false
             var hasInsecureRandomOp = false
             var hasGcmSpec = false
-            var hasPrefTokenWrite = false
+            var hasHttpHeaderWrite = false
 
             var directAppFieldReads: MutableSet<String>? = null
             var calledZeroArgAppGetters: MutableSet<GetterTarget>? = null
@@ -389,10 +389,10 @@ class DeepBytecodeSecurityAnalyzer(
                                 (dc == "Ljava/net/URL;" && mn == "openConnection") ||
                                 (dc in APACHE_HTTP_CLIENT_CLASSES && mn == "execute") -> hasNetworkLeakOp = true
                         }
-                        if (dc == "Landroid/content/SharedPreferences\$Editor;" &&
-                            (mn == "putString" || mn == "putLong" || mn == "putInt")
+                        if ((dc in URL_CONNECTION_CLASSES && (mn == "setRequestProperty" || mn == "addRequestProperty")) ||
+                            (dc == "Lokhttp3/Request\$Builder;" && (mn == "header" || mn == "addHeader"))
                         ) {
-                            hasPrefTokenWrite = true
+                            hasHttpHeaderWrite = true
                         }
                         if (mn == "getText" && ref.parameterTypes.isEmpty() &&
                             (dc == "Landroid/widget/EditText;" ||
@@ -563,7 +563,7 @@ class DeepBytecodeSecurityAnalyzer(
                 !hasDexOrLibLoad && !hasCipher && !hasSecretKeySpec && !hasIvSpec && !hasGcmSpec &&
                 !hasPbeSpec && !hasAllowAllVerifierRef && !hasStorageModeCall && !hasExtStorageSource &&
                 !hasObjectInputRead && !hasClassForName && !hasLogCall && !hasSmsCall &&
-                !hasIncomingOrUri && !hasPrefOp && !hasPrefTokenWrite && !hasPrefChangeReg &&
+                !hasIncomingOrUri && !hasPrefOp && !hasHttpHeaderWrite && !hasPrefChangeReg &&
                 !hasNetUrlSink && !hasSqlSink && !hasLaunchCall && !hasSensitiveOrChannelOp &&
                 !hasPasswordViewTouch && !hasAppFileOp && !hasMessengerOp && !hasHandlerSend &&
                 !hasAsyncExecute && !isHandleMessage && !isAsyncDoInBackground &&
@@ -604,7 +604,7 @@ class DeepBytecodeSecurityAnalyzer(
             if (hasPbeSpec) {
                 detectConstantPbeSalt(classType, method, impl, effectiveCtx)
             }
-            if ((hasSecretKeySpec || hasIvSpec || hasGcmSpec || hasPbeSpec || hasPrefTokenWrite) &&
+            if ((hasSecretKeySpec || hasIvSpec || hasGcmSpec || hasPbeSpec || hasHttpHeaderWrite) &&
                 (hasInsecureRandomOp || hasAppHelperCall)
             ) {
                 detectInsecureRandom(
@@ -613,7 +613,7 @@ class DeepBytecodeSecurityAnalyzer(
                     impl = impl,
                     ctx = effectiveCtx,
                     hasCryptoSpec = hasSecretKeySpec || hasIvSpec || hasGcmSpec || hasPbeSpec,
-                    hasPrefTokenWrite = hasPrefTokenWrite,
+                    hasHttpHeaderWrite = hasHttpHeaderWrite,
                     hasInsecureRandomOp = hasInsecureRandomOp
                 )
             }
@@ -1655,8 +1655,8 @@ class DeepBytecodeSecurityAnalyzer(
      * returning them) flowing into:
      * 1. Cryptographic key / IV / nonce / PBE salt constructors (`SecretKeySpec`, `IvParameterSpec`,
      *    `GCMParameterSpec`, `PBEKeySpec`, `PBEParameterSpec`), or
-     * 2. Security-sensitive `SharedPreferences` entries (keys identifying session/auth/CSRF/API
-     *    tokens, nonces, salts, OTPs, secrets, or crypto keys).
+     * 2. Standard IETF HTTP authentication/session headers (`Authorization`, `Cookie`,
+     *    `X-CSRF-Token`, `X-XSRF-Token`) via `URLConnection` or `okhttp3.Request$Builder`.
      */
     private fun detectInsecureRandom(
         classType: String,
@@ -1664,7 +1664,7 @@ class DeepBytecodeSecurityAnalyzer(
         impl: MethodImplementation,
         ctx: MethodContext,
         hasCryptoSpec: Boolean,
-        hasPrefTokenWrite: Boolean,
+        hasHttpHeaderWrite: Boolean,
         hasInsecureRandomOp: Boolean
     ) {
         val instructions = ctx.instructions
@@ -1673,28 +1673,30 @@ class DeepBytecodeSecurityAnalyzer(
         val resolvedStrings = ctx.resolvedStrings
 
         // Fast O(N) sink pre-filter: avoid any interprocedural PRNG summary work unless this method
-        // actually constructs a crypto spec OR writes to a security-sensitive SharedPreferences key.
-        val tokenPrefKeyByIdx = if (hasPrefTokenWrite) {
+        // actually constructs a crypto spec OR sets a standard HTTP auth/session header.
+        val authHeaderByIdx = if (hasHttpHeaderWrite) {
             val map = HashMap<Int, String>()
             for ((i, ins) in instructions.withIndex()) {
                 if (!reachable[i]) continue
                 val ref = (ins as? ReferenceInstruction)?.reference as? MethodReference ?: continue
-                if (ref.definingClass == "Landroid/content/SharedPreferences\$Editor;" &&
-                    (ref.name == "putString" || ref.name == "putLong" || ref.name == "putInt")
-                ) {
+                val dc = ref.definingClass
+                val mn = ref.name
+                val isHeaderSetter = (dc in URL_CONNECTION_CLASSES && (mn == "setRequestProperty" || mn == "addRequestProperty")) ||
+                    (dc == "Lokhttp3/Request\$Builder;" && (mn == "header" || mn == "addHeader"))
+                if (isHeaderSetter && ref.parameterTypes.size == 2) {
                     val keyReg = DexUtils.getArgReg(ins, 1) ?: continue
-                    val prefKey = DexUtils.resolveStringOrStaticField(
+                    val headerName = DexUtils.resolveStringOrStaticField(
                         instructions, cfg, resolvedStrings, i, keyReg, engine::resolveStaticStringField
                     )
-                    if (isSecurityTokenPrefKey(prefKey)) {
-                        map[i] = prefKey!!
+                    if (headerName != null && headerName.lowercase() in HTTP_AUTH_SESSION_HEADERS) {
+                        map[i] = headerName
                     }
                 }
             }
             map
         } else emptyMap()
 
-        if (!hasCryptoSpec && tokenPrefKeyByIdx.isEmpty()) return
+        if (!hasCryptoSpec && authHeaderByIdx.isEmpty()) return
 
         val seeds = if (hasInsecureRandomOp) {
             engine.collectInsecureRandomSeeds(ctx).toMutableList()
@@ -1758,11 +1760,11 @@ class DeepBytecodeSecurityAnalyzer(
                         }
                     }
 
-                    val prefKey = tokenPrefKeyByIdx[idx]
-                    if (prefKey != null && DexUtils.getArgReg(ins, 2)?.let { it in pre } == true) {
+                    val headerName = authHeaderByIdx[idx]
+                    if (headerName != null && DexUtils.getArgReg(ins, 2)?.let { it in pre } == true) {
                         addPattern(
                             category = "INSECURE_RANDOM",
-                            detail = "Non-cryptographic PRNG output stored as security-sensitive SharedPreferences entry \"$prefKey\"",
+                            detail = "Non-cryptographic PRNG output flows into HTTP \"$headerName\" header (${shortClassName(dc)}.$mn())",
                             sourceClass = classType,
                             sourceMethod = method.name
                         )
@@ -4095,6 +4097,48 @@ class DeepBytecodeSecurityAnalyzer(
                     .add(FieldWriteLocation(classType, methodKey, fw.instrIdx, fw.isStatic))
             }
 
+            // Check sensitive sinks strictly inside explicit ArrayIndexOutOfBoundsException handlers
+            // control-dependent on tainted array lengths or indices (post-dominator CDG).
+            if (heapRes.taintedExceptionControlInstrs.isNotEmpty()) {
+                for (cIdx in heapRes.taintedExceptionControlInstrs) {
+                    val cIns = instructions[cIdx]
+                    val cRef = (cIns as? ReferenceInstruction)?.reference as? MethodReference ?: continue
+                    val cDc = cRef.definingClass
+                    val cMn = cRef.name
+                    when {
+                        isSmsSendCall(cDc, cMn) -> {
+                            emitSensitiveSinkFinding(
+                                tier = tier,
+                                sinkKind = "SMS",
+                                sinkDetail = "${shortClassName(cDc)}.$cMn() executes inside ArrayIndexOutOfBoundsException handler control-dependent on ${tierLabel(tier, null)}",
+                                sourceClass = classType,
+                                sourceMethod = methodName
+                            )
+                        }
+                        cDc == "Landroid/util/Log;" && cMn in LOG_METHODS && cRef.parameterTypes.size >= 2 -> {
+                            emitSensitiveSinkFinding(
+                                tier = tier,
+                                sinkKind = "LOG",
+                                sinkDetail = "Log.$cMn() executes inside ArrayIndexOutOfBoundsException handler control-dependent on ${tierLabel(tier, null)}",
+                                sourceClass = classType,
+                                sourceMethod = methodName
+                            )
+                        }
+                        tier == SensitivityTier.DEVICE_ID &&
+                            ((cDc in URL_CONNECTION_CLASSES && (cMn == "setRequestProperty" || cMn == "addRequestProperty")) ||
+                                (cDc == "Ljava/net/URL;" && cMn == "openConnection")) -> {
+                            emitSensitiveSinkFinding(
+                                tier = tier,
+                                sinkKind = "NETWORK_LEAK",
+                                sinkDetail = "${shortClassName(cDc)}.$cMn() executes inside ArrayIndexOutOfBoundsException handler control-dependent on ${tierLabel(tier, null)}",
+                                sourceClass = classType,
+                                sourceMethod = methodName
+                            )
+                        }
+                    }
+                }
+            }
+
             // Check resolved reflective Method.invoke sinks & channels using exact heap-tainted Object[] arg indices
             if (reflectionInfo != null && heapRes.taintedReflectedArgs.isNotEmpty()) {
                 for ((rIdx, taintedArgs) in heapRes.taintedReflectedArgs) {
@@ -5670,30 +5714,12 @@ class DeepBytecodeSecurityAnalyzer(
     }
 
     companion object {
-        private val STRONG_SECURITY_PREF_TOKENS = setOf(
-            "token", "session", "sessionid", "nonce", "salt", "csrf", "xsrf", "otp",
-            "passcode", "password", "passwd", "pwd", "bearer", "jwt", "apikey", "secret"
+        private val HTTP_AUTH_SESSION_HEADERS = setOf(
+            "authorization",
+            "cookie",
+            "x-csrf-token",
+            "x-xsrf-token"
         )
-
-        private val QUALIFIED_SECURITY_PREF_PREFIXES = setOf(
-            "auth", "crypto", "cipher", "encrypt", "encryption", "signing", "hmac", "master", "private", "api"
-        )
-
-        private val QUALIFIED_SECURITY_PREF_SUFFIXES = setOf(
-            "key", "id", "code", "pin"
-        )
-
-        internal fun isSecurityTokenPrefKey(key: String?): Boolean {
-            if (key.isNullOrBlank() || key.length > 80) return false
-            val spaced = key.replace(Regex("([a-z0-9])([A-Z])"), "$1_$2")
-            val words = spaced.lowercase().split(Regex("[^a-z0-9]+")).filter { it.isNotEmpty() }
-            if (words.isEmpty()) return false
-            if (words.any { it in STRONG_SECURITY_PREF_TOKENS }) return true
-            if (words.size == 1 && words[0] == "pin") return true
-            val hasPrefix = words.any { it in QUALIFIED_SECURITY_PREF_PREFIXES }
-            val hasSuffix = words.any { it in QUALIFIED_SECURITY_PREF_SUFFIXES }
-            return hasPrefix && hasSuffix
-        }
 
         private fun isViewPropSetter(dc: String, mn: String, ref: MethodReference): Boolean {
             if (!DexUtils.isFrameworkClass(dc)) return false

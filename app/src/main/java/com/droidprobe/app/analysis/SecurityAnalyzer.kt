@@ -45,7 +45,8 @@ class SecurityAnalyzer {
         providerAccessProfiles: Map<String, ComponentAccessAnalyzer.ProviderAccessProfile> = emptyMap(),
         serviceAccessProfiles: Map<String, ComponentAccessAnalyzer.ServiceAccessProfile> = emptyMap(),
         manifestReceiverProfiles: Map<String, ComponentAccessAnalyzer.ManifestReceiverAccessProfile> = emptyMap(),
-        dynamicReceiverImpacts: Map<String, ComponentAccessAnalyzer.DynamicReceiverImpact> = emptyMap()
+        dynamicReceiverImpacts: Map<String, ComponentAccessAnalyzer.DynamicReceiverImpact> = emptyMap(),
+        activityResultProfiles: Map<String, ComponentAccessAnalyzer.ActivityResultProfile> = emptyMap()
     ): List<SecurityWarning> {
         val warnings = mutableListOf<SecurityWarning>()
 
@@ -89,6 +90,8 @@ class SecurityAnalyzer {
         // 1. Unprotected exported ContentProviders & non-framework exported Services (bytecode-verified)
         checkUnprotectedProvidersAndServices(
             manifest = manifest,
+            dex = dex,
+            classHierarchy = classHierarchy,
             providerAccessProfiles = providerAccessProfiles,
             serviceAccessProfiles = serviceAccessProfiles,
             warnings = warnings
@@ -120,6 +123,9 @@ class SecurityAnalyzer {
         // 5. Exported protected-system-broadcast receivers that never verify Intent.getAction()
         checkUnverifiedProtectedReceivers(manifest, manifestReceiverProfiles, warnings)
 
+        // 6. Exported custom-action Activities returning setResult() data without caller or permission guard
+        checkUnprotectedResultActivities(manifest, dex, activityResultProfiles, warnings)
+
         return warnings.sortedWith(compareBy({ it.severity.ordinal }, { it.category }))
     }
 
@@ -130,6 +136,8 @@ class SecurityAnalyzer {
      */
     private fun checkUnprotectedProvidersAndServices(
         manifest: ManifestAnalysis,
+        dex: DexAnalysis,
+        classHierarchy: Map<String, String>,
         providerAccessProfiles: Map<String, ComponentAccessAnalyzer.ProviderAccessProfile>,
         serviceAccessProfiles: Map<String, ComponentAccessAnalyzer.ServiceAccessProfile>,
         warnings: MutableList<SecurityWarning>
@@ -146,6 +154,9 @@ class SecurityAnalyzer {
                 } else {
                     " No manifest permission or runtime caller check guards: $methodsDesc."
                 }
+                val pathNote = if (profile.uncoveredUriPaths.isNotEmpty()) {
+                    " <path-permission> leaves URI path(s) unprotected: ${profile.uncoveredUriPaths.sorted().joinToString()}."
+                } else ""
                 warnings.add(
                     SecurityWarning(
                         severity = Severity.HIGH,
@@ -156,17 +167,41 @@ class SecurityAnalyzer {
                             "Exported ContentProvider without permission"
                         },
                         description = "${prov.name.substringAfterLast('.')} (${prov.authority ?: "unknown authority"}) " +
-                            "exposes unguarded IPC method(s) [$methodsDesc].$weakNote",
+                            "exposes unguarded IPC method(s) [$methodsDesc].$weakNote$pathNote",
                         componentName = prov.name,
-                        evidence = listOfNotNull(prov.authority, "unguarded=$methodsDesc").joinToString(" | ")
+                        evidence = listOfNotNull(
+                            prov.authority,
+                            "unguarded=$methodsDesc",
+                            profile.uncoveredUriPaths.takeIf { it.isNotEmpty() }?.let { "uncoveredPaths=${it.sorted().joinToString()}" }
+                        ).joinToString(" | ")
                     )
                 )
             } else {
+                val readPerm = prov.permission ?: prov.readPermission
+                val writePerm = prov.permission ?: prov.writePermission
+                val readTopGuarded = readPerm != null && !isNormalPermission(readPerm, manifest)
+                val writeTopGuarded = writePerm != null && !isNormalPermission(writePerm, manifest)
+                val uriPaths = if (prov.pathPermissions.isNotEmpty()) {
+                    ComponentAccessAnalyzer.extractProviderUriPaths(prov, dex.contentProviderUris, classHierarchy)
+                } else emptySet()
+                val readPathCov = if (!readTopGuarded && prov.pathPermissions.isNotEmpty()) {
+                    ComponentAccessAnalyzer.evaluatePathPermissionCoverage(prov, "query", manifest, uriPaths)
+                } else null
+                val writePathCov = if (!writeTopGuarded && prov.pathPermissions.isNotEmpty()) {
+                    ComponentAccessAnalyzer.evaluatePathPermissionCoverage(prov, "insert", manifest, uriPaths)
+                } else null
+                val readGuarded = readTopGuarded || readPathCov?.isFullyCovered == true
+                val writeGuarded = writeTopGuarded || writePathCov?.isFullyCovered == true
+                if (readGuarded && writeGuarded) continue
                 val perms = listOfNotNull(prov.permission, prov.readPermission, prov.writePermission)
-                val allWeakOrMissing = perms.isEmpty() || perms.all { isNormalPermission(it, manifest) }
-                if (!allWeakOrMissing) continue
-                val weakNote = if (perms.isNotEmpty()) {
+                val uncovered = buildSet {
+                    readPathCov?.uncoveredPaths?.let { addAll(it) }
+                    writePathCov?.uncoveredPaths?.let { addAll(it) }
+                }
+                val weakNote = if (perms.isNotEmpty() && perms.all { isNormalPermission(it, manifest) }) {
                     " Guarded only by normal-level permission ${perms.distinct().joinToString()} (auto-granted to any app at install time)."
+                } else if (uncovered.isNotEmpty()) {
+                    " <path-permission> leaves URI path(s) unprotected: ${uncovered.sorted().joinToString()}."
                 } else {
                     " Any app can query or modify its data."
                 }
@@ -174,7 +209,7 @@ class SecurityAnalyzer {
                     SecurityWarning(
                         severity = Severity.HIGH,
                         category = "UNPROTECTED_PROVIDER",
-                        title = if (perms.isNotEmpty()) {
+                        title = if (perms.isNotEmpty() && perms.all { isNormalPermission(it, manifest) }) {
                             "Exported ContentProvider guarded only by normal permission"
                         } else {
                             "Exported ContentProvider without permission"
@@ -182,7 +217,10 @@ class SecurityAnalyzer {
                         description = "${prov.name.substringAfterLast('.')} (${prov.authority ?: "unknown authority"}) " +
                             "is exported without a non-normal read/write permission.$weakNote",
                         componentName = prov.name,
-                        evidence = prov.authority
+                        evidence = listOfNotNull(
+                            prov.authority,
+                            uncovered.takeIf { it.isNotEmpty() }?.let { "uncoveredPaths=${it.sorted().joinToString()}" }
+                        ).joinToString(" | ").ifEmpty { null }
                     )
                 )
             }
@@ -1105,10 +1143,10 @@ class SecurityAnalyzer {
                             SecurityWarning(
                                 severity = Severity.MEDIUM,
                                 category = "INSECURE_RANDOM",
-                                title = "Non-cryptographic PRNG used for security-sensitive value",
+                                title = "Non-cryptographic PRNG used for cryptographic or auth value",
                                 description = "${srcJava.substringAfterLast('.')} uses a predictable non-cryptographic PRNG " +
                                     "(java.util.Random / Math.random / kotlin.random.Random) to generate cryptographic material " +
-                                    "or a security/session token instead of java.security.SecureRandom.",
+                                    "or an HTTP authentication/session header instead of java.security.SecureRandom.",
                                 componentName = componentName ?: srcJava,
                                 sourceClass = pattern.sourceClass,
                                 evidence = pattern.detail
@@ -1250,6 +1288,65 @@ class SecurityAnalyzer {
                     componentName = rec.name,
                     sourceClass = javaToSmali(rec.name),
                     evidence = actions.joinToString()
+                )
+            )
+        }
+    }
+
+    /**
+     * Flag enabled exported Activities that expose ONLY custom non-standard actions (never `MAIN`
+     * / `LAUNCHER` or standard platform actions), lack a non-normal `android:permission`, are
+     * invoked internally by this same app via implicit `startActivityForResult()`, and return
+     * populated `Intent` data via `setResult()` without verifying caller identity or permissions.
+     */
+    private fun checkUnprotectedResultActivities(
+        manifest: ManifestAnalysis,
+        dex: DexAnalysis,
+        activityResultProfiles: Map<String, ComponentAccessAnalyzer.ActivityResultProfile>,
+        warnings: MutableList<SecurityWarning>
+    ) {
+        if (activityResultProfiles.isEmpty()) return
+        val implicitResultActions = dex.outgoingIntents
+            .asSequence()
+            .filter { out ->
+                out.launchMethod == "startActivityForResult" &&
+                    out.targetPackage == null &&
+                    out.targetComponent == null &&
+                    out.action != null &&
+                    !isGenericStandardAction(out.action)
+            }
+            .mapNotNull { it.action }
+            .toSet()
+        if (implicitResultActions.isEmpty()) return
+
+        for (act in manifest.activities) {
+            if (!act.isExported || !act.isEnabled) continue
+            if (act.permission != null && !isNormalPermission(act.permission, manifest)) continue
+            val categories = act.intentFilters.flatMap { it.categories }
+            if ("android.intent.category.LAUNCHER" in categories) continue
+            val actions = act.intentFilters.flatMap { it.actions }.distinct()
+            if (actions.isEmpty() || actions.any { isGenericStandardAction(it) }) continue
+            val matchedActions = actions.filter { it in implicitResultActions }
+            if (matchedActions.isEmpty()) continue
+
+            val profile = activityResultProfiles[act.name] ?: continue
+            if (!profile.returnsResultData || profile.hasCallerCheck) continue
+
+            val permNote = act.permission?.let {
+                " Guarded only by normal-level permission $it (auto-granted at install time)."
+            } ?: ""
+            warnings.add(
+                SecurityWarning(
+                    severity = Severity.HIGH,
+                    category = "UNPROTECTED_RESULT_ACTIVITY",
+                    title = "Exported Activity returns result data without caller guard",
+                    description = "${act.name.substringAfterLast('.')} is exported on custom action(s) " +
+                        "[${matchedActions.joinToString()}] invoked internally via implicit startActivityForResult(), " +
+                        "and returns populated Intent data via setResult() without a non-normal android:permission " +
+                        "or runtime caller verification.$permNote Any third-party app can launch it to harvest returned data.",
+                    componentName = act.name,
+                    sourceClass = javaToSmali(act.targetActivity ?: act.name),
+                    evidence = listOfNotNull(matchedActions.joinToString(), profile.resultCallDetail).joinToString(" | ")
                 )
             )
         }
@@ -1522,20 +1619,28 @@ class SecurityAnalyzer {
             }
 
             // C. Cross-app Task Affinity Hijacking (StrandHogg):
-            //    An activity in a different-UID app explicitly claims a non-empty, non-library taskAffinity
+            //    An activity in a different-UID app explicitly claims a non-empty taskAffinity
             //    different from its own packageName that collides with another app's effective taskAffinity.
+            //    Structurally exclude only identical third-party library Activity classes bundled into both
+            //    apps (same component class name outside both apps' own package namespaces).
             if (!sharesUid) {
                 val thisEffectiveByAffinity = manifest.activities
-                    .filter { it.isEnabled && !CrossAppSummary.isLibraryAffinityName(it.name) }
+                    .filter { it.isEnabled }
                     .mapNotNull { act ->
                         val eff = manifest.effectiveTaskAffinity(act)
-                        if (eff.isEmpty() || CrossAppSummary.isLibraryAffinityName(eff)) null else eff to act
+                        if (eff.isEmpty()) null else eff to act
                     }
                     .groupBy({ it.first }, { it.second })
 
                 for (otherAct in other.activityAffinities) {
                     if (!otherAct.isExplicitCustom) continue
-                    val victims = thisEffectiveByAffinity[otherAct.taskAffinity] ?: continue
+                    val rawVictims = thisEffectiveByAffinity[otherAct.taskAffinity] ?: continue
+                    val victims = rawVictims.filterNot { thisAct ->
+                        otherAct.activityName == thisAct.name &&
+                            !thisAct.name.startsWith("${manifest.packageName}.") &&
+                            !otherAct.activityName.startsWith("${other.packageName}.")
+                    }
+                    if (victims.isEmpty()) continue
                     val warnKey = "TASK_AFFINITY_IN|${other.packageName}|${otherAct.activityName}|${otherAct.taskAffinity}"
                     if (seenWarnings.add(warnKey)) {
                         val reparentNote = if (otherAct.allowTaskReparenting) " with allowTaskReparenting=true" else ""
@@ -1559,10 +1664,16 @@ class SecurityAnalyzer {
 
                 val otherEffectiveByAffinity = other.activityAffinities.groupBy { it.taskAffinity }
                 for (act in manifest.activities) {
-                    if (!act.isEnabled || !act.hasExplicitTaskAffinity || CrossAppSummary.isLibraryAffinityName(act.name)) continue
+                    if (!act.isEnabled || !act.hasExplicitTaskAffinity) continue
                     val eff = manifest.effectiveTaskAffinity(act)
-                    if (eff.isEmpty() || eff == manifest.packageName || CrossAppSummary.isLibraryAffinityName(eff)) continue
-                    val victims = otherEffectiveByAffinity[eff] ?: continue
+                    if (eff.isEmpty() || eff == manifest.packageName) continue
+                    val rawVictims = otherEffectiveByAffinity[eff] ?: continue
+                    val victims = rawVictims.filterNot { otherAct ->
+                        act.name == otherAct.activityName &&
+                            !act.name.startsWith("${manifest.packageName}.") &&
+                            !otherAct.activityName.startsWith("${other.packageName}.")
+                    }
+                    if (victims.isEmpty()) continue
                     val warnKey = "TASK_AFFINITY_OUT|${act.name}|${other.packageName}|$eff"
                     if (seenWarnings.add(warnKey)) {
                         val reparentNote = if (act.allowTaskReparenting) " with allowTaskReparenting=true" else ""
@@ -1580,6 +1691,96 @@ class SecurityAnalyzer {
                                 evidence = "${act.name.substringAfterLast('.')} taskAffinity=$eff → ${other.packageName}"
                             )
                         )
+                    }
+                }
+
+                // D. Cross-app High-Priority Implicit Activity Hijacking:
+                //    Android resolves implicit startActivity*() to the filter with the strictly higher
+                //    android:priority without showing a chooser. Flag when a different-UID app exports
+                //    an Activity on a custom action with strictly higher priority than the sender's own
+                //    Activity handling that same action.
+                val thisInternalActPriorities = mutableMapOf<String, Int>()
+                val thisExportedActPriorities = mutableMapOf<String, Int>()
+                for (act in manifest.activities) {
+                    if (!act.isEnabled) continue
+                    for (filter in act.intentFilters) {
+                        for (action in filter.actions) {
+                            if (isGenericStandardAction(action)) continue
+                            val prevInt = thisInternalActPriorities[action]
+                            if (prevInt == null || filter.priority > prevInt) {
+                                thisInternalActPriorities[action] = filter.priority
+                            }
+                            if (act.isExported) {
+                                val prevExp = thisExportedActPriorities[action]
+                                if (prevExp == null || filter.priority > prevExp) {
+                                    thisExportedActPriorities[action] = filter.priority
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Inbound hijack: another app hijacks this app's implicit custom-action Activity launch
+                for (out in dex.outgoingIntents) {
+                    if (out.launchMethod !in ACTIVITY_LAUNCH_METHODS ||
+                        out.targetPackage != null || out.targetComponent != null
+                    ) continue
+                    val act = out.action ?: continue
+                    if (isGenericStandardAction(act)) continue
+                    val myPriority = thisInternalActPriorities[act] ?: continue
+                    val otherPriority = other.exportedActivityActionPriorities[act] ?: continue
+                    if (otherPriority > myPriority) {
+                        val warnKey = "IMPLICIT_HIJACK_IN|${other.packageName}|$act"
+                        if (seenWarnings.add(warnKey)) {
+                            warnings.add(
+                                SecurityWarning(
+                                    severity = Severity.HIGH,
+                                    category = "IMPLICIT_INTENT_HIJACKING",
+                                    title = "Implicit Activity Intent hijacked by ${other.appName}",
+                                    description = "${smaliToJava(out.sourceClass).substringAfterLast('.')} launches " +
+                                        "an implicit ${out.launchMethod}() for custom action \"$act\" (this app's " +
+                                        "Activity filter priority=$myPriority), which ${other.appName} (${other.packageName}) " +
+                                        "intercepts via an exported Activity with higher priority=$otherPriority.",
+                                    componentName = smaliToJava(out.sourceClass),
+                                    sourceClass = out.sourceClass,
+                                    evidence = "$act (this priority=$myPriority < ${other.packageName} priority=$otherPriority)"
+                                )
+                            )
+                        }
+                    }
+                }
+
+                // Outbound hijack: this app's higher-priority exported Activity hijacks otherApp's implicit launch
+                for (out in other.outgoingIntents) {
+                    if (out.launchMethod !in ACTIVITY_LAUNCH_METHODS ||
+                        out.targetPackage != null || out.targetComponent != null
+                    ) continue
+                    val act = out.action ?: continue
+                    if (isGenericStandardAction(act)) continue
+                    val otherPriority = other.internalActivityActionPriorities[act] ?: continue
+                    val myPriority = thisExportedActPriorities[act] ?: continue
+                    if (myPriority > otherPriority) {
+                        val hijackerComp = manifest.activities.firstOrNull { a ->
+                            a.isExported && a.isEnabled && a.intentFilters.any { f ->
+                                act in f.actions && f.priority == myPriority
+                            }
+                        }?.name
+                        val warnKey = "IMPLICIT_HIJACK_OUT|${other.packageName}|$act"
+                        if (seenWarnings.add(warnKey)) {
+                            warnings.add(
+                                SecurityWarning(
+                                    severity = Severity.HIGH,
+                                    category = "IMPLICIT_INTENT_HIJACKING",
+                                    title = "Activity hijacks ${other.appName}'s implicit Intent via higher priority",
+                                    description = "${hijackerComp?.substringAfterLast('.') ?: "Exported Activity"} " +
+                                        "registers custom action \"$act\" with android:priority=$myPriority, " +
+                                        "outbidding ${other.appName} (${other.packageName}, priority=$otherPriority) " +
+                                        "to silently intercept its implicit ${out.launchMethod}() calls.",
+                                    componentName = hijackerComp,
+                                    evidence = "$act (priority=$myPriority > ${other.packageName} priority=$otherPriority)"
+                                )
+                            )
+                        }
                     }
                 }
             }
@@ -1767,6 +1968,12 @@ class SecurityAnalyzer {
         smali.removePrefix("L").removeSuffix(";").replace('/', '.')
 
     companion object {
+        private val ACTIVITY_LAUNCH_METHODS = setOf(
+            "startActivity",
+            "startActivityForResult",
+            "startActivities"
+        )
+
         private val SYSTEM_SIGNATURE_PERMISSIONS = setOf(
             "android.permission.MANAGE_DOCUMENTS",
             "android.permission.DUMP",

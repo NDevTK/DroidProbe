@@ -2,12 +2,14 @@ package com.droidprobe.app.analysis.manifest
 
 import com.droidprobe.app.analysis.ArscParser
 import com.droidprobe.app.analysis.AxmlParser
+import com.droidprobe.app.data.model.PathPermissionInfo
 import java.io.File
 import java.util.zip.ZipFile
 
 /**
  * Parses binary AndroidManifest.xml (AXML) from APK files to extract:
- * - Complete intent filters (including host:port pairing, pathAdvancedPattern, pathSuffix)
+ * - Complete intent filters (including priority, host:port pairing, pathAdvancedPattern, pathSuffix)
+ * - `<path-permission>` declarations per provider component
  * - `activity-alias` targets
  * - `<meta-data>` values (application & component level)
  * - `android.support.FILE_PROVIDER_PATHS` XML references per provider authority
@@ -23,7 +25,8 @@ class BinaryManifestParser {
         val dataPorts: MutableList<String> = mutableListOf(),
         val dataAuthorities: MutableList<String> = mutableListOf(),
         val dataPaths: MutableList<String> = mutableListOf(),
-        val dataMimeTypes: MutableList<String> = mutableListOf()
+        val dataMimeTypes: MutableList<String> = mutableListOf(),
+        val priority: Int = 0
     )
 
     data class ProviderFilePathsRef(
@@ -58,7 +61,8 @@ class BinaryManifestParser {
         val applicationTaskAffinity: String? = null,
         val activityTaskAffinities: Map<String, String> = emptyMap(),
         val activityReparenting: Set<String> = emptySet(),
-        val activityLaunchModes: Map<String, String> = emptyMap()
+        val activityLaunchModes: Map<String, String> = emptyMap(),
+        val providerPathPermissions: Map<String, List<PathPermissionInfo>> = emptyMap()
     )
 
     fun parseFromApk(apkPath: String, arscData: ArscParser.ArscData? = null): ParseResult {
@@ -93,6 +97,7 @@ class BinaryManifestParser {
         val activityTaskAffinities = mutableMapOf<String, String>()
         val activityReparenting = mutableSetOf<String>()
         val activityLaunchModes = mutableMapOf<String, String>()
+        val providerPathPermissions = mutableMapOf<String, MutableList<PathPermissionInfo>>()
 
         var currentComponentName: String? = null
         var currentComponentTag: String? = null
@@ -236,9 +241,37 @@ class BinaryManifestParser {
                                 }
                             }
                         }
+                        "path-permission" -> {
+                            val comp = currentComponentName
+                            if (currentComponentTag == "provider" && comp != null) {
+                                val perm = resolveAttr(event.attributes["permission"])?.takeIf { it.isNotEmpty() }
+                                val readPerm = resolveAttr(event.attributes["readPermission"])?.takeIf { it.isNotEmpty() } ?: perm
+                                val writePerm = resolveAttr(event.attributes["writePermission"])?.takeIf { it.isNotEmpty() } ?: perm
+                                val pathEntries = listOfNotNull(
+                                    resolveAttr(event.attributes["path"])?.let { it to "literal" },
+                                    resolveAttr(event.attributes["pathPrefix"])?.let { it to "prefix" },
+                                    resolveAttr(event.attributes["pathPattern"])?.let { it to "glob" },
+                                    resolveAttr(event.attributes["pathAdvancedPattern"])?.let { it to "advanced_glob" },
+                                    resolveAttr(event.attributes["pathSuffix"])?.let { it to "suffix" }
+                                )
+                                for ((p, t) in pathEntries) {
+                                    providerPathPermissions.getOrPut(comp) { mutableListOf() }.add(
+                                        PathPermissionInfo(
+                                            path = p,
+                                            type = t,
+                                            readPermission = readPerm,
+                                            writePermission = writePerm
+                                        )
+                                    )
+                                }
+                            }
+                        }
                         "intent-filter" -> {
                             if (currentComponentName != null) {
-                                currentFilter = RawIntentFilter()
+                                val priority = parseIntAttr(
+                                    resolveAttr(event.attributes["priority"]) ?: event.attributes["priority"]
+                                ) ?: 0
+                                currentFilter = RawIntentFilter(priority = priority)
                             }
                         }
                         "action" -> {
@@ -310,7 +343,8 @@ class BinaryManifestParser {
             applicationTaskAffinity = applicationTaskAffinity,
             activityTaskAffinities = activityTaskAffinities,
             activityReparenting = activityReparenting,
-            activityLaunchModes = activityLaunchModes
+            activityLaunchModes = activityLaunchModes,
+            providerPathPermissions = providerPathPermissions
         )
     }
 

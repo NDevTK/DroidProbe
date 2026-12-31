@@ -112,7 +112,7 @@ class DexAnalyzer {
             }
         }
 
-        val passwordViewIds = LayoutInputAnalyzer.extractPasswordViewIds(validApkPaths, arscData.idToString)
+        val passwordViewIds = LayoutInputAnalyzer.extractPasswordViewIds(validApkPaths)
         val taintEngine = InterproceduralTaintEngine(
             classHierarchy = classHierarchy,
             classIndex = classIndex,
@@ -637,7 +637,10 @@ class DexAnalyzer {
         val accessAnalyzer = ComponentAccessAnalyzer(taintEngine)
         val providerAccessProfiles = effectiveManifest.providers
             .filter { it.isExported }
-            .mapNotNull { p -> accessAnalyzer.analyzeProvider(p, effectiveManifest)?.let { p.name to it } }
+            .mapNotNull { p ->
+                val uriPaths = ComponentAccessAnalyzer.extractProviderUriPaths(p, enrichedProviderUris, classHierarchy)
+                accessAnalyzer.analyzeProvider(p, effectiveManifest, uriPaths)?.let { p.name to it }
+            }
             .toMap()
         val serviceAccessProfiles = effectiveManifest.services
             .filter { it.isExported }
@@ -646,6 +649,10 @@ class DexAnalyzer {
         val manifestReceiverProfiles = effectiveManifest.receivers
             .filter { it.isExported && it.isEnabled }
             .mapNotNull { r -> accessAnalyzer.analyzeManifestReceiver(r, effectiveManifest)?.let { r.name to it } }
+            .toMap()
+        val activityResultProfiles = effectiveManifest.activities
+            .filter { it.isExported && it.isEnabled && it.intentFilters.isNotEmpty() }
+            .mapNotNull { a -> accessAnalyzer.analyzeActivityResult(a, effectiveManifest)?.let { a.name to it } }
             .toMap()
         val dynamicReceiverImpacts = dynamicReceivers
             .mapNotNull { r ->
@@ -668,7 +675,8 @@ class DexAnalyzer {
             providerAccessProfiles = providerAccessProfiles,
             serviceAccessProfiles = serviceAccessProfiles,
             manifestReceiverProfiles = manifestReceiverProfiles,
-            dynamicReceiverImpacts = dynamicReceiverImpacts
+            dynamicReceiverImpacts = dynamicReceiverImpacts,
+            activityResultProfiles = activityResultProfiles
         )
         DexDebugLog.log("[DexAnalyzer] Security analysis: ${securityWarnings.size} warnings")
 

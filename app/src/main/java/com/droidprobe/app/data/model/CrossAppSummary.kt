@@ -90,7 +90,9 @@ data class CrossAppSummary(
     val exportedGenericActionTargets: List<CrossAppGenericActionTarget> = emptyList(),
     val outgoingIntents: List<CrossAppOutgoingIntent> = emptyList(),
     val providerAccesses: List<CrossAppProviderAccess> = emptyList(),
-    val activityAffinities: List<CrossAppActivityAffinity> = emptyList()
+    val activityAffinities: List<CrossAppActivityAffinity> = emptyList(),
+    val exportedActivityActionPriorities: Map<String, Int> = emptyMap(),
+    val internalActivityActionPriorities: Map<String, Int> = emptyMap()
 ) {
     companion object {
         fun fromAnalysis(
@@ -177,6 +179,27 @@ data class CrossAppSummary(
                 }
             }
 
+            val exportedActivityActionPriorities = linkedMapOf<String, Int>()
+            val internalActivityActionPriorities = linkedMapOf<String, Int>()
+            for (act in manifest.activities) {
+                if (!act.isEnabled) continue
+                for (filter in act.intentFilters) {
+                    for (action in filter.actions) {
+                        if (isGenericStandardAction(action)) continue
+                        val prevInt = internalActivityActionPriorities[action]
+                        if (prevInt == null || filter.priority > prevInt) {
+                            internalActivityActionPriorities[action] = filter.priority
+                        }
+                        if (act.isExported) {
+                            val prevExp = exportedActivityActionPriorities[action]
+                            if (prevExp == null || filter.priority > prevExp) {
+                                exportedActivityActionPriorities[action] = filter.priority
+                            }
+                        }
+                    }
+                }
+            }
+
             val outgoing = dex.outgoingIntents
                 .filter { it.targetPackage != manifest.packageName }
                 .map { out ->
@@ -219,10 +242,10 @@ data class CrossAppSummary(
             }.distinct()
 
             val activityAffinities = manifest.activities
-                .filter { it.isEnabled && !isLibraryAffinityName(it.name) }
+                .filter { it.isEnabled }
                 .mapNotNull { act ->
                     val eff = manifest.effectiveTaskAffinity(act)
-                    if (eff.isEmpty() || isLibraryAffinityName(eff)) return@mapNotNull null
+                    if (eff.isEmpty()) return@mapNotNull null
                     CrossAppActivityAffinity(
                         activityName = act.name,
                         taskAffinity = eff,
@@ -243,16 +266,11 @@ data class CrossAppSummary(
                 exportedGenericActionTargets = genericActionTargets,
                 outgoingIntents = outgoing,
                 providerAccesses = providerAccesses,
-                activityAffinities = activityAffinities
+                activityAffinities = activityAffinities,
+                exportedActivityActionPriorities = exportedActivityActionPriorities,
+                internalActivityActionPriorities = internalActivityActionPriorities
             )
         }
-
-        fun isLibraryAffinityName(name: String): Boolean =
-            name.startsWith("androidx.") ||
-                name.startsWith("android.") ||
-                name.startsWith("com.google.") ||
-                name.startsWith("leakcanary.") ||
-                name.startsWith("com.squareup.leakcanary.")
 
         fun isStandardExtraKey(key: String): Boolean =
             key.startsWith("android.") ||

@@ -75,7 +75,8 @@ class ManifestAnalyzer(private val packageManager: PackageManager) {
                     parseResult.disabledComponents.isNotEmpty() ||
                     parseResult.applicationTaskAffinity != null ||
                     parseResult.activityTaskAffinities.isNotEmpty() ||
-                    parseResult.activityReparenting.isNotEmpty()
+                    parseResult.activityReparenting.isNotEmpty() ||
+                    parseResult.providerPathPermissions.isNotEmpty()
                 ) {
                     return enrichWithBinaryFilters(base, parseResult)
                 }
@@ -134,7 +135,8 @@ class ManifestAnalyzer(private val packageManager: PackageManager) {
                             dataSchemes = raw.dataSchemes,
                             dataAuthorities = authorities,
                             dataPaths = raw.dataPaths,
-                            mimeTypes = raw.dataMimeTypes
+                            mimeTypes = raw.dataMimeTypes,
+                            priority = raw.priority
                         )
                     })
                 }
@@ -149,7 +151,13 @@ class ManifestAnalyzer(private val packageManager: PackageManager) {
             activities = enrichComponents(base.activities, isActivity = true),
             services = enrichComponents(base.services, isActivity = false),
             receivers = enrichComponents(base.receivers, isActivity = false),
-            providers = base.providers.map { p -> if (p.name in disabled) p.copy(isEnabled = false) else p },
+            providers = base.providers.map { p ->
+                val binPathPerms = parseResult.providerPathPermissions[p.name]
+                p.copy(
+                    isEnabled = p.name !in disabled && p.isEnabled,
+                    pathPermissions = if (p.pathPermissions.isNotEmpty()) p.pathPermissions else binPathPerms.orEmpty()
+                )
+            },
             targetSdkVersion = if (base.targetSdkVersion > 0) base.targetSdkVersion else parseResult.targetSdkVersion,
             requestedPermissions = mergedRequested,
             customPermissionProtectionLevels = mergedProtectionLevels,
@@ -235,7 +243,8 @@ class ManifestAnalyzer(private val packageManager: PackageManager) {
                         dataPaths = (0 until filter.countDataPaths()).map {
                             filter.getDataPath(it).path
                         },
-                        mimeTypes = (0 until filter.countDataTypes()).map { filter.getDataType(it) }
+                        mimeTypes = (0 until filter.countDataTypes()).map { filter.getDataType(it) },
+                        priority = filter.priority
                     )
                 }
             }

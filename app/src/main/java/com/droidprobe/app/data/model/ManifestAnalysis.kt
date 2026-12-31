@@ -45,7 +45,8 @@ data class IntentFilterInfo(
     val dataSchemes: List<String>,
     val dataAuthorities: List<String>,
     val dataPaths: List<String>,
-    val mimeTypes: List<String>
+    val mimeTypes: List<String>,
+    val priority: Int = 0
 )
 
 @Serializable

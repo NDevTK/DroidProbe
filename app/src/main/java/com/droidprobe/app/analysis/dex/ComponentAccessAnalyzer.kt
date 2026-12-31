@@ -13,6 +13,7 @@ import com.android.tools.smali.dexlib2.iface.reference.TypeReference
 import com.droidprobe.app.data.model.DynamicReceiverInfo
 import com.droidprobe.app.data.model.ExportedComponent
 import com.droidprobe.app.data.model.ManifestAnalysis
+import com.droidprobe.app.data.model.PathPermissionInfo
 import com.droidprobe.app.data.model.ProviderComponent
 
 /**
@@ -21,10 +22,13 @@ import com.droidprobe.app.data.model.ProviderComponent
  *
  * - **Exported `ContentProvider`**: Checks each overridden non-stub IPC entry point (`query`,
  *   `insert`, `bulkInsert`, `update`, `delete`, `openFile`, `openAssetFile`, `openTypedAssetFile`,
- *   `call`) against both non-normal manifest permissions and DEX runtime authorization checks.
+ *   `call`) against top-level non-normal manifest permissions, `<path-permission>` Android
+ *   `PatternMatcher` coverage over registered `UriMatcher` paths, and DEX runtime authorization checks.
  * - **Exported `Service`**: Checks overridden start entry points (`onStartCommand`, `onStart`,
  *   `onHandleIntent`, `onHandleWork`) and traces `onBind()` returned `IBinder` / delegate objects
  *   for runtime caller/permission/signature enforcement.
+ * - **Exported `Activity`**: Checks custom-action exported Activities for unguarded `setResult()`
+ *   returning populated `Intent` data without caller identity or permission checks.
  * - **Dynamic `BroadcastReceiver`**: Inspects `onReceive(Context, Intent)` using feasible-flow
  *   R8 discriminant isolation to distinguish payload-reading receivers from action-only triggers
  *   and detect runtime caller guards.
@@ -40,7 +44,8 @@ class ComponentAccessAnalyzer(
         val unguardedMethods: Set<String> = emptySet(),
         val weakPermissionMethods: Map<String, String> = emptyMap(), // method -> normal-level perm name
         val runtimeEnforcedPermissions: Set<String> = emptySet(),
-        val hasCallerIdentityCheck: Boolean = false
+        val hasCallerIdentityCheck: Boolean = false,
+        val uncoveredUriPaths: Set<String> = emptySet()
     )
 
     data class ServiceAccessProfile(
@@ -63,6 +68,12 @@ class ComponentAccessAnalyzer(
         val isStub: Boolean = false
     )
 
+    data class ActivityResultProfile(
+        val returnsResultData: Boolean = false,
+        val hasCallerCheck: Boolean = false,
+        val resultCallDetail: String? = null
+    )
+
     private data class RuntimeGuardResult(
         val isGuarded: Boolean,
         val checkedPermissions: Set<String> = emptySet(),
@@ -73,7 +84,8 @@ class ComponentAccessAnalyzer(
 
     fun analyzeProvider(
         provider: ProviderComponent,
-        manifest: ManifestAnalysis
+        manifest: ManifestAnalysis,
+        providerUriPaths: Set<String> = emptySet()
     ): ProviderAccessProfile? {
         val smali = DexUtils.javaToSmali(provider.name)
         if (smali !in classIndex) return null
@@ -83,6 +95,7 @@ class ComponentAccessAnalyzer(
         val unguarded = linkedSetOf<String>()
         val weakPermMethods = linkedMapOf<String, String>()
         val runtimePerms = linkedSetOf<String>()
+        val uncoveredPaths = linkedSetOf<String>()
         var hasIdentityCheck = false
 
         for ((methodName, method) in overridden) {
@@ -92,6 +105,12 @@ class ComponentAccessAnalyzer(
             val manifestPerm = manifestPermissionForProviderMethod(provider, methodName)
             if (manifestPerm != null && !isNormalPermission(manifestPerm, manifest)) {
                 continue
+            }
+
+            if (provider.pathPermissions.isNotEmpty()) {
+                val coverage = evaluatePathPermissionCoverage(provider, methodName, manifest, providerUriPaths)
+                if (coverage.isFullyCovered) continue
+                uncoveredPaths.addAll(coverage.uncoveredPaths)
             }
 
             val guard = inspectCallGraphForGuard(listOf(method), manifest)
@@ -111,7 +130,8 @@ class ComponentAccessAnalyzer(
             unguardedMethods = unguarded,
             weakPermissionMethods = weakPermMethods,
             runtimeEnforcedPermissions = runtimePerms,
-            hasCallerIdentityCheck = hasIdentityCheck
+            hasCallerIdentityCheck = hasIdentityCheck,
+            uncoveredUriPaths = uncoveredPaths
         )
     }
 
@@ -312,6 +332,261 @@ class ComponentAccessAnalyzer(
         )
         if (!flow.hasPrunedEdges) return null
         return ctx.instructions.indices.filterTo(HashSet()) { flow.reachable[it] }
+    }
+
+    /**
+     * Inspect an exported Activity (and its inner classes/superclasses up to platform Activity)
+     * for non-canceled `setResult(code, intent)` calls returning populated Intent data without
+     * verifying the calling package, activity, or permission.
+     */
+    fun analyzeActivityResult(
+        activity: ExportedComponent,
+        manifest: ManifestAnalysis
+    ): ActivityResultProfile? {
+        val targetName = activity.targetActivity ?: activity.name
+        val actSmali = DexUtils.javaToSmali(targetName)
+        if (actSmali !in classIndex) return null
+
+        val actPrefix = actSmali.removeSuffix(";") + "$"
+        val methods = mutableListOf<DexBackedMethod>()
+        val seenMethodKeys = mutableSetOf<String>()
+
+        fun addClassMethods(clsSmali: String) {
+            val cls = classIndex[clsSmali] ?: return
+            for (m in cls.methods) {
+                if (m.implementation == null || m.name == "<clinit>") continue
+                val key = DexUtils.methodSignatureKey(m.definingClass, m.name, m.parameterTypes)
+                if (seenMethodKeys.add(key)) methods.add(m)
+            }
+        }
+
+        for (clsSmali in hierarchyUpTo(actSmali, ACTIVITY_STOP_TYPES)) {
+            addClassMethods(clsSmali)
+        }
+        for (clsSmali in classIndex.keys) {
+            if (clsSmali.startsWith(actPrefix)) {
+                addClassMethods(clsSmali)
+            }
+        }
+        if (methods.isEmpty()) return null
+
+        var returnsResultData = false
+        var resultCallDetail: String? = null
+        var hasActivityCallerCheck = false
+
+        for (m in methods) {
+            val ctx = taintEngine.getMethodContext(m) ?: continue
+            val instrs = ctx.instructions
+            val reachable = ctx.feasibleFlow.reachable
+            for ((idx, ins) in instrs.withIndex()) {
+                if (!reachable[idx]) continue
+                val ref = (ins as? ReferenceInstruction)?.reference as? MethodReference ?: continue
+                val dc = ref.definingClass
+                val mn = ref.name
+
+                if (mn in ACTIVITY_CALLER_IDENTITY_METHODS &&
+                    (dc in ACTIVITY_BASE_TYPES || DexUtils.isSubclassOf(dc, "Landroid/app/Activity;", classHierarchy))
+                ) {
+                    hasActivityCallerCheck = true
+                }
+
+                if (!returnsResultData && mn == "setResult" &&
+                    ref.parameterTypes.size == 2 &&
+                    ref.parameterTypes[0].toString() == "I" &&
+                    ref.parameterTypes[1].toString() == "Landroid/content/Intent;"
+                ) {
+                    val codeReg = DexUtils.getArgReg(ins, 1)
+                    val codeVal = codeReg?.let { ctx.resolveIntAt(idx, it) }
+                    if (codeVal == 0) continue // Activity.RESULT_CANCELED
+                    val dataReg = DexUtils.getArgReg(ins, 2) ?: continue
+                    if (isPopulatedResultIntent(ctx, idx, dataReg, methods)) {
+                        returnsResultData = true
+                        resultCallDetail = "${DexUtils.shortClassName(m.definingClass)}.${m.name}() calls setResult() with populated Intent data"
+                    }
+                }
+            }
+        }
+
+        if (!returnsResultData) {
+            return ActivityResultProfile(returnsResultData = false, hasCallerCheck = hasActivityCallerCheck)
+        }
+
+        val hasCallerCheck = hasActivityCallerCheck ||
+            hasCallerCheckInCallGraph(methods, manifest)
+
+        return ActivityResultProfile(
+            returnsResultData = true,
+            hasCallerCheck = hasCallerCheck,
+            resultCallDetail = resultCallDetail
+        )
+    }
+
+    private fun hasCallerCheckInCallGraph(
+        roots: List<DexBackedMethod>,
+        manifest: ManifestAnalysis
+    ): Boolean {
+        val guard = inspectCallGraphForGuard(roots = roots, manifest = manifest, maxDepth = 2)
+        if (guard.isGuarded) return true
+
+        val visited = mutableSetOf<String>()
+        val queue = ArrayDeque<Pair<DexBackedMethod, Int>>()
+        for (r in roots) {
+            val k = DexUtils.methodSignatureKey(r.definingClass, r.name, r.parameterTypes)
+            if (visited.add(k)) queue.add(r to 0)
+        }
+        var processed = 0
+        while (queue.isNotEmpty() && processed < 32) {
+            val (method, depth) = queue.removeFirst()
+            processed++
+            val ctx = taintEngine.getMethodContext(method) ?: continue
+            val reachable = ctx.feasibleFlow.reachable
+            for ((idx, ins) in ctx.instructions.withIndex()) {
+                if (!reachable[idx]) continue
+                val ref = (ins as? ReferenceInstruction)?.reference as? MethodReference ?: continue
+                if (ref.name in ACTIVITY_CALLER_IDENTITY_METHODS) return true
+                if (depth < 2 && !isAndroidPlatformClass(ref.definingClass)) {
+                    val target = taintEngine.resolveMethod(ref.definingClass, ref.name, ref.parameterTypes)
+                    if (target != null && visited.add(DexUtils.methodSignatureKey(target.definingClass, target.name, target.parameterTypes))) {
+                        queue.add(target to depth + 1)
+                    }
+                }
+            }
+        }
+        return false
+    }
+
+    private fun isPopulatedResultIntent(
+        ctx: MethodContext,
+        setResultIdx: Int,
+        dataReg: Int,
+        activityMethods: List<DexBackedMethod>
+    ): Boolean {
+        val instrs = ctx.instructions
+        val defs = ctx.cfg.findReachingDefs(setResultIdx, dataReg)
+        if (defs.isEmpty()) {
+            // Parameter passed from another method in the Activity
+            return activityMethods.any { it != ctx.method && methodPopulatesIntent(it) }
+        }
+        for (defIdx in defs) {
+            val def = instrs[defIdx]
+            val op = def.opcode
+            if (def is NarrowLiteralInstruction && def.narrowLiteral == 0 &&
+                (op == Opcode.CONST_4 || op == Opcode.CONST_16 || op == Opcode.CONST)
+            ) {
+                continue
+            }
+            when {
+                op == Opcode.MOVE_RESULT_OBJECT && defIdx > 0 -> {
+                    val prev = instrs[defIdx - 1]
+                    val prevRef = (prev as? ReferenceInstruction)?.reference as? MethodReference
+                    if (prevRef != null) {
+                        if (prevRef.definingClass == "Landroid/content/Intent;" &&
+                            prevRef.name in INTENT_PAYLOAD_SETTERS
+                        ) {
+                            return true
+                        }
+                        if (!isAndroidPlatformClass(prevRef.definingClass) &&
+                            prevRef.returnType == "Landroid/content/Intent;"
+                        ) {
+                            val helper = taintEngine.resolveMethod(prevRef.definingClass, prevRef.name, prevRef.parameterTypes)
+                            if (helper != null && methodPopulatesIntent(helper)) return true
+                        }
+                    }
+                }
+                op == Opcode.NEW_INSTANCE && def is OneRegisterInstruction && def is ReferenceInstruction -> {
+                    val type = (def.reference as? TypeReference)?.type
+                    if (type == "Landroid/content/Intent;" &&
+                        intentAllocReceivesPayload(ctx, defIdx, def.registerA, setResultIdx)
+                    ) {
+                        return true
+                    }
+                }
+                (op == Opcode.IGET_OBJECT || op == Opcode.SGET_OBJECT) && def is ReferenceInstruction -> {
+                    val fRef = def.reference as? FieldReference
+                    if (fRef?.type == "Landroid/content/Intent;" && activityMethods.any { methodPopulatesIntent(it) }) {
+                        return true
+                    }
+                }
+            }
+        }
+        return false
+    }
+
+    private fun intentAllocReceivesPayload(
+        ctx: MethodContext,
+        allocIdx: Int,
+        allocReg: Int,
+        setResultIdx: Int
+    ): Boolean {
+        val instrs = ctx.instructions
+        val n = instrs.size
+        val succs = ctx.feasibleFlow.feasibleNormalSuccessors
+        val aliasesAt = arrayOfNulls<MutableSet<Int>>(n)
+        val queue = ArrayDeque<Int>()
+        for (s in succs[allocIdx]) {
+            if (s in 0 until n) {
+                aliasesAt[s] = mutableSetOf(allocReg)
+                queue.add(s)
+            }
+        }
+        var visits = 0
+        while (queue.isNotEmpty() && visits++ < n * 4) {
+            val idx = queue.removeFirst()
+            val cur = aliasesAt[idx] ?: continue
+            if (cur.isEmpty() || idx == setResultIdx) continue
+            val ins = instrs[idx]
+            val op = ins.opcode
+            val next = HashSet(cur)
+            when {
+                DexUtils.isMoveObject(op) && ins is com.android.tools.smali.dexlib2.iface.instruction.TwoRegisterInstruction -> {
+                    if (ins.registerB in cur) next.add(ins.registerA) else next.remove(ins.registerA)
+                }
+                ins is ReferenceInstruction && ins.reference is MethodReference -> {
+                    val ref = ins.reference as MethodReference
+                    if (ref.definingClass == "Landroid/content/Intent;") {
+                        val recv = DexUtils.getArgReg(ins, 0)
+                        if (recv != null && recv in cur) {
+                            if (ref.name in INTENT_PAYLOAD_SETTERS) return true
+                            if (ref.name == "<init>" && ref.parameterTypes.size >= 2 &&
+                                ref.parameterTypes[1].toString() == "Landroid/net/Uri;"
+                            ) {
+                                val uriReg = DexUtils.getArgReg(ins, 2)
+                                val uriIsZero = uriReg != null && ctx.resolveIntAt(idx, uriReg) == 0
+                                if (!uriIsZero) return true
+                            }
+                        }
+                    }
+                }
+                DexUtils.writesNewValue(op) && ins is OneRegisterInstruction -> {
+                    next.remove(ins.registerA)
+                    if (op.setsWideRegister()) next.remove(ins.registerA + 1)
+                }
+            }
+            for (s in succs[idx]) {
+                if (s !in 0 until n) continue
+                val existing = aliasesAt[s]
+                if (existing == null) {
+                    aliasesAt[s] = HashSet(next)
+                    queue.add(s)
+                } else if (existing.addAll(next)) {
+                    queue.add(s)
+                }
+            }
+        }
+        return false
+    }
+
+    private fun methodPopulatesIntent(method: DexBackedMethod): Boolean {
+        val ctx = taintEngine.getMethodContext(method) ?: return false
+        val reachable = ctx.feasibleFlow.reachable
+        for ((idx, ins) in ctx.instructions.withIndex()) {
+            if (!reachable[idx]) continue
+            val ref = (ins as? ReferenceInstruction)?.reference as? MethodReference ?: continue
+            if (ref.definingClass == "Landroid/content/Intent;" && ref.name in INTENT_PAYLOAD_SETTERS) {
+                return true
+            }
+        }
+        return false
     }
 
     // ==================== Call-Graph Runtime Guard Analysis ====================
@@ -735,11 +1010,209 @@ class ComponentAccessAnalyzer(
         private const val MAX_VISITED_METHODS = 64
         private const val MAX_ENQUEUED_METHODS = 512
 
+        data class PathPermissionCoverage(
+            val isFullyCovered: Boolean,
+            val uncoveredPaths: Set<String> = emptySet()
+        )
+
         /** Canonical impact-map lookup key accounting for R8 horizontally-merged receiver class IDs. */
         fun dynamicReceiverKey(rec: DynamicReceiverInfo): String? =
             rec.receiverClass?.let { cls ->
                 if (rec.receiverClassId != null) "$cls#${rec.receiverClassId}" else cls
             }
+
+        /**
+         * Extract normalized `UriMatcher` URI paths (leading `'/'`) registered for [provider]
+         * from extracted `ContentProviderInfo` records (`matchCode != null`).
+         */
+        fun extractProviderUriPaths(
+            provider: ProviderComponent,
+            providerUris: List<com.droidprobe.app.data.model.ContentProviderInfo>,
+            classHierarchy: Map<String, String> = emptyMap()
+        ): Set<String> {
+            val auths = provider.authority?.split(';')?.map { it.trim() }?.filter { it.isNotEmpty() }?.toSet().orEmpty()
+            val provSmali = DexUtils.javaToSmali(provider.name)
+            val out = linkedSetOf<String>()
+            for (info in providerUris) {
+                if (info.matchCode == null) continue
+                val matchesAuth = info.authority != null && info.authority in auths
+                val matchesClass = info.sourceClass == provSmali ||
+                    (classHierarchy.isNotEmpty() && DexUtils.isSubclassOf(provSmali, info.sourceClass, classHierarchy))
+                if (!matchesAuth && !matchesClass) continue
+                val afterScheme = info.uriPattern.removePrefix("content://")
+                val rawPath = if ('/' in afterScheme) {
+                    "/" + afterScheme.substringAfter('/').substringBefore('?')
+                } else {
+                    ""
+                }
+                out.add(rawPath)
+            }
+            return out
+        }
+
+        /**
+         * Evaluate whether Android `<path-permission>` entries on [provider] fully guard [methodName]
+         * across all registered `UriMatcher` paths [providerUriPaths] using exact Android
+         * `PatternMatcher` (`literal`, `prefix`, `glob`/`pattern`, `advanced_glob`, `suffix`) semantics.
+         *
+         * Per Android's `ContentProvider`, `<path-permission>` guards read methods via `readPermission`
+         * and write methods via `writePermission`, and NEVER guards `call()`.
+         */
+        fun evaluatePathPermissionCoverage(
+            provider: ProviderComponent,
+            methodName: String,
+            manifest: ManifestAnalysis,
+            providerUriPaths: Set<String>
+        ): PathPermissionCoverage {
+            if (provider.pathPermissions.isEmpty()) return PathPermissionCoverage(false)
+            val isRead = methodName in PROVIDER_READ_METHODS
+            val isWrite = methodName in PROVIDER_WRITE_METHODS
+            if (!isRead && !isWrite) return PathPermissionCoverage(false) // call() is never guarded by <path-permission>
+
+            val strongPerms = provider.pathPermissions.filter { pp ->
+                val perm = if (isRead) pp.readPermission else pp.writePermission
+                perm != null && !isNormalPermissionStatic(perm, manifest)
+            }
+            if (strongPerms.isEmpty()) {
+                return PathPermissionCoverage(false, providerUriPaths)
+            }
+            if (providerUriPaths.isEmpty()) {
+                val coversAll = strongPerms.any { isUniversalPathPermission(it) }
+                return PathPermissionCoverage(coversAll)
+            }
+            val uncovered = linkedSetOf<String>()
+            for (uriPath in providerUriPaths) {
+                val samples = expandUriMatcherSamples(uriPath)
+                if (samples.any { s -> strongPerms.none { pp -> matchesPathPermission(pp, s) } }) {
+                    uncovered.add(uriPath)
+                }
+            }
+            return PathPermissionCoverage(isFullyCovered = uncovered.isEmpty(), uncoveredPaths = uncovered)
+        }
+
+        private fun isUniversalPathPermission(pp: PathPermissionInfo): Boolean = when (pp.type) {
+            "prefix" -> pp.path.isEmpty()
+            "glob", "pattern", "advanced_glob" -> pp.path == ".*"
+            else -> false
+        }
+
+        internal fun expandUriMatcherSamples(uriPath: String): List<String> {
+            val norm = if (uriPath.isNotEmpty() && !uriPath.startsWith("/")) "/$uriPath" else uriPath
+            if ('#' !in norm && '*' !in norm) return listOf(norm)
+            return listOf(
+                norm.replace("#", "0").replace("*", "a"),
+                norm.replace("#", "12345").replace("*", "xyz_1"),
+                norm.replace("#", "0").replace("*", "xyz_1"),
+                norm.replace("#", "12345").replace("*", "a")
+            ).distinct()
+        }
+
+        internal fun matchesPathPermission(pp: PathPermissionInfo, uriPath: String): Boolean = when (pp.type) {
+            "literal" -> uriPath == pp.path
+            "prefix" -> uriPath.startsWith(pp.path)
+            "suffix" -> uriPath.endsWith(pp.path)
+            "glob", "pattern" -> matchSimpleGlob(pp.path, uriPath)
+            "advanced_glob" -> matchAdvancedGlob(pp.path, uriPath)
+            else -> uriPath == pp.path
+        }
+
+        /**
+         * Exact AOSP `android.os.PatternMatcher.PATTERN_SIMPLE_GLOB` matching:
+         * `.` matches any single character, `.*` matches 0+ chars, `c*` matches 0+ occurrences of `c`,
+         * and `\` escapes the following character. Runs in O(|pattern| * |text|) time via DP.
+         */
+        internal fun matchSimpleGlob(pattern: String, text: String): Boolean {
+            val chars = CharArray(pattern.length)
+            val isDot = BooleanArray(pattern.length)
+            val isStar = BooleanArray(pattern.length)
+            var tokCount = 0
+            var i = 0
+            while (i < pattern.length) {
+                var c = pattern[i]
+                var dot = false
+                if (c == '\\') {
+                    if (i + 1 < pattern.length) {
+                        i++
+                        c = pattern[i]
+                    }
+                } else if (c == '.') {
+                    dot = true
+                }
+                i++
+                var star = false
+                if (i < pattern.length && pattern[i] == '*') {
+                    star = true
+                    i++
+                }
+                chars[tokCount] = c
+                isDot[tokCount] = dot
+                isStar[tokCount] = star
+                tokCount++
+            }
+            val n = text.length
+            var prev = BooleanArray(n + 1)
+            prev[0] = true
+            for (t in 0 until tokCount) {
+                val cur = BooleanArray(n + 1)
+                val c = chars[t]
+                val dot = isDot[t]
+                if (isStar[t]) {
+                    cur[0] = prev[0]
+                    for (j in 1..n) {
+                        val match = dot || text[j - 1] == c
+                        cur[j] = prev[j] || (match && cur[j - 1])
+                    }
+                } else {
+                    for (j in 1..n) {
+                        val match = dot || text[j - 1] == c
+                        cur[j] = match && prev[j - 1]
+                    }
+                }
+                prev = cur
+            }
+            return prev[n]
+        }
+
+        private fun matchAdvancedGlob(pattern: String, text: String): Boolean {
+            // Translate Android PATTERN_ADVANCED_GLOB safely to Regex by escaping non-AOSP regex meta chars
+            val sb = StringBuilder(pattern.length + 8)
+            sb.append('^')
+            var inClass = false
+            var i = 0
+            while (i < pattern.length) {
+                val c = pattern[i]
+                if (c == '\\' && i + 1 < pattern.length) {
+                    sb.append('\\').append(pattern[i + 1])
+                    i += 2
+                    continue
+                }
+                if (c == '[' && !inClass) {
+                    inClass = true
+                    sb.append(c)
+                } else if (c == ']' && inClass) {
+                    inClass = false
+                    sb.append(c)
+                } else if (!inClass && c in "^$()|?") {
+                    sb.append('\\').append(c)
+                } else {
+                    sb.append(c)
+                }
+                i++
+            }
+            sb.append('$')
+            return try {
+                Regex(sb.toString()).matches(text)
+            } catch (e: IllegalArgumentException) {
+                DexDebugLog.log("[ComponentAccess] Invalid pathAdvancedPattern '$pattern': ${e.message}")
+                false
+            }
+        }
+
+        private fun isNormalPermissionStatic(permission: String, manifest: ManifestAnalysis): Boolean {
+            val level = manifest.customPermissionProtectionLevels[permission]
+            if (level != null) return level == "normal"
+            return permission in KNOWN_NORMAL_PERMISSIONS
+        }
 
         private val DIRECT_CALLER_PERMISSION_METHODS = setOf(
             "checkCallingPermission",
@@ -748,12 +1221,17 @@ class ComponentAccessAnalyzer(
             "enforceCallingOrSelfPermission"
         )
 
-        private val PROVIDER_IPC_METHODS = setOf(
-            "query", "insert", "bulkInsert", "update", "delete",
-            "openFile", "openAssetFile", "openTypedAssetFile", "call",
-            "queryRoots", "queryDocument", "queryChildDocuments", "openDocument",
+        private val PROVIDER_READ_METHODS = setOf(
+            "query", "openFile", "openAssetFile", "openTypedAssetFile",
+            "queryRoots", "queryDocument", "queryChildDocuments", "openDocument"
+        )
+
+        private val PROVIDER_WRITE_METHODS = setOf(
+            "insert", "bulkInsert", "update", "delete",
             "createDocument", "deleteDocument", "renameDocument", "removeDocument"
         )
+
+        private val PROVIDER_IPC_METHODS = PROVIDER_READ_METHODS + PROVIDER_WRITE_METHODS + setOf("call")
 
         private val SERVICE_START_METHODS = setOf(
             "onStartCommand", "onStart", "onHandleIntent", "onHandleWork"
@@ -775,6 +1253,39 @@ class ComponentAccessAnalyzer(
         private val RECEIVER_STOP_TYPES = setOf(
             "Landroid/content/BroadcastReceiver;",
             "Ljava/lang/Object;"
+        )
+
+        private val ACTIVITY_STOP_TYPES = setOf(
+            "Landroid/app/Activity;",
+            "Landroidx/appcompat/app/AppCompatActivity;",
+            "Landroidx/fragment/app/FragmentActivity;",
+            "Landroidx/activity/ComponentActivity;",
+            "Landroid/support/v7/app/AppCompatActivity;",
+            "Landroid/support/v4/app/FragmentActivity;",
+            "Ljava/lang/Object;"
+        )
+
+        private val ACTIVITY_BASE_TYPES = setOf(
+            "Landroid/app/Activity;",
+            "Landroidx/appcompat/app/AppCompatActivity;",
+            "Landroidx/fragment/app/FragmentActivity;",
+            "Landroidx/activity/ComponentActivity;"
+        )
+
+        private val ACTIVITY_CALLER_IDENTITY_METHODS = setOf(
+            "getCallingPackage",
+            "getCallingActivity",
+            "getReferrer",
+            "getLaunchedFromUid",
+            "getLaunchedFromPackage"
+        )
+
+        private val INTENT_PAYLOAD_SETTERS = setOf(
+            "putExtra", "putExtras",
+            "putCharSequenceArrayListExtra", "putIntegerArrayListExtra",
+            "putParcelableArrayListExtra", "putStringArrayListExtra",
+            "setData", "setDataAndType", "setDataAndNormalize", "setDataAndTypeAndNormalize",
+            "setClipData"
         )
 
         private val BINDER_STOP_TYPES = setOf(
