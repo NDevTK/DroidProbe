@@ -131,6 +131,33 @@ class InterproceduralTaintEngine(
     private val staticStringFieldInProgress = mutableSetOf<String>()
     private val staticIntFieldCache = mutableMapOf<String, Int?>()
     private val staticConstByteArrayFieldCache = mutableMapOf<String, Boolean>()
+    private val instanceConstByteArrayFieldCache = mutableMapOf<String, Boolean>()
+    private val instanceConstStringFieldCache = mutableMapOf<String, String?>()
+    private val callerConstArgCache = mutableMapOf<String, Boolean>()
+    private val callerConstArgInProgress = mutableSetOf<String>()
+
+    /** Lazy reverse call-site index for non-framework methods taking `byte[]` or `String` arguments. */
+    private val byteOrStringMethodCallers: Map<String, List<DexBackedMethod>> by lazy(LazyThreadSafetyMode.NONE) {
+        val map = mutableMapOf<String, MutableList<DexBackedMethod>>()
+        for (cls in classIndex.values) {
+            if (DexUtils.isFrameworkClass(cls.type)) continue
+            for (m in cls.methods) {
+                val impl = m.implementation ?: continue
+                var seenInMethod: MutableSet<String>? = null
+                for (ins in impl.instructions) {
+                    val ref = (ins as? ReferenceInstruction)?.reference as? MethodReference ?: continue
+                    if (DexUtils.isFrameworkClass(ref.definingClass)) continue
+                    if (ref.parameterTypes.none { it.toString() == "[B" || it.toString() == "Ljava/lang/String;" }) continue
+                    val k = methodRefKey(ref)
+                    val seen = seenInMethod ?: mutableSetOf<String>().also { seenInMethod = it }
+                    if (seen.add(k)) {
+                        map.getOrPut(k) { mutableListOf() }.add(m)
+                    }
+                }
+            }
+        }
+        map
+    }
 
     private val paramToReturnCache = mutableMapOf<String, Set<Int>>()
     private val paramToReturnInProgress = mutableSetOf<String>()
@@ -174,6 +201,9 @@ class InterproceduralTaintEngine(
 
     private val constByteArrayGetterCache = mutableMapOf<String, Boolean>()
     private val constByteArrayGetterInProgress = mutableSetOf<String>()
+
+    private val objectInputReadParamCache = mutableMapOf<String, Set<Int>>()
+    private val objectInputReadParamInProgress = mutableSetOf<String>()
 
     private val constStringMapCache = mutableMapOf<String, List<Pair<String, String>>>()
     private val constStringMapInProgress = mutableSetOf<String>()
@@ -2915,12 +2945,13 @@ class InterproceduralTaintEngine(
 
     /**
      * Proves via CFG reaching definitions whether [reg] at [useIdx] holds a hardcoded constant `byte[]`:
-     * - `"literal".getBytes(...)` (or static string field)
-     * - `Base64.decode("literal", ...)` (or static string field)
-     * - `NEW_ARRAY [B` populated via `FILL_ARRAY_DATA` (`ArrayPayload`)
-     * - `NEW_ARRAY [B` populated via constant `APUT_BYTE` writes (`cfgInts`)
-     * - `SGET_OBJECT` reading a static `byte[]` field initialized from a constant `byte[]` in `<clinit>`
+     * - `"literal".getBytes(...)` (including `Resources.getString(R.string.*)`, static/instance `String` fields, or 1-hop caller constant `String` arg)
+     * - `Base64.decode("literal" / constBytes, ...)`
+     * - `Arrays.copyOf(constBytes, ...)` / `MessageDigest.digest(constBytes)`
+     * - `NEW_ARRAY [B` populated via `FILL_ARRAY_DATA` (`ArrayPayload`) or constant `APUT_BYTE` writes
+     * - `SGET_OBJECT` / `IGET_OBJECT` reading a constant-initialized static or instance `byte[]` field
      * - Multi-hop app getter method returning a constant `byte[]`
+     * - 1-hop caller passing a constant `byte[]` (or constant `String`) into [method]'s parameter
      */
     fun isConstantByteArray(
         instructions: List<Instruction>,
@@ -2929,10 +2960,20 @@ class InterproceduralTaintEngine(
         cfgInts: Array<Map<Int, Int>?>,
         useIdx: Int,
         reg: Int,
-        depth: Int = 0
+        depth: Int = 0,
+        method: DexBackedMethod? = null,
+        impl: MethodImplementation? = null
     ): Boolean {
         val defs = cfg.findReachingDefs(useIdx, reg)
-        if (defs.isEmpty()) return false
+        if (defs.isEmpty()) {
+            if (method != null && impl != null && depth == 0) {
+                val pWord = findReachingParamWord(instructions, cfg, method, impl, useIdx, reg)
+                if (pWord != null && hasConstantCallerArg(method, pWord, expectString = false)) {
+                    return true
+                }
+            }
+            return false
+        }
         for (defIdx in defs) {
             val def = instructions[defIdx]
             when {
@@ -2941,20 +2982,41 @@ class InterproceduralTaintEngine(
                     val ref = (prev as? ReferenceInstruction)?.reference as? MethodReference ?: continue
                     if (ref.definingClass == "Ljava/lang/String;" && ref.name == "getBytes") {
                         val strReg = DexUtils.getArgReg(prev, 0) ?: continue
-                        val strVal = DexUtils.resolveStringOrStaticField(
-                            instructions, cfg, cfgStrings, defIdx - 1, strReg, ::resolveStaticStringField
-                        )
-                        if (!strVal.isNullOrEmpty()) return true
+                        if (isConstantStringAt(instructions, cfg, cfgStrings, defIdx - 1, strReg, depth, method, impl)) {
+                            return true
+                        }
                     } else if ((ref.definingClass == "Landroid/util/Base64;" ||
                             ref.definingClass == "Ljava/util/Base64\$Decoder;") &&
                         ref.name == "decode"
                     ) {
                         val isSt = prev.opcode == Opcode.INVOKE_STATIC || prev.opcode == Opcode.INVOKE_STATIC_RANGE
                         val argReg = DexUtils.getArgReg(prev, if (isSt) 0 else 1) ?: continue
-                        val strVal = DexUtils.resolveStringOrStaticField(
-                            instructions, cfg, cfgStrings, defIdx - 1, argReg, ::resolveStaticStringField
-                        )
-                        if (!strVal.isNullOrEmpty()) return true
+                        val firstParamType = ref.parameterTypes.firstOrNull()?.toString()
+                        if (firstParamType == "[B") {
+                            if (depth < MAX_CALL_DEPTH &&
+                                isConstantByteArray(instructions, cfg, cfgStrings, cfgInts, defIdx - 1, argReg, depth + 1, method, impl)
+                            ) {
+                                return true
+                            }
+                        } else if (isConstantStringAt(instructions, cfg, cfgStrings, defIdx - 1, argReg, depth, method, impl)) {
+                            return true
+                        }
+                    } else if (ref.definingClass == "Ljava/util/Arrays;" &&
+                        (ref.name == "copyOf" || ref.name == "copyOfRange") &&
+                        ref.returnType == "[B" && depth < MAX_CALL_DEPTH
+                    ) {
+                        val srcReg = DexUtils.getArgReg(prev, 0) ?: continue
+                        if (isConstantByteArray(instructions, cfg, cfgStrings, cfgInts, defIdx - 1, srcReg, depth + 1, method, impl)) {
+                            return true
+                        }
+                    } else if (ref.definingClass == "Ljava/security/MessageDigest;" &&
+                        ref.name == "digest" && ref.parameterTypes.size == 1 &&
+                        ref.parameterTypes[0].toString() == "[B" && depth < MAX_CALL_DEPTH
+                    ) {
+                        val srcReg = DexUtils.getArgReg(prev, 1) ?: continue
+                        if (isConstantByteArray(instructions, cfg, cfgStrings, cfgInts, defIdx - 1, srcReg, depth + 1, method, impl)) {
+                            return true
+                        }
                     } else if (!DexUtils.isFrameworkClass(ref.definingClass) &&
                         ref.returnType == "[B" && depth < MAX_CALL_DEPTH
                     ) {
@@ -2969,9 +3031,226 @@ class InterproceduralTaintEngine(
                     val fRef = def.reference as? FieldReference ?: continue
                     if (fRef.type == "[B" && isStaticFieldConstantByteArray(fRef, depth)) return true
                 }
+                def.opcode == Opcode.IGET_OBJECT && def is ReferenceInstruction -> {
+                    val fRef = def.reference as? FieldReference ?: continue
+                    if (fRef.type == "[B" && !DexUtils.isFrameworkClass(fRef.definingClass) &&
+                        isInstanceFieldConstantByteArray(fRef, depth)
+                    ) {
+                        return true
+                    }
+                }
             }
         }
         return false
+    }
+
+    private fun isConstantStringAt(
+        instructions: List<Instruction>,
+        cfg: MethodCFG,
+        cfgStrings: Array<Map<Int, String>?>,
+        useIdx: Int,
+        strReg: Int,
+        depth: Int,
+        method: DexBackedMethod?,
+        impl: MethodImplementation?
+    ): Boolean {
+        val resolved = DexUtils.resolveStringOrStaticField(
+            instructions, cfg, cfgStrings, useIdx, strReg, ::resolveStaticStringField
+        )
+        if (!resolved.isNullOrEmpty()) return true
+
+        val defs = cfg.findReachingDefs(useIdx, strReg)
+        if (defs.isEmpty()) {
+            if (method != null && impl != null && depth == 0) {
+                val pWord = findReachingParamWord(instructions, cfg, method, impl, useIdx, strReg)
+                if (pWord != null && hasConstantCallerArg(method, pWord, expectString = true)) {
+                    return true
+                }
+            }
+            return false
+        }
+        for (dIdx in defs) {
+            val d = instructions[dIdx]
+            if (d.opcode == Opcode.IGET_OBJECT && d is ReferenceInstruction) {
+                val fRef = d.reference as? FieldReference ?: continue
+                if (fRef.type == "Ljava/lang/String;" && !DexUtils.isFrameworkClass(fRef.definingClass)) {
+                    if (!resolveInstanceStringField(fRef).isNullOrEmpty()) return true
+                }
+            }
+        }
+        return false
+    }
+
+    /**
+     * Trace [reg] at [useIdx] backward through `MOVE_OBJECT` aliases to method entry (instruction 0)
+     * and return its 0-based parameter word index if [reg] holds an unmodified method parameter.
+     */
+    private fun findReachingParamWord(
+        instructions: List<Instruction>,
+        cfg: MethodCFG,
+        method: DexBackedMethod,
+        impl: MethodImplementation,
+        useIdx: Int,
+        reg: Int
+    ): Int? {
+        val regToWord = parameterWordToReg(method, impl).entries.associate { (w, r) -> r to w }
+        if (regToWord.isEmpty()) return null
+        if (useIdx == 0) return regToWord[reg]
+
+        val visited = HashSet<Long>()
+        val queue = ArrayDeque<Long>()
+        fun pack(idx: Int, r: Int): Long = (idx.toLong() shl 32) or (r.toLong() and 0xFFFFFFFFL)
+
+        for (p in cfg.predecessors[useIdx]) {
+            val st = pack(p, reg)
+            if (visited.add(st)) queue.add(st)
+        }
+        var visits = 0
+        while (queue.isNotEmpty() && visits < 256) {
+            val st = queue.removeFirst()
+            visits++
+            val idx = (st ushr 32).toInt()
+            val curReg = st.toInt()
+            val ins = instructions[idx]
+            if (DexUtils.isMoveObject(ins.opcode) && ins is TwoRegisterInstruction && ins.registerA == curReg) {
+                val src = ins.registerB
+                if (idx == 0) return regToWord[src]
+                for (p in cfg.predecessors[idx]) {
+                    val nxt = pack(p, src)
+                    if (visited.add(nxt)) queue.add(nxt)
+                }
+                continue
+            }
+            if (DexUtils.overwritesRegister(ins, curReg)) continue
+            if (idx == 0) return regToWord[curReg]
+            for (p in cfg.predecessors[idx]) {
+                val nxt = pack(p, curReg)
+                if (visited.add(nxt)) queue.add(nxt)
+            }
+        }
+        return null
+    }
+
+    /**
+     * Checks 1-hop reachable app call sites of [targetMethod] to prove whether any caller passes a
+     * hardcoded constant `byte[]` or `String` (including `R.string.*` resources and constant fields)
+     * into parameter word [paramWord].
+     */
+    private fun hasConstantCallerArg(
+        targetMethod: DexBackedMethod,
+        paramWord: Int,
+        expectString: Boolean
+    ): Boolean {
+        val mKey = methodRefKey(targetMethod)
+        val cacheKey = "$mKey#$paramWord#$expectString"
+        callerConstArgCache[cacheKey]?.let { return it }
+        if (!callerConstArgInProgress.add(cacheKey)) return false
+
+        try {
+            val callers = byteOrStringMethodCallers[mKey].orEmpty()
+            if (callers.isEmpty()) return false.also { callerConstArgCache[cacheKey] = false }
+
+            for (caller in callers) {
+                val callerCtx = getMethodContext(caller) ?: continue
+                val cInstrs = callerCtx.instructions
+                if (cInstrs.isEmpty()) continue
+                val cReachable = callerCtx.feasibleFlow.reachable
+                val cStrings = callerCtx.resolvedStrings
+                val cInts = callerCtx.cfgInts
+
+                for ((i, ins) in cInstrs.withIndex()) {
+                    if (!cReachable[i]) continue
+                    val ref = (ins as? ReferenceInstruction)?.reference as? MethodReference ?: continue
+                    if (methodRefKey(ref) != mKey) continue
+                    val argReg = DexUtils.getArgReg(ins, paramWord) ?: continue
+                    val isConst = if (expectString) {
+                        isConstantStringAt(cInstrs, callerCtx.cfg, cStrings, i, argReg, depth = 1, method = null, impl = null)
+                    } else {
+                        isConstantByteArray(cInstrs, callerCtx.cfg, cStrings, cInts, i, argReg, depth = 1, method = null, impl = null)
+                    }
+                    if (isConst) {
+                        return true.also { callerConstArgCache[cacheKey] = true }
+                    }
+                }
+            }
+            return false.also { callerConstArgCache[cacheKey] = false }
+        } finally {
+            callerConstArgInProgress.remove(cacheKey)
+        }
+    }
+
+    /**
+     * Resolves a non-framework instance `String` field initialized exclusively to a constant string in `<init>`
+     * (never assigned a non-constant value anywhere in the declaring class).
+     */
+    private fun resolveInstanceStringField(fRef: FieldReference): String? {
+        val key = "${fRef.definingClass}->${fRef.name}"
+        if (key in instanceConstStringFieldCache) return instanceConstStringFieldCache[key]
+        val cls = classIndex[fRef.definingClass] ?: return null.also { instanceConstStringFieldCache[key] = null }
+
+        var resolved: String? = null
+        var sawNonConstWrite = false
+        for (m in cls.methods) {
+            if (m.implementation == null) continue
+            val mCtx = getMethodContext(m) ?: continue
+            val instrs = mCtx.instructions
+            val strings = mCtx.resolvedStrings
+            for ((i, ins) in instrs.withIndex()) {
+                if (ins.opcode == Opcode.IPUT_OBJECT && ins is OneRegisterInstruction && ins is ReferenceInstruction) {
+                    val r = ins.reference as? FieldReference ?: continue
+                    if (r.definingClass != fRef.definingClass || r.name != fRef.name) continue
+                    val v = DexUtils.resolveStringOrStaticField(
+                        instrs, mCtx.cfg, strings, i, ins.registerA, ::resolveStaticStringField
+                    )
+                    if (v.isNullOrEmpty() || (resolved != null && resolved != v)) {
+                        sawNonConstWrite = true
+                        break
+                    }
+                    resolved = v
+                }
+            }
+            if (sawNonConstWrite) break
+        }
+        val out = if (sawNonConstWrite) null else resolved
+        instanceConstStringFieldCache[key] = out
+        return out
+    }
+
+    /**
+     * Proves whether a non-framework instance `byte[]` field is initialized to a constant `byte[]`
+     * in `<init>` and never written with a non-constant value elsewhere in its declaring class.
+     */
+    private fun isInstanceFieldConstantByteArray(fRef: FieldReference, depth: Int): Boolean {
+        val key = "${fRef.definingClass}->${fRef.name}"
+        instanceConstByteArrayFieldCache[key]?.let { return it }
+        if (depth >= MAX_CALL_DEPTH) return false
+        val cls = classIndex[fRef.definingClass] ?: return false.also { instanceConstByteArrayFieldCache[key] = false }
+
+        var sawConstWrite = false
+        var sawNonConstWrite = false
+        for (m in cls.methods) {
+            if (m.implementation == null) continue
+            val mCtx = getMethodContext(m) ?: continue
+            val instrs = mCtx.instructions
+            val strings = mCtx.resolvedStrings
+            val ints = mCtx.cfgInts
+            for ((i, ins) in instrs.withIndex()) {
+                if (ins.opcode == Opcode.IPUT_OBJECT && ins is OneRegisterInstruction && ins is ReferenceInstruction) {
+                    val r = ins.reference as? FieldReference ?: continue
+                    if (r.definingClass != fRef.definingClass || r.name != fRef.name) continue
+                    if (isConstantByteArray(instrs, mCtx.cfg, strings, ints, i, ins.registerA, depth + 1)) {
+                        sawConstWrite = true
+                    } else {
+                        sawNonConstWrite = true
+                        break
+                    }
+                }
+            }
+            if (sawNonConstWrite) break
+        }
+        val out = sawConstWrite && !sawNonConstWrite
+        instanceConstByteArrayFieldCache[key] = out
+        return out
     }
 
     private fun isConstantInitializedByteArrayAlloc(
@@ -3036,6 +3315,7 @@ class InterproceduralTaintEngine(
     private fun isStaticFieldConstantByteArray(fRef: FieldReference, depth: Int): Boolean {
         val key = "${fRef.definingClass}->${fRef.name}"
         staticConstByteArrayFieldCache[key]?.let { return it }
+        if (depth >= MAX_CALL_DEPTH) return false
         val cls = classIndex[fRef.definingClass] ?: return false.also { staticConstByteArrayFieldCache[key] = false }
         val clinit = cls.methods.firstOrNull { it.name == "<clinit>" }
         val impl = clinit?.implementation ?: return false.also { staticConstByteArrayFieldCache[key] = false }
@@ -3043,7 +3323,7 @@ class InterproceduralTaintEngine(
         if (instrs.isEmpty()) return false.also { staticConstByteArrayFieldCache[key] = false }
         val cCtx = getMethodContext(clinit) ?: return false.also { staticConstByteArrayFieldCache[key] = false }
         val cfg = cCtx.cfg
-        val cfgStrings = cCtx.cfgStrings
+        val cfgStrings = cCtx.resolvedStrings
         val cfgInts = cCtx.cfgInts
         for ((i, ins) in instrs.withIndex()) {
             if (ins.opcode == Opcode.SPUT_OBJECT && ins is OneRegisterInstruction && ins is ReferenceInstruction) {
@@ -3071,7 +3351,7 @@ class InterproceduralTaintEngine(
             if (instrs.isEmpty()) return false.also { constByteArrayGetterCache[key] = false }
             val mCtx = getMethodContext(method) ?: return false.also { constByteArrayGetterCache[key] = false }
             val cfg = mCtx.cfg
-            val cfgStrings = mCtx.cfgStrings
+            val cfgStrings = mCtx.resolvedStrings
             val cfgInts = mCtx.cfgInts
             for ((i, ins) in instrs.withIndex()) {
                 if (ins.opcode == Opcode.RETURN_OBJECT && ins is OneRegisterInstruction) {
@@ -3083,6 +3363,97 @@ class InterproceduralTaintEngine(
             return false.also { constByteArrayGetterCache[key] = false }
         } finally {
             constByteArrayGetterInProgress.remove(key)
+        }
+    }
+
+    /**
+     * Multi-hop summary: returns the parameter word indices of [ref] whose value flows through
+     * `File`/`InputStream` wrappers into `ObjectInputStream.readObject()` / `readUnshared()`.
+     */
+    fun summarizeObjectInputReadParams(ref: MethodReference, depth: Int = 0): Set<Int> {
+        if (depth > MAX_CALL_DEPTH) return emptySet()
+        val key = methodRefKey(ref)
+        objectInputReadParamCache[key]?.let { return it }
+        if (!objectInputReadParamInProgress.add(key)) return emptySet()
+
+        try {
+            val method = resolveMethod(ref.definingClass, ref.name, ref.parameterTypes)
+                ?: return emptySet<Int>().also { objectInputReadParamCache[key] = it }
+            val impl = method.implementation
+                ?: return emptySet<Int>().also { objectInputReadParamCache[key] = it }
+            val mCtx = getMethodContext(method)
+                ?: return emptySet<Int>().also { objectInputReadParamCache[key] = it }
+            val instrs = mCtx.instructions
+            if (instrs.isEmpty()) return emptySet<Int>().also { objectInputReadParamCache[key] = it }
+
+            val hasCandidateCall = instrs.any { ins ->
+                val r = (ins as? ReferenceInstruction)?.reference as? MethodReference ?: return@any false
+                (r.definingClass == "Ljava/io/ObjectInputStream;" &&
+                    (r.name == "readObject" || r.name == "readUnshared")) ||
+                    (!DexUtils.isFrameworkClass(r.definingClass) && r.name != "<init>")
+            }
+            if (!hasCandidateCall) return emptySet<Int>().also { objectInputReadParamCache[key] = it }
+
+            val isStatic = (method.accessFlags and 0x0008) != 0
+            val wordToReg = parameterWordToReg(method, impl)
+            val feasibleFlow = if (depth == 0) mCtx.feasibleFlow else computeFeasibleFlow(instrs, mCtx.cfg, depth)
+            val hitWords = linkedSetOf<Int>()
+
+            var w = if (isStatic) 0 else 1
+            for (pt in method.parameterTypes) {
+                val pts = pt.toString()
+                val reg = wordToReg[w]
+                if (reg != null && pts in OBJECT_INPUT_PARAM_TYPES) {
+                    var reached = false
+                    heapEngine.propagate(
+                        method = method,
+                        impl = impl,
+                        instructions = instrs,
+                        cfg = mCtx.cfg,
+                        cfgStrings = mCtx.resolvedStrings,
+                        feasibleFlow = feasibleFlow,
+                        initialSeeds = listOf(0 to reg),
+                        config = TaintConfig(
+                            propagateFilesAndUris = true,
+                            propagateJsonSerialization = false,
+                            propagateNumericToString = false,
+                            onInstruction = { _, ins, pre, post, taintMoveResult ->
+                                val r = (ins as? ReferenceInstruction)?.reference as? MethodReference
+                                    ?: return@TaintConfig false
+                                val dc = r.definingClass
+                                val mn = r.name
+                                if (dc == "Ljava/io/ObjectInputStream;" &&
+                                    (mn == "readObject" || mn == "readUnshared") &&
+                                    DexUtils.getArgReg(ins, 0)?.let { it in pre } == true
+                                ) {
+                                    reached = true
+                                    return@TaintConfig true
+                                }
+                                if (dc in INPUT_STREAM_WRAPPER_CLASSES && mn == "<init>" && hasAnyRegIn(ins, pre, 1)) {
+                                    DexUtils.getArgReg(ins, 0)?.let { post.add(it) }
+                                } else if (dc == "Landroid/content/ContentResolver;" && mn == "openInputStream" &&
+                                    DexUtils.getArgReg(ins, 1)?.let { it in pre } == true
+                                ) {
+                                    taintMoveResult()
+                                } else if (!DexUtils.isFrameworkClass(dc) && mn != "<init>" && depth < MAX_CALL_DEPTH) {
+                                    val sub = summarizeObjectInputReadParams(r, depth + 1)
+                                    if (sub.any { sw -> DexUtils.getArgReg(ins, sw)?.let { it in pre } == true }) {
+                                        reached = true
+                                        return@TaintConfig true
+                                    }
+                                }
+                                false
+                            }
+                        ),
+                        depth = depth
+                    )
+                    if (reached) hitWords.add(w)
+                }
+                w += if (pts == "J" || pts == "D") 2 else 1
+            }
+            return hitWords.also { objectInputReadParamCache[key] = it }
+        } finally {
+            objectInputReadParamInProgress.remove(key)
         }
     }
 
@@ -4695,6 +5066,19 @@ class InterproceduralTaintEngine(
 
         private val STREAM_WRITE_CLASSES = STREAM_WRAPPER_CLASSES + setOf(
             "Ljava/io/Writer;", "Ljava/io/OutputStream;"
+        )
+
+        internal val INPUT_STREAM_WRAPPER_CLASSES = setOf(
+            "Ljava/io/FileInputStream;", "Ljava/io/BufferedInputStream;", "Ljava/io/DataInputStream;",
+            "Ljava/io/ObjectInputStream;", "Ljava/util/zip/GZIPInputStream;",
+            "Ljava/util/zip/InflaterInputStream;", "Ljavax/crypto/CipherInputStream;",
+            "Ljava/io/FilterInputStream;", "Ljava/io/PushbackInputStream;", "Ljava/io/SequenceInputStream;"
+        )
+
+        private val OBJECT_INPUT_PARAM_TYPES = setOf(
+            "Ljava/lang/String;", "Ljava/io/File;", "Ljava/io/InputStream;",
+            "Ljava/io/FileInputStream;", "Ljava/io/ObjectInputStream;",
+            "Landroid/net/Uri;", "Ljava/lang/Object;"
         )
 
         private val INTENT_LAUNCH_METHODS = setOf(

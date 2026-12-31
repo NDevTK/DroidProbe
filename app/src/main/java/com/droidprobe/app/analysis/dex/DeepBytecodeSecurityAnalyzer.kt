@@ -193,6 +193,14 @@ class DeepBytecodeSecurityAnalyzer(
     )
     private val deferredSensitiveSinks = mutableListOf<DeferredSensitiveSink>()
 
+    // 4. Instantiated custom TLS verifier candidates (emitted in finalizeAndGetResults only when instantiated)
+    private val instantiatedAppClasses = mutableSetOf<String>()
+    private val candidateInsecureTrustManagers = linkedMapOf<String, String>() // classType -> methodName
+    private val candidateInsecureHostnameVerifiers = linkedMapOf<String, String>() // classType -> methodName
+
+    // 5. External-storage path fields (for cross-method/lambda ObjectInputStream.readObject() deserialization)
+    private val externalStoragePathFields = linkedSetOf<String>()
+
     fun process(
         classDef: DexBackedClassDef,
         methodContexts: Map<String, MethodContext>
@@ -210,6 +218,7 @@ class DeepBytecodeSecurityAnalyzer(
         if (isSerializable) {
             detectSerializableNativeFinalize(classDef, methodContexts)
         }
+        inspectCustomTlsVerifier(classDef, methodContexts)
 
         for (method in classDef.methods) {
             val impl = method.implementation ?: continue
@@ -227,6 +236,12 @@ class DeepBytecodeSecurityAnalyzer(
             var hasDexOrLibLoad = false
             var hasCipher = false
             var hasSecretKeySpec = false
+            var hasIvSpec = false
+            var hasPbeSpec = false
+            var hasAllowAllVerifierRef = false
+            var hasStorageModeCall = false
+            var hasExtStorageSource = false
+            var hasObjectInputRead = false
             var hasClassForName = false
             var hasLogCall = false
             var hasSmsCall = false
@@ -284,6 +299,26 @@ class DeepBytecodeSecurityAnalyzer(
                 val op = ins.opcode
                 val ref = (ins as? ReferenceInstruction)?.reference
                 when (ref) {
+                    is TypeReference -> {
+                        if (op == Opcode.NEW_INSTANCE) {
+                            val t = ref.type
+                            if (!DexUtils.isFrameworkClass(t)) {
+                                // Ignore unused singleton self-instantiation inside a class's own <clinit>
+                                if (!(classType == t && method.name == "<clinit>")) {
+                                    instantiatedAppClasses.add(t)
+                                }
+                            } else if (t == "Lorg/apache/http/conn/ssl/AllowAllHostnameVerifier;") {
+                                hasAllowAllVerifierRef = true
+                            }
+                        }
+                    }
+                    is StringReference -> {
+                        if ((op == Opcode.CONST_STRING || op == Opcode.CONST_STRING_JUMBO) &&
+                            isExternalStoragePathLiteral(ref.string)
+                        ) {
+                            hasExtStorageSource = true
+                        }
+                    }
                     is MethodReference -> {
                         val dc = ref.definingClass
                         val mn = ref.name
@@ -297,6 +332,11 @@ class DeepBytecodeSecurityAnalyzer(
                                 (dc == "Ljava/lang/System;" && mn == "load") -> hasDexOrLibLoad = true
                             dc == "Ljavax/crypto/Cipher;" && mn == "getInstance" -> hasCipher = true
                             dc == "Ljavax/crypto/spec/SecretKeySpec;" && mn == "<init>" -> hasSecretKeySpec = true
+                            dc == "Ljavax/crypto/spec/IvParameterSpec;" && mn == "<init>" -> hasIvSpec = true
+                            (dc == "Ljavax/crypto/spec/PBEKeySpec;" || dc == "Ljavax/crypto/spec/PBEParameterSpec;") &&
+                                mn == "<init>" -> hasPbeSpec = true
+                            dc == "Ljava/io/ObjectInputStream;" && (mn == "readObject" || mn == "readUnshared") ->
+                                hasObjectInputRead = true
                             dc == "Ljava/lang/Class;" && mn == "forName" -> hasClassForName = true
                             dc == "Landroid/util/Log;" && mn in LOG_METHODS -> hasLogCall = true
                             isSmsSendCall(dc, mn) -> hasSmsCall = true
@@ -327,7 +367,18 @@ class DeepBytecodeSecurityAnalyzer(
                             (dc == "Ljava/lang/ProcessBuilder;" && mn == "start") ||
                                 (dc == "Ljava/lang/Runtime;" && mn == "exec") -> hasProcessExec = true
                             (dc in URL_CONNECTION_CLASSES && mn == "setRequestProperty") ||
-                                (dc == "Ljava/net/URL;" && mn == "openConnection") -> hasNetworkLeakOp = true
+                                (dc == "Ljava/net/URL;" && mn == "openConnection") ||
+                                (dc in APACHE_HTTP_CLIENT_CLASSES && mn == "execute") -> hasNetworkLeakOp = true
+                        }
+                        if (isExternalStorageApi(dc, mn)) {
+                            hasExtStorageSource = true
+                        }
+                        if ((mn == "getSharedPreferences" && ref.parameterTypes.size == 2) ||
+                            (mn == "openFileOutput" && ref.parameterTypes.size == 2) ||
+                            (mn == "openOrCreateDatabase" && ref.parameterTypes.size >= 2 &&
+                                ref.parameterTypes[1].toString() == "I")
+                        ) {
+                            hasStorageModeCall = true
                         }
                         if ((dc == "Ljava/lang/Class;" && mn in DANGEROUS_REFLECTION_METHODS) ||
                             (dc == "Ljava/lang/reflect/Method;" && mn == "invoke") ||
@@ -364,7 +415,17 @@ class DeepBytecodeSecurityAnalyzer(
                         }
                     }
                     is FieldReference -> {
+                        if (ref.definingClass == "Lorg/apache/http/conn/ssl/SSLSocketFactory;" &&
+                            ref.name == "ALLOW_ALL_HOSTNAME_VERIFIER"
+                        ) {
+                            hasAllowAllVerifierRef = true
+                        }
                         if (!DexUtils.isFrameworkClass(ref.definingClass)) {
+                            if (op == Opcode.SGET_OBJECT && classType != ref.definingClass &&
+                                ref.type == ref.definingClass
+                            ) {
+                                instantiatedAppClasses.add(ref.definingClass)
+                            }
                             if (isIgetOpcode(op) || isSgetOpcode(op)) {
                                 val fKey = engine.canonicalFieldKey(ref.definingClass, ref.name)
                                 (directAppFieldReads ?: linkedSetOf<String>().also { directAppFieldReads = it }).add(fKey)
@@ -386,7 +447,7 @@ class DeepBytecodeSecurityAnalyzer(
             val effectiveCtx = ctx ?: MethodContext(method, impl, engine, instructions)
             val cfg by lazy(LazyThreadSafetyMode.NONE) { effectiveCtx.cfg }
             val cfgInts by lazy(LazyThreadSafetyMode.NONE) { effectiveCtx.cfgInts }
-            val cfgStrings by lazy(LazyThreadSafetyMode.NONE) { effectiveCtx.cfgStrings }
+            val cfgStrings by lazy(LazyThreadSafetyMode.NONE) { effectiveCtx.resolvedStrings }
 
             val canWriteFieldChannel = hasAppFieldWrite || hasAppHelperCall || hasViewPropOp || isSavedStateWriter
             val isZeroArgGetter = method.parameterTypes.isEmpty() && method.returnType != "V" && method.name != "<init>"
@@ -442,12 +503,13 @@ class DeepBytecodeSecurityAnalyzer(
             }
 
             if (!hasSetResult && !hasGetIntent && !hasStartActForResult && !hasCreatePkgCtx &&
-                !hasDexOrLibLoad && !hasCipher && !hasSecretKeySpec && !hasClassForName &&
-                !hasLogCall && !hasSmsCall && !hasIncomingOrUri && !hasPrefOp && !hasPrefChangeReg &&
-                !hasNetUrlSink && !hasSqlSink && !hasLaunchCall && !hasSensitiveOrChannelOp &&
-                !hasPasswordViewTouch && !hasAppFileOp && !hasMessengerOp && !hasHandlerSend &&
-                !hasAsyncExecute && !isHandleMessage && !isAsyncDoInBackground && !isSavedStateWriter &&
-                !(isSavedStateReader && hasBundleGet) && !isOnSharedPrefChanged &&
+                !hasDexOrLibLoad && !hasCipher && !hasSecretKeySpec && !hasIvSpec && !hasPbeSpec &&
+                !hasAllowAllVerifierRef && !hasStorageModeCall && !hasExtStorageSource && !hasObjectInputRead &&
+                !hasClassForName && !hasLogCall && !hasSmsCall && !hasIncomingOrUri && !hasPrefOp &&
+                !hasPrefChangeReg && !hasNetUrlSink && !hasSqlSink && !hasLaunchCall &&
+                !hasSensitiveOrChannelOp && !hasPasswordViewTouch && !hasAppFileOp && !hasMessengerOp &&
+                !hasHandlerSend && !hasAsyncExecute && !isHandleMessage && !isAsyncDoInBackground &&
+                !isSavedStateWriter && !(isSavedStateReader && hasBundleGet) && !isOnSharedPrefChanged &&
                 !hasReflectionOp && !hasProcessExec && !hasViewPropOp && !hasNetworkLeakOp &&
                 !isOnActivityResult && !isReadObject && !isIntentEntryMethod &&
                 !(isBoolTwoStringMethod && hasStringEquals && hasMapReturnHelper)
@@ -474,7 +536,19 @@ class DeepBytecodeSecurityAnalyzer(
                 detectWeakCipherMode(classType, method.name, instructions, cfg, cfgStrings)
             }
             if (hasSecretKeySpec) {
-                detectHardcodedCryptoKey(classType, method.name, instructions, cfg, cfgStrings, cfgInts)
+                detectHardcodedCryptoKey(classType, method, impl, instructions, cfg, cfgStrings, cfgInts)
+            }
+            if (hasIvSpec) {
+                detectStaticCryptoIv(classType, method, impl, effectiveCtx)
+            }
+            if (hasPbeSpec) {
+                detectConstantPbeSalt(classType, method, impl, effectiveCtx)
+            }
+            if (hasAllowAllVerifierRef) {
+                detectAllowAllHostnameVerifier(classType, method.name, effectiveCtx)
+            }
+            if (hasStorageModeCall) {
+                detectWorldAccessibleStorage(classType, method.name, effectiveCtx)
             }
             if (isParcelMethod && hasClassForName) {
                 detectParcelUnsafeReflection(classType, method.name, instructions, cfg)
@@ -482,11 +556,16 @@ class DeepBytecodeSecurityAnalyzer(
             if (isReadObject) {
                 detectUnsafeReadObject(classType, method.name, instructions, cfg)
             }
+            if ((hasExtStorageSource && (hasObjectInputRead || hasAppFieldWrite || hasAppHelperCall)) ||
+                (hasIncomingOrUri && hasObjectInputRead)
+            ) {
+                detectUntrustedObjectDeserialization(classType, method, impl, effectiveCtx, hasExtStorageSource)
+            }
             if (isBoolTwoStringMethod && hasStringEquals && hasMapReturnHelper) {
                 detectConstantMapAuthCheck(classType, method, impl, instructions, cfg)
             }
-            if (isProvider && hasSqlSink && hasIncomingOrUri) {
-                detectContentProviderSqlInjection(classType, method.name, instructions, cfg)
+            if (isProvider && hasSqlSink && (hasIncomingOrUri || method.name in PROVIDER_SQL_METHODS)) {
+                detectContentProviderSqlInjection(classType, method, impl, effectiveCtx)
             }
             if (!isProvider && (hasIncomingOrUri || isOnActivityResult || isIntentEntryMethod) &&
                 (hasFileOrCopyCall || hasAppHelperCall)
@@ -714,6 +793,31 @@ class DeepBytecodeSecurityAnalyzer(
                 sourceMethod = s.sourceMethod
             )
         }
+
+        // 6. Emit insecure custom X509TrustManager / HostnameVerifier findings only for instantiated classes
+        for ((cls, mName) in candidateInsecureTrustManagers) {
+            if (cls in instantiatedAppClasses) {
+                addPattern(
+                    category = "INSECURE_TRUST_MANAGER",
+                    detail = "${shortClassName(cls)}.$mName() accepts all TLS certificates without validation",
+                    sourceClass = cls,
+                    sourceMethod = mName
+                )
+            }
+        }
+        for ((cls, mName) in candidateInsecureHostnameVerifiers) {
+            if (cls in instantiatedAppClasses) {
+                addPattern(
+                    category = "INSECURE_HOSTNAME_VERIFIER",
+                    detail = "${shortClassName(cls)}.$mName() unconditionally returns true for all TLS hostnames",
+                    sourceClass = cls,
+                    sourceMethod = mName
+                )
+            }
+        }
+
+        // 7. Resolve deferred external-storage path fields flowing into ObjectInputStream.readObject()
+        resolveDeferredExternalStorageDeserialization()
 
         return patterns.toList()
     }
@@ -1344,17 +1448,19 @@ class DeepBytecodeSecurityAnalyzer(
 
     private fun detectHardcodedCryptoKey(
         classType: String,
-        methodName: String,
+        method: DexBackedMethod,
+        impl: MethodImplementation,
         instructions: List<Instruction>,
         cfg: MethodCFG,
         cfgStrings: Array<Map<Int, String>?>,
         cfgInts: Array<Map<Int, Int>?>
     ) {
+        val methodName = method.name
         for ((i, ins) in instructions.withIndex()) {
             val ref = (ins as? ReferenceInstruction)?.reference as? MethodReference ?: continue
             if (ref.definingClass != "Ljavax/crypto/spec/SecretKeySpec;" || ref.name != "<init>") continue
             val keyReg = DexUtils.getArgReg(ins, 1) ?: continue
-            if (engine.isConstantByteArray(instructions, cfg, cfgStrings, cfgInts, i, keyReg)) {
+            if (engine.isConstantByteArray(instructions, cfg, cfgStrings, cfgInts, i, keyReg, method = method, impl = impl)) {
                 val alg = ref.parameterTypes.indexOfLast { it.toString() == "Ljava/lang/String;" }
                     .takeIf { it >= 0 }
                     ?.let { pIdx ->
@@ -1369,6 +1475,487 @@ class DeepBytecodeSecurityAnalyzer(
                     detail = "SecretKeySpec initialized from hardcoded constant key material$algNote",
                     sourceClass = classType,
                     sourceMethod = methodName
+                )
+            }
+        }
+    }
+
+    private fun detectStaticCryptoIv(
+        classType: String,
+        method: DexBackedMethod,
+        impl: MethodImplementation,
+        ctx: MethodContext
+    ) {
+        val instructions = ctx.instructions
+        val cfg = ctx.cfg
+        val reachable = ctx.feasibleFlow.reachable
+        val resolvedStrings = ctx.resolvedStrings
+        val cfgInts = ctx.cfgInts
+
+        // Exclude decryption-only methods where every reachable Cipher.init() is strictly DECRYPT_MODE (2)
+        var sawCipherInit = false
+        var allDecryptOnly = true
+        for ((i, ins) in instructions.withIndex()) {
+            if (!reachable[i]) continue
+            val ref = (ins as? ReferenceInstruction)?.reference as? MethodReference ?: continue
+            if (ref.definingClass == "Ljavax/crypto/Cipher;" && ref.name == "init" && ref.parameterTypes.isNotEmpty()) {
+                sawCipherInit = true
+                val modeReg = DexUtils.getArgReg(ins, 1)
+                val mode = modeReg?.let { ctx.resolveIntAt(i, it) }
+                if (mode != 2) {
+                    allDecryptOnly = false
+                    break
+                }
+            }
+        }
+        if (sawCipherInit && allDecryptOnly) return
+
+        for ((i, ins) in instructions.withIndex()) {
+            if (!reachable[i]) continue
+            val ref = (ins as? ReferenceInstruction)?.reference as? MethodReference ?: continue
+            if (ref.definingClass != "Ljavax/crypto/spec/IvParameterSpec;" || ref.name != "<init>") continue
+            val ivReg = DexUtils.getArgReg(ins, 1) ?: continue
+            if (engine.isConstantByteArray(instructions, cfg, resolvedStrings, cfgInts, i, ivReg, method = method, impl = impl)) {
+                addPattern(
+                    category = "STATIC_CRYPTO_IV",
+                    detail = "IvParameterSpec initialized from static hardcoded IV bytes",
+                    sourceClass = classType,
+                    sourceMethod = method.name
+                )
+            }
+        }
+    }
+
+    private fun detectConstantPbeSalt(
+        classType: String,
+        method: DexBackedMethod,
+        impl: MethodImplementation,
+        ctx: MethodContext
+    ) {
+        val instructions = ctx.instructions
+        val cfg = ctx.cfg
+        val reachable = ctx.feasibleFlow.reachable
+        val resolvedStrings = ctx.resolvedStrings
+        val cfgInts = ctx.cfgInts
+
+        for ((i, ins) in instructions.withIndex()) {
+            if (!reachable[i]) continue
+            val ref = (ins as? ReferenceInstruction)?.reference as? MethodReference ?: continue
+            if (ref.name != "<init>") continue
+            val saltWord = when (ref.definingClass) {
+                "Ljavax/crypto/spec/PBEKeySpec;" -> {
+                    if (ref.parameterTypes.size >= 2 && ref.parameterTypes[1].toString() == "[B") 2 else continue
+                }
+                "Ljavax/crypto/spec/PBEParameterSpec;" -> {
+                    if (ref.parameterTypes.isNotEmpty() && ref.parameterTypes[0].toString() == "[B") 1 else continue
+                }
+                else -> continue
+            }
+            val saltReg = DexUtils.getArgReg(ins, saltWord) ?: continue
+            if (engine.isConstantByteArray(instructions, cfg, resolvedStrings, cfgInts, i, saltReg, method = method, impl = impl)) {
+                addPattern(
+                    category = "PBE_CONSTANT_SALT",
+                    detail = "${shortClassName(ref.definingClass)} uses a hardcoded constant salt",
+                    sourceClass = classType,
+                    sourceMethod = method.name
+                )
+            }
+        }
+    }
+
+    // ==================== 4b. Insecure Custom TLS Verifiers & World-Accessible Storage ====================
+
+    private fun classImplementsInterface(classDef: DexBackedClassDef, targetInterface: String): Boolean {
+        if (targetInterface in classDef.interfaces) return true
+        var cur: String? = classDef.superclass
+        val visited = mutableSetOf(classDef.type)
+        while (cur != null && visited.add(cur)) {
+            if (cur == targetInterface) return true
+            val cls = engine.classIndex[cur]
+            if (cls != null && targetInterface in cls.interfaces) return true
+            cur = engine.classHierarchy[cur]
+        }
+        return false
+    }
+
+    private fun inspectCustomTlsVerifier(
+        classDef: DexBackedClassDef,
+        methodContexts: Map<String, MethodContext>
+    ) {
+        val classType = classDef.type
+        val isTrustManager = classImplementsInterface(classDef, "Ljavax/net/ssl/X509TrustManager;") ||
+            engine.isSubclassOf(classType, "Ljavax/net/ssl/X509ExtendedTrustManager;")
+        val isHostnameVerifier = classImplementsInterface(classDef, "Ljavax/net/ssl/HostnameVerifier;")
+        if (!isTrustManager && !isHostnameVerifier) return
+
+        if (isTrustManager) {
+            for (m in classDef.methods) {
+                if (m.name != "checkServerTrusted" || m.implementation == null) continue
+                val params = m.parameterTypes.map { it.toString() }
+                if (params.size < 2 || params[0] != "[Ljava/security/cert/X509Certificate;" ||
+                    params[1] != "Ljava/lang/String;"
+                ) continue
+                val mCtx = methodContexts[MethodContext.keyFor(m)] ?: continue
+                if (!methodThrowsOrValidatesCertificate(m, mCtx, depth = 0, visited = mutableSetOf())) {
+                    candidateInsecureTrustManagers.putIfAbsent(classType, m.name)
+                }
+            }
+        }
+
+        if (isHostnameVerifier) {
+            for (m in classDef.methods) {
+                if (m.name != "verify" || m.returnType != "Z" || m.implementation == null) continue
+                val params = m.parameterTypes.map { it.toString() }
+                if (params != listOf("Ljava/lang/String;", "Ljavax/net/ssl/SSLSession;")) continue
+                val mCtx = methodContexts[MethodContext.keyFor(m)] ?: continue
+                val instrs = mCtx.instructions
+                val reachable = mCtx.feasibleFlow.reachable
+                var hasThrow = false
+                var returnCount = 0
+                var allReturnTrue = true
+                for ((i, ins) in instrs.withIndex()) {
+                    if (!reachable[i]) continue
+                    if (ins.opcode == Opcode.THROW) {
+                        hasThrow = true
+                        break
+                    }
+                    if (ins.opcode == Opcode.RETURN && ins is OneRegisterInstruction) {
+                        returnCount++
+                        if (mCtx.resolveIntAt(i, ins.registerA) != 1) {
+                            allReturnTrue = false
+                            break
+                        }
+                    }
+                }
+                if (!hasThrow && returnCount > 0 && allReturnTrue) {
+                    candidateInsecureHostnameVerifiers.putIfAbsent(classType, m.name)
+                }
+            }
+        }
+    }
+
+    private fun methodThrowsOrValidatesCertificate(
+        method: DexBackedMethod,
+        ctx: MethodContext,
+        depth: Int,
+        visited: MutableSet<String>
+    ): Boolean {
+        val mKey = "${method.definingClass}->${MethodContext.keyFor(method)}"
+        if (!visited.add(mKey)) return false
+        val instrs = ctx.instructions
+        val reachable = ctx.feasibleFlow.reachable
+        for ((i, ins) in instrs.withIndex()) {
+            if (!reachable[i]) continue
+            if (ins.opcode == Opcode.THROW) return true
+            val ref = (ins as? ReferenceInstruction)?.reference as? MethodReference ?: continue
+            val dc = ref.definingClass
+            val mn = ref.name
+            if (mn in CERT_VALIDATION_METHODS ||
+                dc == "Ljava/security/cert/CertPathValidator;" ||
+                dc == "Landroid/net/http/X509TrustManagerExtensions;"
+            ) {
+                return true
+            }
+            if (!DexUtils.isFrameworkClass(dc) && mn != "<init>" && depth < 3) {
+                val target = engine.resolveMethod(dc, mn, ref.parameterTypes)
+                if (target?.implementation == null) {
+                    // Interface / abstract delegate call: conservatively assume it validates
+                    return true
+                }
+                val tCtx = engine.getMethodContext(target) ?: return true
+                if (methodThrowsOrValidatesCertificate(target, tCtx, depth + 1, visited)) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    private fun detectAllowAllHostnameVerifier(
+        classType: String,
+        methodName: String,
+        ctx: MethodContext
+    ) {
+        val instrs = ctx.instructions
+        val cfg = ctx.cfg
+        val reachable = ctx.feasibleFlow.reachable
+        val seeds = mutableListOf<Pair<Int, Int>>()
+        for ((i, ins) in instrs.withIndex()) {
+            if (!reachable[i]) continue
+            val ref = (ins as? ReferenceInstruction)?.reference ?: continue
+            when {
+                ins.opcode == Opcode.SGET_OBJECT && ins is OneRegisterInstruction && ref is FieldReference &&
+                    ref.definingClass == "Lorg/apache/http/conn/ssl/SSLSocketFactory;" &&
+                    ref.name == "ALLOW_ALL_HOSTNAME_VERIFIER" -> {
+                    for (s in cfg.successors[i]) seeds.add(s to ins.registerA)
+                }
+                ins.opcode == Opcode.NEW_INSTANCE && ins is OneRegisterInstruction && ref is TypeReference &&
+                    ref.type == "Lorg/apache/http/conn/ssl/AllowAllHostnameVerifier;" -> {
+                    for (s in cfg.successors[i]) seeds.add(s to ins.registerA)
+                }
+            }
+        }
+        if (seeds.isEmpty()) return
+
+        val taintedAt = engine.computeSimpleMoveTaint(instrs, cfg, emptySet(), seeds)
+        for ((i, ins) in instrs.withIndex()) {
+            if (!reachable[i]) continue
+            val pre = taintedAt[i] ?: continue
+            val ref = (ins as? ReferenceInstruction)?.reference as? MethodReference ?: continue
+            if (ref.name in HOSTNAME_VERIFIER_SETTERS && hasAnyRegIn(ins, pre, 0)) {
+                addPattern(
+                    category = "INSECURE_HOSTNAME_VERIFIER",
+                    detail = "${shortClassName(ref.definingClass)}.${ref.name}() configured with ALLOW_ALL_HOSTNAME_VERIFIER",
+                    sourceClass = classType,
+                    sourceMethod = methodName
+                )
+                return
+            }
+        }
+    }
+
+    private fun detectWorldAccessibleStorage(
+        classType: String,
+        methodName: String,
+        ctx: MethodContext
+    ) {
+        val instrs = ctx.instructions
+        val reachable = ctx.feasibleFlow.reachable
+        for ((i, ins) in instrs.withIndex()) {
+            if (!reachable[i]) continue
+            val ref = (ins as? ReferenceInstruction)?.reference as? MethodReference ?: continue
+            val mn = ref.name
+            val isStorageCall = (mn == "getSharedPreferences" && ref.parameterTypes.size == 2 &&
+                ref.parameterTypes[1].toString() == "I") ||
+                (mn == "openFileOutput" && ref.parameterTypes.size == 2 &&
+                    ref.parameterTypes[1].toString() == "I") ||
+                (mn == "openOrCreateDatabase" && ref.parameterTypes.size >= 2 &&
+                    ref.parameterTypes[1].toString() == "I")
+            if (!isStorageCall) continue
+            val isStatic = ins.opcode == Opcode.INVOKE_STATIC || ins.opcode == Opcode.INVOKE_STATIC_RANGE
+            if (isStatic) continue
+            val modeReg = DexUtils.getArgReg(ins, 2) ?: continue
+            val mode = ctx.resolveIntAt(i, modeReg) ?: continue
+            val worldRead = (mode and 0x1) != 0
+            val worldWrite = (mode and 0x2) != 0
+            if (!worldRead && !worldWrite) continue
+            val modeLabel = buildList {
+                if (worldRead) add("MODE_WORLD_READABLE")
+                if (worldWrite) add("MODE_WORLD_WRITEABLE")
+            }.joinToString(" | ")
+            val fileName = DexUtils.getArgReg(ins, 1)?.let { ctx.resolvedStrings[i]?.get(it) }
+            val nameNote = fileName?.takeIf { it.isNotEmpty() }?.let { "(\"$it\", $modeLabel)" } ?: "(..., $modeLabel)"
+            addPattern(
+                category = "WORLD_ACCESSIBLE_STORAGE",
+                detail = "$mn$nameNote exposes app storage to other apps",
+                sourceClass = classType,
+                sourceMethod = methodName
+            )
+        }
+    }
+
+    private fun detectUntrustedObjectDeserialization(
+        classType: String,
+        method: DexBackedMethod,
+        impl: MethodImplementation,
+        ctx: MethodContext,
+        hasExtStorageSource: Boolean
+    ) {
+        val instructions = ctx.instructions
+        val cfg = ctx.cfg
+        val feasibleFlow = ctx.feasibleFlow
+        val extSeeds = mutableListOf<Pair<Int, Int>>()
+        val ipcSeeds = mutableListOf<Pair<Int, Int>>()
+
+        for ((i, ins) in instructions.withIndex()) {
+            if (!feasibleFlow.reachable[i]) continue
+            when {
+                (ins.opcode == Opcode.CONST_STRING || ins.opcode == Opcode.CONST_STRING_JUMBO) &&
+                    ins is OneRegisterInstruction && ins is ReferenceInstruction -> {
+                    val s = (ins.reference as? StringReference)?.string ?: continue
+                    if (isExternalStoragePathLiteral(s)) {
+                        for (succ in feasibleFlow.feasibleNormalSuccessors[i]) extSeeds.add(succ to ins.registerA)
+                    }
+                }
+                ins is ReferenceInstruction && ins.reference is MethodReference -> {
+                    val ref = ins.reference as MethodReference
+                    val res = getMoveResultRegister(instructions, i) ?: continue
+                    if (i + 2 >= instructions.size) continue
+                    when {
+                        isExternalStorageApi(ref.definingClass, ref.name) -> extSeeds.add((i + 2) to res)
+                        (ref.definingClass == "Landroid/content/Intent;" && ref.name in INTENT_DATA_SOURCES) ||
+                            (ref.definingClass == "Landroid/net/Uri;" && ref.name in URI_INCOMING_SOURCES) ->
+                            ipcSeeds.add((i + 2) to res)
+                    }
+                }
+            }
+        }
+
+        fun runDeserFlow(seeds: List<Pair<Int, Int>>, sourceDesc: String, recordFields: Boolean) {
+            if (seeds.isEmpty()) return
+            val heapRes = engine.heapEngine.propagate(
+                method = method,
+                impl = impl,
+                instructions = instructions,
+                cfg = cfg,
+                cfgStrings = ctx.resolvedStrings,
+                feasibleFlow = feasibleFlow,
+                initialSeeds = seeds,
+                config = TaintConfig(
+                    propagateFilesAndUris = true,
+                    propagateJsonSerialization = false,
+                    propagateNumericToString = false,
+                    onInstruction = { _, ins, pre, post, taintMoveResult ->
+                        val ref = (ins as? ReferenceInstruction)?.reference as? MethodReference
+                            ?: return@TaintConfig false
+                        val dc = ref.definingClass
+                        val mn = ref.name
+                        if (dc == "Ljava/io/ObjectInputStream;" &&
+                            (mn == "readObject" || mn == "readUnshared") &&
+                            DexUtils.getArgReg(ins, 0)?.let { it in pre } == true
+                        ) {
+                            addPattern(
+                                category = "UNSAFE_DESERIALIZATION",
+                                detail = "ObjectInputStream.$mn() deserializes untrusted data from $sourceDesc",
+                                sourceClass = classType,
+                                sourceMethod = method.name
+                            )
+                            return@TaintConfig true
+                        }
+                        if (dc in InterproceduralTaintEngine.INPUT_STREAM_WRAPPER_CLASSES &&
+                            mn == "<init>" && hasAnyRegIn(ins, pre, 1)
+                        ) {
+                            DexUtils.getArgReg(ins, 0)?.let { post.add(it) }
+                        } else if (dc == "Landroid/content/ContentResolver;" && mn == "openInputStream" &&
+                            DexUtils.getArgReg(ins, 1)?.let { it in pre } == true
+                        ) {
+                            taintMoveResult()
+                        } else if (!DexUtils.isFrameworkClass(dc)) {
+                            if (mn != "<init>") {
+                                val deserParams = engine.summarizeObjectInputReadParams(ref)
+                                if (deserParams.any { pw -> DexUtils.getArgReg(ins, pw)?.let { it in pre } == true }) {
+                                    addPattern(
+                                        category = "UNSAFE_DESERIALIZATION",
+                                        detail = "ObjectInputStream.readObject() (via ${shortClassName(dc)}.$mn()) deserializes untrusted data from $sourceDesc",
+                                        sourceClass = classType,
+                                        sourceMethod = method.name
+                                    )
+                                    return@TaintConfig true
+                                }
+                            }
+                            if (recordFields) {
+                                val writtenByParam = engine.summarizeFieldWrites(ref)
+                                for ((pw, fields) in writtenByParam) {
+                                    if (DexUtils.getArgReg(ins, pw)?.let { it in pre } == true) {
+                                        externalStoragePathFields.addAll(fields)
+                                    }
+                                }
+                            }
+                        }
+                        false
+                    }
+                )
+            )
+            if (recordFields) {
+                for (fw in heapRes.fieldWrites) {
+                    externalStoragePathFields.add(fw.fieldKey)
+                }
+            }
+        }
+
+        if (hasExtStorageSource) {
+            runDeserFlow(extSeeds, "external storage", recordFields = true)
+        }
+        runDeserFlow(ipcSeeds, "incoming Intent/Uri", recordFields = false)
+    }
+
+    private fun resolveDeferredExternalStorageDeserialization() {
+        if (externalStoragePathFields.isEmpty()) return
+        val fieldsByOwner = mutableMapOf<String, MutableSet<String>>()
+        for (fKey in externalStoragePathFields) {
+            val baseKey = fKey.substringBefore('#')
+            val owner = baseKey.substringBefore("->", "")
+            if (owner.isNotEmpty()) {
+                fieldsByOwner.getOrPut(owner) { linkedSetOf() }.add(baseKey)
+            }
+        }
+        for ((ownerType, fieldKeys) in fieldsByOwner) {
+            val ownerCls = engine.classIndex[ownerType] ?: continue
+            for (m in ownerCls.methods) {
+                val mImpl = m.implementation ?: continue
+                val mCtx = engine.getMethodContext(m) ?: continue
+                val instrs = mCtx.instructions
+                if (instrs.isEmpty()) continue
+                val feasibleFlow = mCtx.feasibleFlow
+                val seeds = mutableListOf<Pair<Int, Int>>()
+                for ((i, ins) in instrs.withIndex()) {
+                    if (!feasibleFlow.reachable[i]) continue
+                    val op = ins.opcode
+                    if ((op == Opcode.IGET_OBJECT || op == Opcode.SGET_OBJECT) &&
+                        ins is OneRegisterInstruction && ins is ReferenceInstruction
+                    ) {
+                        val fRef = ins.reference as? FieldReference ?: continue
+                        val k = engine.canonicalFieldKey(fRef.definingClass, fRef.name)
+                        if (k in fieldKeys) {
+                            for (s in feasibleFlow.feasibleNormalSuccessors[i]) {
+                                seeds.add(s to ins.registerA)
+                            }
+                        }
+                    }
+                }
+                if (seeds.isEmpty()) continue
+                engine.heapEngine.propagate(
+                    method = m,
+                    impl = mImpl,
+                    instructions = instrs,
+                    cfg = mCtx.cfg,
+                    cfgStrings = mCtx.resolvedStrings,
+                    feasibleFlow = feasibleFlow,
+                    initialSeeds = seeds,
+                    config = TaintConfig(
+                        propagateFilesAndUris = true,
+                        propagateJsonSerialization = false,
+                        propagateNumericToString = false,
+                        onInstruction = { _, ins, pre, post, taintMoveResult ->
+                            val ref = (ins as? ReferenceInstruction)?.reference as? MethodReference
+                                ?: return@TaintConfig false
+                            val dc = ref.definingClass
+                            val mn = ref.name
+                            if (dc == "Ljava/io/ObjectInputStream;" &&
+                                (mn == "readObject" || mn == "readUnshared") &&
+                                DexUtils.getArgReg(ins, 0)?.let { it in pre } == true
+                            ) {
+                                addPattern(
+                                    category = "UNSAFE_DESERIALIZATION",
+                                    detail = "ObjectInputStream.$mn() deserializes untrusted data from external storage",
+                                    sourceClass = ownerType,
+                                    sourceMethod = m.name
+                                )
+                                return@TaintConfig true
+                            }
+                            if (dc in InterproceduralTaintEngine.INPUT_STREAM_WRAPPER_CLASSES &&
+                                mn == "<init>" && hasAnyRegIn(ins, pre, 1)
+                            ) {
+                                DexUtils.getArgReg(ins, 0)?.let { post.add(it) }
+                            } else if (dc == "Landroid/content/ContentResolver;" && mn == "openInputStream" &&
+                                DexUtils.getArgReg(ins, 1)?.let { it in pre } == true
+                            ) {
+                                taintMoveResult()
+                            } else if (!DexUtils.isFrameworkClass(dc) && mn != "<init>") {
+                                val deserParams = engine.summarizeObjectInputReadParams(ref)
+                                if (deserParams.any { pw -> DexUtils.getArgReg(ins, pw)?.let { it in pre } == true }) {
+                                    addPattern(
+                                        category = "UNSAFE_DESERIALIZATION",
+                                        detail = "ObjectInputStream.readObject() (via ${shortClassName(dc)}.$mn()) deserializes untrusted data from external storage",
+                                        sourceClass = ownerType,
+                                        sourceMethod = m.name
+                                    )
+                                    return@TaintConfig true
+                                }
+                            }
+                            false
+                        }
+                    )
                 )
             }
         }
@@ -1649,54 +2236,114 @@ class DeepBytecodeSecurityAnalyzer(
 
     private fun detectContentProviderSqlInjection(
         classType: String,
-        methodName: String,
-        instructions: List<Instruction>,
-        cfg: MethodCFG
+        method: DexBackedMethod,
+        impl: MethodImplementation,
+        ctx: MethodContext
     ) {
-        val seeds = mutableListOf<Pair<Int, Int>>()
+        val instructions = ctx.instructions
+        val cfg = ctx.cfg
+        val feasibleFlow = ctx.feasibleFlow
+        val methodName = method.name
+
+        val uriSeeds = mutableListOf<Pair<Int, Int>>()
         for ((i, ins) in instructions.withIndex()) {
+            if (!feasibleFlow.reachable[i]) continue
             val ref = (ins as? ReferenceInstruction)?.reference as? MethodReference ?: continue
             if (ref.definingClass == "Landroid/net/Uri;" && ref.name in URI_INCOMING_SOURCES) {
                 val res = getMoveResultRegister(instructions, i) ?: continue
-                if (i + 2 < instructions.size) seeds.add((i + 2) to res)
+                if (i + 2 < instructions.size) uriSeeds.add((i + 2) to res)
             }
         }
-        if (seeds.isEmpty()) return
+        if (uriSeeds.isNotEmpty()) {
+            engine.heapEngine.propagate(
+                method = method,
+                impl = impl,
+                instructions = instructions,
+                cfg = cfg,
+                cfgStrings = ctx.resolvedStrings,
+                feasibleFlow = feasibleFlow,
+                initialSeeds = uriSeeds,
+                config = TaintConfig(
+                    propagateNumericToString = false,
+                    propagateJsonSerialization = false,
+                    onInstruction = { _, ins, pre, _, _ ->
+                        val ref = (ins as? ReferenceInstruction)?.reference as? MethodReference
+                            ?: return@TaintConfig false
+                        val dc = ref.definingClass
+                        val mn = ref.name
 
-        engine.propagateTaint(
-            instructions = instructions,
-            cfg = cfg,
-            initialSeeds = seeds,
-            config = TaintConfig(
-                propagateNumericToString = false,
-                onInstruction = { _, ins, pre, _, _ ->
-                    val ref = (ins as? ReferenceInstruction)?.reference as? MethodReference
-                        ?: return@TaintConfig false
-                    val dc = ref.definingClass
-                    val mn = ref.name
-
-                    val sqlArgWord: Int? = when {
-                        dc == "Landroid/database/sqlite/SQLiteQueryBuilder;" && mn == "appendWhere" -> 1
-                        dc == "Landroid/database/sqlite/SQLiteDatabase;" && mn in setOf("rawQuery", "execSQL") -> 1
-                        dc == "Landroid/database/sqlite/SQLiteDatabase;" && mn == "delete" -> 2
-                        dc == "Landroid/database/sqlite/SQLiteDatabase;" && mn == "update" -> 3
-                        dc == "Landroid/database/sqlite/SQLiteDatabase;" && mn == "query" ->
-                            if (ref.parameterTypes.firstOrNull()?.toString() == "Z") 4 else 3
-                        else -> null
+                        val sqlArgWord: Int? = when {
+                            dc == "Landroid/database/sqlite/SQLiteQueryBuilder;" && mn == "appendWhere" -> 1
+                            dc == "Landroid/database/sqlite/SQLiteDatabase;" && mn in setOf("rawQuery", "execSQL") -> 1
+                            dc == "Landroid/database/sqlite/SQLiteDatabase;" && mn == "delete" -> 2
+                            dc == "Landroid/database/sqlite/SQLiteDatabase;" && mn == "update" -> 3
+                            dc == "Landroid/database/sqlite/SQLiteDatabase;" && mn == "query" ->
+                                if (ref.parameterTypes.firstOrNull()?.toString() == "Z") 4 else 3
+                            else -> null
+                        }
+                        if (sqlArgWord != null && DexUtils.getArgReg(ins, sqlArgWord)?.let { it in pre } == true) {
+                            addPattern(
+                                category = "CONTENT_PROVIDER_SQL_INJECTION",
+                                detail = "Untrusted ContentProvider Uri segment concatenated into ${shortClassName(dc)}.$mn() SQL clause",
+                                sourceClass = classType,
+                                sourceMethod = methodName
+                            )
+                            return@TaintConfig true
+                        }
+                        false
                     }
-                    if (sqlArgWord != null && DexUtils.getArgReg(ins, sqlArgWord)?.let { it in pre } == true) {
-                        addPattern(
-                            category = "CONTENT_PROVIDER_SQL_INJECTION",
-                            detail = "Untrusted ContentProvider Uri segment concatenated into ${shortClassName(dc)}.$mn() SQL clause",
-                            sourceClass = classType,
-                            sourceMethod = methodName
-                        )
-                        return@TaintConfig true
-                    }
-                    false
-                }
+                )
             )
-        )
+        }
+
+        // Also detect caller-controlled selection / projection concatenated into raw SQL (rawQuery/execSQL/appendWhere).
+        // Standard parameterized SQLiteDatabase.query(table, projection, selection, selectionArgs, ...) is NOT flagged.
+        if (methodName in PROVIDER_SQL_METHODS) {
+            val wordToReg = engine.parameterWordToReg(method, impl)
+            val paramSeeds = mutableListOf<Pair<Int, Int>>()
+            when (methodName) {
+                "query" -> {
+                    wordToReg[2]?.let { paramSeeds.add(0 to it) } // projection: String[]
+                    wordToReg[3]?.let { paramSeeds.add(0 to it) } // selection: String
+                }
+                "delete" -> wordToReg[2]?.let { paramSeeds.add(0 to it) } // selection: String
+                "update" -> wordToReg[3]?.let { paramSeeds.add(0 to it) } // selection: String
+            }
+            if (paramSeeds.isNotEmpty()) {
+                engine.heapEngine.propagate(
+                    method = method,
+                    impl = impl,
+                    instructions = instructions,
+                    cfg = cfg,
+                    cfgStrings = ctx.resolvedStrings,
+                    feasibleFlow = feasibleFlow,
+                    initialSeeds = paramSeeds,
+                    config = TaintConfig(
+                        propagateNumericToString = false,
+                        propagateJsonSerialization = false,
+                        onInstruction = { _, ins, pre, _, _ ->
+                            val ref = (ins as? ReferenceInstruction)?.reference as? MethodReference
+                                ?: return@TaintConfig false
+                            val dc = ref.definingClass
+                            val mn = ref.name
+                            val isRawSqlSink = (dc == "Landroid/database/sqlite/SQLiteDatabase;" &&
+                                (mn == "rawQuery" || mn == "execSQL")) ||
+                                (dc == "Landroid/database/sqlite/SQLiteQueryBuilder;" && mn == "appendWhere")
+                            if (isRawSqlSink && DexUtils.getArgReg(ins, 1)?.let { it in pre } == true) {
+                                addPattern(
+                                    category = "CONTENT_PROVIDER_SQL_INJECTION",
+                                    detail = "Untrusted ContentProvider selection/projection flows into ${shortClassName(dc)}.$mn()",
+                                    sourceClass = classType,
+                                    sourceMethod = methodName
+                                )
+                                return@TaintConfig true
+                            }
+                            false
+                        }
+                    )
+                )
+            }
+        }
     }
 
     // ==================== 8. SharedPreferences-Bridged Tainted Network URL ====================
@@ -2162,7 +2809,7 @@ class DeepBytecodeSecurityAnalyzer(
     ) {
         val instructions = ctx.instructions
         val cfg = ctx.cfg
-        val cfgStrings = ctx.cfgStrings
+        val cfgStrings = ctx.resolvedStrings
         val cfgInts = ctx.cfgInts
         val methodName = method.name
         val methodKey = MethodContext.keyFor(method)
@@ -2934,13 +3581,8 @@ class DeepBytecodeSecurityAnalyzer(
                             }
                         }
 
-                        // URLConnection.setRequestProperty(key, deviceId) / URL(deviceId).openConnection() sink (strictly DEVICE_ID)
-                        if (tier == SensitivityTier.DEVICE_ID &&
-                            ((dc in URL_CONNECTION_CLASSES && mn == "setRequestProperty" &&
-                                DexUtils.getArgReg(ins, 2)?.let { it in pre } == true) ||
-                                (dc == "Ljava/net/URL;" && mn == "openConnection" &&
-                                    DexUtils.getArgReg(ins, 0)?.let { it in pre } == true))
-                        ) {
+                        // URLConnection.setRequestProperty / URL.openConnection / Apache HttpClient.execute sink (strictly DEVICE_ID)
+                        if (tier == SensitivityTier.DEVICE_ID && isNetworkLeakSink(ins, ref, pre)) {
                             emitSensitiveSinkFinding(
                                 tier = tier,
                                 sinkKind = "NETWORK_LEAK",
@@ -3333,11 +3975,7 @@ class DeepBytecodeSecurityAnalyzer(
                                     isSingleShotMethod = isSingleShot
                                 )
                             )
-                        } else if ((dc in URL_CONNECTION_CLASSES && mn == "setRequestProperty" &&
-                                DexUtils.getArgReg(ins, 2)?.let { it in pre } == true) ||
-                            (dc == "Ljava/net/URL;" && mn == "openConnection" &&
-                                DexUtils.getArgReg(ins, 0)?.let { it in pre } == true)
-                        ) {
+                        } else if (isNetworkLeakSink(ins, ref, pre)) {
                             deferredSensitiveSinks.add(
                                 DeferredSensitiveSink(
                                     sourceClass = classType,
@@ -4161,6 +4799,41 @@ class DeepBytecodeSecurityAnalyzer(
             "Ljava/net/URLConnection;",
             "Ljava/net/HttpURLConnection;",
             "Ljavax/net/ssl/HttpsURLConnection;"
+        )
+
+        private val APACHE_HTTP_CLIENT_CLASSES = setOf(
+            "Lorg/apache/http/client/HttpClient;",
+            "Lorg/apache/http/impl/client/AbstractHttpClient;",
+            "Lorg/apache/http/impl/client/DefaultHttpClient;",
+            "Landroid/net/http/AndroidHttpClient;"
+        )
+
+        private fun isNetworkLeakSink(
+            ins: Instruction,
+            ref: MethodReference,
+            pre: Set<Int>
+        ): Boolean {
+            val dc = ref.definingClass
+            val mn = ref.name
+            return (dc in URL_CONNECTION_CLASSES && mn == "setRequestProperty" &&
+                DexUtils.getArgReg(ins, 2)?.let { it in pre } == true) ||
+                (dc == "Ljava/net/URL;" && mn == "openConnection" &&
+                    DexUtils.getArgReg(ins, 0)?.let { it in pre } == true) ||
+                (dc in APACHE_HTTP_CLIENT_CLASSES && mn == "execute" &&
+                    hasAnyRegIn(ins, pre, 1))
+        }
+
+        private val PROVIDER_SQL_METHODS = setOf("query", "delete", "update")
+
+        private val CERT_VALIDATION_METHODS = setOf(
+            "checkServerTrusted", "checkClientTrusted", "checkValidity",
+            "verify", "validate", "getEncoded", "getPublicKey",
+            "getSubjectDN", "getSubjectX500Principal", "getIssuerDN", "getIssuerX500Principal",
+            "digest"
+        )
+
+        private val HOSTNAME_VERIFIER_SETTERS = setOf(
+            "setHostnameVerifier", "setDefaultHostnameVerifier", "hostnameVerifier"
         )
 
         private val DEX_CLASSLOADER_TYPES = setOf(

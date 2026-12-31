@@ -766,6 +766,138 @@ class SecurityAnalyzer {
                         )
                     }
                 }
+
+                "STATIC_CRYPTO_IV" -> {
+                    if (seen.add("STATIC_CRYPTO_IV:${pattern.sourceClass}:${pattern.sourceMethod}")) {
+                        val srcJava = smaliToJava(pattern.sourceClass)
+                        warnings.add(
+                            SecurityWarning(
+                                severity = Severity.MEDIUM,
+                                category = "STATIC_CRYPTO_IV",
+                                title = "Static hardcoded initialization vector (IV)",
+                                description = "${srcJava.substringAfterLast('.')} initializes IvParameterSpec from " +
+                                    "hardcoded constant bytes, making ciphertexts deterministic across identical plaintexts.",
+                                componentName = srcJava,
+                                sourceClass = pattern.sourceClass,
+                                evidence = pattern.detail
+                            )
+                        )
+                    }
+                }
+
+                "PBE_CONSTANT_SALT" -> {
+                    if (seen.add("PBE_CONSTANT_SALT:${pattern.sourceClass}:${pattern.sourceMethod}")) {
+                        val srcJava = smaliToJava(pattern.sourceClass)
+                        warnings.add(
+                            SecurityWarning(
+                                severity = Severity.MEDIUM,
+                                category = "PBE_CONSTANT_SALT",
+                                title = "Hardcoded constant PBE salt",
+                                description = "${srcJava.substringAfterLast('.')} derives a password-based encryption key " +
+                                    "using a hardcoded constant salt, enabling precomputed dictionary attacks.",
+                                componentName = srcJava,
+                                sourceClass = pattern.sourceClass,
+                                evidence = pattern.detail
+                            )
+                        )
+                    }
+                }
+
+                "INSECURE_TRUST_MANAGER" -> {
+                    if (seen.add("INSECURE_TRUST_MANAGER:${pattern.sourceClass}")) {
+                        val srcJava = smaliToJava(pattern.sourceClass)
+                        warnings.add(
+                            SecurityWarning(
+                                severity = Severity.HIGH,
+                                category = "INSECURE_TRUST_MANAGER",
+                                title = "Custom X509TrustManager accepts all TLS certificates",
+                                description = "${srcJava.substringAfterLast('.')} implements X509TrustManager.checkServerTrusted() " +
+                                    "without certificate validation or throwing CertificateException, allowing active MITM attacks.",
+                                componentName = srcJava,
+                                sourceClass = pattern.sourceClass,
+                                evidence = pattern.detail
+                            )
+                        )
+                    }
+                }
+
+                "INSECURE_HOSTNAME_VERIFIER" -> {
+                    if (seen.add("INSECURE_HOSTNAME_VERIFIER:${pattern.sourceClass}:${pattern.sourceMethod}")) {
+                        val srcJava = smaliToJava(pattern.sourceClass)
+                        warnings.add(
+                            SecurityWarning(
+                                severity = Severity.HIGH,
+                                category = "INSECURE_HOSTNAME_VERIFIER",
+                                title = "TLS hostname verification disabled",
+                                description = "${srcJava.substringAfterLast('.')} accepts any TLS server hostname " +
+                                    "without verification, allowing MITM attacks with any trusted certificate.",
+                                componentName = srcJava,
+                                sourceClass = pattern.sourceClass,
+                                evidence = pattern.detail
+                            )
+                        )
+                    }
+                }
+
+                "UNSAFE_INTENT_URI_SCHEME" -> {
+                    if (seen.add("UNSAFE_INTENT_URI_SCHEME:${pattern.sourceClass}:${pattern.sourceMethod}")) {
+                        val srcJava = smaliToJava(pattern.sourceClass)
+                        warnings.add(
+                            SecurityWarning(
+                                severity = Severity.HIGH,
+                                category = "UNSAFE_INTENT_URI_SCHEME",
+                                title = "Unsafe intent:// URI parsing and launch",
+                                description = "${srcJava.substringAfterLast('.')} parses an untrusted intent:// URI via " +
+                                    "Intent.parseUri() and launches it without stripping the component / requiring CATEGORY_BROWSABLE " +
+                                    "or validating the target package, allowing access to private components or extra theft.",
+                                componentName = componentName ?: srcJava,
+                                sourceClass = pattern.sourceClass,
+                                evidence = pattern.detail
+                            )
+                        )
+                    }
+                }
+
+                "WORLD_ACCESSIBLE_STORAGE" -> {
+                    if (seen.add("WORLD_ACCESSIBLE_STORAGE:${pattern.sourceClass}:${pattern.sourceMethod}:${pattern.detail}")) {
+                        val srcJava = smaliToJava(pattern.sourceClass)
+                        warnings.add(
+                            SecurityWarning(
+                                severity = Severity.HIGH,
+                                category = "WORLD_ACCESSIBLE_STORAGE",
+                                title = "World-readable or world-writable app storage",
+                                description = "${srcJava.substringAfterLast('.')} opens app storage with MODE_WORLD_READABLE " +
+                                    "or MODE_WORLD_WRITEABLE, exposing private data to other apps on the device.",
+                                componentName = componentName ?: srcJava,
+                                sourceClass = pattern.sourceClass,
+                                evidence = pattern.detail
+                            )
+                        )
+                    }
+                }
+
+                "WEBVIEW_EXTERNAL_STORAGE_LOAD" -> {
+                    if (isUndeclaredActivityOrService(pattern.sourceClass)) continue
+                    if (seen.add("WEBVIEW_EXTERNAL_STORAGE_LOAD:${pattern.sourceClass}:${pattern.sourceMethod}:${pattern.detail}")) {
+                        val srcJava = smaliToJava(pattern.sourceClass)
+                        val hasUniversal = matchesClassOrOuter(pattern.sourceClass, universalFileAccessClasses)
+                        val hasJs = matchesClassOrOuter(pattern.sourceClass, jsEnabledClasses)
+                        val hasBridge = matchesClassOrOuter(pattern.sourceClass, webViewBridgeHostClasses)
+                        val severity = if (hasUniversal || hasBridge || hasJs) Severity.CRITICAL else Severity.HIGH
+                        warnings.add(
+                            SecurityWarning(
+                                severity = severity,
+                                category = "WEBVIEW_EXTERNAL_STORAGE_LOAD",
+                                title = "WebView loads file:// content from external storage",
+                                description = "${srcJava.substringAfterLast('.')} loads a file:// URL from world-writable " +
+                                    "external storage into WebView, enabling local script injection and private file theft.",
+                                componentName = componentName ?: srcJava,
+                                sourceClass = pattern.sourceClass,
+                                evidence = pattern.detail
+                            )
+                        )
+                    }
+                }
             }
         }
     }

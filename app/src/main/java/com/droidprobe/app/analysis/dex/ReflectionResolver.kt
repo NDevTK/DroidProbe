@@ -286,6 +286,7 @@ class ReflectionResolver(private val engine: InterproceduralTaintEngine) {
                 }
                 op == Opcode.CHECK_CAST -> Unit
                 op == Opcode.IPUT_OBJECT && ins is TwoRegisterInstruction && ins is ReferenceInstruction -> {
+                    pre.sbKeyOfReg[ins.registerA]?.let { if (it in (sbContent ?: pre.sbContent)) mutSbContent().remove(it) }
                     val fRef = ins.reference as? FieldReference
                     if (fRef != null && fRef.type == "Ljava/lang/String;" && !DexUtils.isFrameworkClass(fRef.definingClass)) {
                         val fKey = engine.canonicalFieldKey(fRef.definingClass, fRef.name)
@@ -293,6 +294,12 @@ class ReflectionResolver(private val engine: InterproceduralTaintEngine) {
                         if (v != null) mutFieldStr()[fKey] = v
                         else if (fKey in (fieldStr ?: pre.fieldStr)) mutFieldStr().remove(fKey)
                     }
+                }
+                op == Opcode.SPUT_OBJECT && ins is OneRegisterInstruction -> {
+                    pre.sbKeyOfReg[ins.registerA]?.let { if (it in (sbContent ?: pre.sbContent)) mutSbContent().remove(it) }
+                }
+                op == Opcode.APUT_OBJECT && ins is ThreeRegisterInstruction -> {
+                    pre.sbKeyOfReg[ins.registerA]?.let { if (it in (sbContent ?: pre.sbContent)) mutSbContent().remove(it) }
                 }
                 op == Opcode.IGET_OBJECT && ins is TwoRegisterInstruction && ins is ReferenceInstruction -> {
                     clearReg(ins.registerA)
@@ -327,6 +334,8 @@ class ReflectionResolver(private val engine: InterproceduralTaintEngine) {
                         resStr = outcome.resStr
                         resSbKey = outcome.resSbKey
                         hasMoveResultOverride = true
+                    } else if (!outcome.handled) {
+                        invalidateEscapedStringBuilders(ins, ref, pre.sbKeyOfReg, sbContent ?: pre.sbContent, ::mutSbContent)
                     }
                 }
             }
@@ -444,7 +453,13 @@ class ReflectionResolver(private val engine: InterproceduralTaintEngine) {
                         if (s != null) StringCallOutcome(handled = true, resStr = s, hasMoveResultOverride = true)
                         else StringCallOutcome(handled = true)
                     }
-                    else -> StringCallOutcome(handled = true)
+                    "length", "capacity", "charAt", "codePointAt", "codePointBefore", "codePointCount",
+                    "indexOf", "lastIndexOf", "substring", "subSequence", "getChars", "chars", "codePoints" ->
+                        StringCallOutcome(handled = true)
+                    else -> {
+                        if (sbKey != null && sbKey in preSbContent) mutSbContent().remove(sbKey)
+                        StringCallOutcome(handled = true)
+                    }
                 }
             }
             dc == "Ljava/lang/String;" && mn == "concat" && ref.parameterTypes.size == 1 -> {
@@ -486,6 +501,35 @@ class ReflectionResolver(private val engine: InterproceduralTaintEngine) {
                 }
             }
             else -> StringCallOutcome(handled = false)
+        }
+    }
+
+    /**
+     * Soundness guard: if a tracked mutable `StringBuilder`/`StringBuffer` escapes into an
+     * unhandled method/constructor (e.g. `new Formatter(buf)`, `helper(buf)`, or `Appendable.append`),
+     * drop its tracked constant content so subsequent `.toString()` calls cannot masquerade as constants.
+     */
+    private fun invalidateEscapedStringBuilders(
+        ins: Instruction,
+        ref: MethodReference,
+        preSbKeyOfReg: Map<Int, String>,
+        curSbContent: Map<String, String>,
+        mutSbContent: () -> MutableMap<String, String>
+    ) {
+        if (preSbKeyOfReg.isEmpty() || curSbContent.isEmpty()) return
+        val dc = ref.definingClass
+        val mn = ref.name
+        if ((dc == "Ljava/lang/String;" && mn == "valueOf") ||
+            (dc == "Ljava/lang/Object;" && (mn == "equals" || mn == "hashCode" || mn == "getClass")) ||
+            (dc == "Ljava/lang/CharSequence;" && (mn == "length" || mn == "charAt" || mn == "subSequence"))
+        ) {
+            return
+        }
+        val count = DexUtils.getArgCount(ins)
+        for (pos in 0 until count) {
+            val r = DexUtils.getArgReg(ins, pos) ?: continue
+            val sbKey = preSbKeyOfReg[r] ?: continue
+            if (sbKey in curSbContent) mutSbContent().remove(sbKey)
         }
     }
 
@@ -714,6 +758,7 @@ class ReflectionResolver(private val engine: InterproceduralTaintEngine) {
                     // Preserve reflective types across casts
                 }
                 op == Opcode.APUT_OBJECT && ins is ThreeRegisterInstruction -> {
+                    pre.sbKeyOfReg[ins.registerA]?.let { sbContent.remove(it) }
                     val arrKey = pre.arrKeyOfReg[ins.registerB]
                     val cIdx = intervals?.get(ins.registerC)?.constVal()
                     if (arrKey != null && cIdx != null && cIdx >= 0) {
@@ -737,6 +782,7 @@ class ReflectionResolver(private val engine: InterproceduralTaintEngine) {
                     }
                 }
                 op == Opcode.IPUT_OBJECT && ins is TwoRegisterInstruction && ins is ReferenceInstruction -> {
+                    pre.sbKeyOfReg[ins.registerA]?.let { sbContent.remove(it) }
                     val fRef = ins.reference as? FieldReference
                     if (fRef != null && !DexUtils.isFrameworkClass(fRef.definingClass)) {
                         val fKey = engine.canonicalFieldKey(fRef.definingClass, fRef.name)
@@ -747,6 +793,9 @@ class ReflectionResolver(private val engine: InterproceduralTaintEngine) {
                         pre.methodReg[v]?.let { fieldMethod[fKey] = it } ?: fieldMethod.remove(fKey)
                         pre.ctorReg[v]?.let { fieldCtor[fKey] = it } ?: fieldCtor.remove(fKey)
                     }
+                }
+                op == Opcode.SPUT_OBJECT && ins is OneRegisterInstruction -> {
+                    pre.sbKeyOfReg[ins.registerA]?.let { sbContent.remove(it) }
                 }
                 op == Opcode.IGET_OBJECT && ins is TwoRegisterInstruction && ins is ReferenceInstruction -> {
                     clearReg(ins.registerA)
@@ -805,7 +854,9 @@ class ReflectionResolver(private val engine: InterproceduralTaintEngine) {
                             resSbKey = stringOutcome.resSbKey
                             hasMoveResultOverride = true
                         }
-                    } else when {
+                    } else {
+                        invalidateEscapedStringBuilders(ins, ref, pre.sbKeyOfReg, sbContent) { sbContent }
+                        when {
                         // List<Class> add/get (e.g. cl.add(Activity2.class); cl.get(0))
                         dc in LIST_CLASSES && mn == "add" && ref.parameterTypes.size == 1 -> {
                             val lKey = DexUtils.getArgReg(ins, 0)?.let { pre.listKeyOfReg[it] }
@@ -965,6 +1016,7 @@ class ReflectionResolver(private val engine: InterproceduralTaintEngine) {
                                     argSlots = slots
                                 )
                             }
+                        }
                         }
                     }
                 }

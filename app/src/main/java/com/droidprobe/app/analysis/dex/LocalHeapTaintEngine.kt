@@ -4,11 +4,14 @@ import com.android.tools.smali.dexlib2.Opcode
 import com.android.tools.smali.dexlib2.dexbacked.DexBackedMethod
 import com.android.tools.smali.dexlib2.iface.MethodImplementation
 import com.android.tools.smali.dexlib2.iface.instruction.Instruction
+import com.android.tools.smali.dexlib2.iface.instruction.NarrowLiteralInstruction
+import com.android.tools.smali.dexlib2.iface.instruction.OffsetInstruction
 import com.android.tools.smali.dexlib2.iface.instruction.OneRegisterInstruction
 import com.android.tools.smali.dexlib2.iface.instruction.ReferenceInstruction
 import com.android.tools.smali.dexlib2.iface.instruction.ThreeRegisterInstruction
 import com.android.tools.smali.dexlib2.iface.instruction.TwoRegisterInstruction
 import com.android.tools.smali.dexlib2.iface.instruction.VariableRegisterInstruction
+import com.android.tools.smali.dexlib2.iface.instruction.WideLiteralInstruction
 import com.android.tools.smali.dexlib2.iface.reference.FieldReference
 import com.android.tools.smali.dexlib2.iface.reference.MethodReference
 import com.android.tools.smali.dexlib2.iface.reference.TypeReference
@@ -105,6 +108,39 @@ class LocalHeapTaintEngine(private val engine: InterproceduralTaintEngine) {
             KeyTaint(keys + other.keys, wildcard || other.wildcard)
     }
 
+    /** Canonical operand of a branch predicate: either a single reaching def-site or a literal constant. */
+    private data class SymOperand(
+        val isConst: Boolean,
+        val value: Long,
+        val reg: Int = -1,
+        val isWide: Boolean = false
+    )
+
+    private data class SymPredKey(
+        val lhs: SymOperand,
+        val rhs: SymOperand,
+        val isFloatOrDouble: Boolean
+    ) {
+        val fullMask: Int get() = if (isFloatOrDouble) 15 else 7
+
+        fun referencesReg(r: Int, wideWrite: Boolean): Boolean {
+            fun hits(op: SymOperand): Boolean {
+                if (op.isConst || op.reg < 0) return false
+                if (op.reg == r) return true
+                if (op.isWide && op.reg + 1 == r) return true
+                if (wideWrite && op.reg == r + 1) return true
+                return false
+            }
+            return hits(lhs) || hits(rhs)
+        }
+    }
+
+    private data class BranchGuardInfo(
+        val key: SymPredKey,
+        val takenMask: Int, // 4-bit mask: LT=1, EQ=2, GT=4, NAN=8
+        val fallMask: Int
+    )
+
     private class PtsKey(val map: Map<Int, Set<Int>>) {
         private val h: Int = map.hashCode()
         override fun hashCode(): Int = h
@@ -112,9 +148,21 @@ class LocalHeapTaintEngine(private val engine: InterproceduralTaintEngine) {
             this === other || (other is PtsKey && (map === other.map || (h == other.h && map == other.map)))
     }
 
+    private class PartitionKey(
+        val ptsKey: PtsKey,
+        val pathConds: Map<SymPredKey, Int>
+    ) {
+        private val h: Int = 31 * ptsKey.hashCode() + pathConds.hashCode()
+        override fun hashCode(): Int = h
+        override fun equals(other: Any?): Boolean =
+            this === other || (other is PartitionKey && h == other.h &&
+                ptsKey == other.ptsKey && pathConds == other.pathConds)
+    }
+
     private data class HeapState(
         val taintedRegs: Set<Int> = emptySet(),
         val ptsKey: PtsKey = EMPTY_PTS_KEY,
+        val pathConds: Map<SymPredKey, Int> = emptyMap(),
         val objTag: Map<Int, Int> = emptyMap(),
         val fieldTaint: Set<Pair<Int, String>> = emptySet(),
         val fieldPts: Map<Pair<Int, String>, Set<Int>> = emptyMap(),
@@ -126,12 +174,14 @@ class LocalHeapTaintEngine(private val engine: InterproceduralTaintEngine) {
         val mapTaint: Map<Int, KeyTaint> = emptyMap()
     ) {
         val pts: Map<Int, Set<Int>> get() = ptsKey.map
+        val partKey: PartitionKey by lazy(LazyThreadSafetyMode.NONE) { PartitionKey(ptsKey, pathConds) }
 
         fun join(other: HeapState): HeapState {
             if (this === other) return this
             val mTaint = joinSets(taintedRegs, other.taintedRegs)
             val mPtsMap = joinSetMaps(pts, other.pts)
             val mPtsKey = if (mPtsMap === pts) ptsKey else if (mPtsMap === other.pts) other.ptsKey else PtsKey(mPtsMap)
+            val mPathConds = joinPathConds(pathConds, other.pathConds)
             val mObjTag = joinObjTags(objTag, other.objTag)
             val mFieldTaint = joinSets(fieldTaint, other.fieldTaint)
             val mFieldPts = joinSetMaps(fieldPts, other.fieldPts)
@@ -143,6 +193,7 @@ class LocalHeapTaintEngine(private val engine: InterproceduralTaintEngine) {
             val mMap = joinKeyMaps(mapTaint, other.mapTaint)
             if (mTaint === taintedRegs &&
                 mPtsKey === ptsKey &&
+                mPathConds === pathConds &&
                 mObjTag === objTag &&
                 mFieldTaint === fieldTaint &&
                 mFieldPts === fieldPts &&
@@ -158,6 +209,7 @@ class LocalHeapTaintEngine(private val engine: InterproceduralTaintEngine) {
             return HeapState(
                 taintedRegs = mTaint,
                 ptsKey = mPtsKey,
+                pathConds = mPathConds,
                 objTag = mObjTag,
                 fieldTaint = mFieldTaint,
                 fieldPts = mFieldPts,
@@ -184,8 +236,8 @@ class LocalHeapTaintEngine(private val engine: InterproceduralTaintEngine) {
         var collapsed: Boolean = false
         var summary: HeapState? = null
         var summaryDirty: Boolean = false
-        val partitions: LinkedHashMap<PtsKey, HeapState> = LinkedHashMap()
-        val dirtyKeys: LinkedHashSet<PtsKey> = LinkedHashSet()
+        val partitions: LinkedHashMap<PartitionKey, HeapState> = LinkedHashMap()
+        val dirtyKeys: LinkedHashSet<PartitionKey> = LinkedHashSet()
 
         fun allStates(): Collection<HeapState> =
             if (collapsed) listOfNotNull(summary) else partitions.values
@@ -214,7 +266,7 @@ class LocalHeapTaintEngine(private val engine: InterproceduralTaintEngine) {
                 summaryDirty = true
                 return true
             }
-            val key = incoming.ptsKey
+            val key = incoming.partKey
             val existing = partitions[key]
             if (existing != null) {
                 val joined = existing.join(incoming)
@@ -267,12 +319,26 @@ class LocalHeapTaintEngine(private val engine: InterproceduralTaintEngine) {
             return HeapTaintResult(arrayOfNulls(n), emptyList())
         }
 
-        // Index mid-method taint seeds by instruction index (ignoring seeds on unreachable instructions)
+        // Index mid-method taint seeds by instruction index (ignoring seeds on unreachable instructions).
+        // When a non-entry seed `(idx, reg)` sits directly after a predecessor `idx - 1` that defines `reg`
+        // (e.g. `MOVE_RESULT*` / `IGET*` / `SGET*` / `CONST_STRING`), attach it as a post-definition seed
+        // on `idx - 1` so bypass edges into a CFG merge point at `idx` cannot falsely inherit the seed.
         val seedsByIdx = HashMap<Int, MutableSet<Int>>()
+        val postDefSeedsByIdx = HashMap<Int, MutableSet<Int>>()
+        val sliceSeedIndices = HashSet<Int>()
         var anyReachableSeed = false
         for ((idx, reg) in initialSeeds) {
             if (idx in 0 until n && feasibleFlow.reachable[idx]) {
-                seedsByIdx.getOrPut(idx) { linkedSetOf() }.add(reg)
+                val prev = idx - 1
+                if (idx > 0 && prev in cfg.predecessors[idx] && feasibleFlow.reachable[prev] &&
+                    DexUtils.overwritesRegister(instructions[prev], reg)
+                ) {
+                    postDefSeedsByIdx.getOrPut(prev) { linkedSetOf() }.add(reg)
+                    sliceSeedIndices.add(prev)
+                } else {
+                    seedsByIdx.getOrPut(idx) { linkedSetOf() }.add(reg)
+                    sliceSeedIndices.add(idx)
+                }
                 anyReachableSeed = true
             }
         }
@@ -288,8 +354,9 @@ class LocalHeapTaintEngine(private val engine: InterproceduralTaintEngine) {
 
         // Exact backward-∪-forward reachable slice from seeds: any instruction outside this slice
         // can neither establish pre-seed aliases nor receive taint from any seed.
-        val inScope = computeSeedSlice(n, succEdges, feasibleFlow.reachable, seedsByIdx.keys)
+        val inScope = computeSeedSlice(n, succEdges, feasibleFlow.reachable, sliceSeedIndices)
         val rpoRank = computeRpoRank(n, succEdges, inScope)
+        val branchGuards = computeCorrelatedBranchGuards(instructions, cfg, feasibleFlow, inScope)
 
         // Precompute local app NEW_INSTANCE allocation indices & non-this parameter bindings
         val localAllocIds = HashSet<Int>()
@@ -1978,7 +2045,14 @@ class LocalHeapTaintEngine(private val engine: InterproceduralTaintEngine) {
                             }
                         } else {
                             if (config.propagateConstructorsToInstance && mn == "<init>" &&
-                                (dc == "Landroid/graphics/PointF;" || dc == "Landroid/graphics/Point;")
+                                (dc == "Landroid/graphics/PointF;" || dc == "Landroid/graphics/Point;" ||
+                                    dc in APACHE_HTTP_ENTITY_OR_REQ_CLASSES)
+                            ) {
+                                val recv = DexUtils.getArgReg(ins, 0)
+                                if (recv != null && hasAnyRegIn(ins, pre.taintedRegs, 1)) addTaint(recv)
+                            }
+                            if (dc in APACHE_HTTP_MUTATOR_CLASSES &&
+                                (mn == "setEntity" || mn == "addHeader" || mn == "setHeader" || mn == "setURI")
                             ) {
                                 val recv = DexUtils.getArgReg(ins, 0)
                                 if (recv != null && hasAnyRegIn(ins, pre.taintedRegs, 1)) addTaint(recv)
@@ -2096,7 +2170,18 @@ class LocalHeapTaintEngine(private val engine: InterproceduralTaintEngine) {
                     }
                 }
 
-                val postState = if (postTaint == null && postPts == null && postObjTag == null &&
+                // Apply post-definition taint seeds at their exact defining instruction (never across bypassed merge edges)
+                postDefSeedsByIdx[idx]?.forEach { addTaint(it) }
+
+                // Invalidate any tracked path condition whose operand register is overwritten here
+                val postPathConds = if (pre.pathConds.isNotEmpty() && DexUtils.writesNewValue(op) && ins is OneRegisterInstruction) {
+                    killPathCondsForReg(pre.pathConds, ins.registerA, op.setsWideRegister())
+                } else {
+                    pre.pathConds
+                }
+
+                val postState = if (postTaint == null && postPts == null && postPathConds === pre.pathConds &&
+                    postObjTag == null &&
                     postFieldTaint == null && postFieldPts == null && postStaticTaint == null &&
                     postStaticPts == null && postArrayTaint == null && postArrayElemPts == null &&
                     postListTaint == null && postMapTaint == null
@@ -2106,6 +2191,7 @@ class LocalHeapTaintEngine(private val engine: InterproceduralTaintEngine) {
                     HeapState(
                         taintedRegs = postTaint ?: pre.taintedRegs,
                         ptsKey = if (postPts == null) pre.ptsKey else if (postPts!!.isEmpty()) EMPTY_PTS_KEY else PtsKey(postPts!!),
+                        pathConds = postPathConds,
                         objTag = postObjTag ?: pre.objTag,
                         fieldTaint = postFieldTaint ?: pre.fieldTaint,
                         fieldPts = postFieldPts ?: pre.fieldPts,
@@ -2133,10 +2219,13 @@ class LocalHeapTaintEngine(private val engine: InterproceduralTaintEngine) {
                                 if (thrownPts != null) m[exReg] = thrownPts else m.remove(exReg)
                                 if (m.isEmpty()) EMPTY_PTS_KEY else PtsKey(m)
                             }
-                            val catchState = if (catchTaint === postState.taintedRegs && catchPtsKey === postState.ptsKey) {
+                            val catchConds = if (postState.pathConds.isNotEmpty()) {
+                                killPathCondsForReg(postState.pathConds, exReg, false)
+                            } else postState.pathConds
+                            val catchState = if (catchTaint === postState.taintedRegs && catchPtsKey === postState.ptsKey && catchConds === postState.pathConds) {
                                 postState
                             } else {
-                                postState.copy(taintedRegs = catchTaint, ptsKey = catchPtsKey)
+                                postState.copy(taintedRegs = catchTaint, ptsKey = catchPtsKey, pathConds = catchConds)
                             }
                             for (afterMoveEx in succEdges[s]) {
                                 enqueue(afterMoveEx, catchState)
@@ -2157,12 +2246,18 @@ class LocalHeapTaintEngine(private val engine: InterproceduralTaintEngine) {
                 val normalSuccs = feasibleFlow.feasibleNormalSuccessors[idx]
                 if (resReg != null && idx + 2 < n && (idx + 1) in normalSuccs) {
                     val wantTaint = moveResultTaintOverride == true
-                    val afterResTaint = if (wantTaint == (resReg in postState.taintedRegs)) {
+                    val baseAfterResTaint = if (wantTaint == (resReg in postState.taintedRegs)) {
                         postState.taintedRegs
                     } else if (wantTaint) {
                         postState.taintedRegs + resReg
                     } else {
                         postState.taintedRegs - resReg
+                    }
+                    val skippedPostDefSeeds = postDefSeedsByIdx[idx + 1]
+                    val afterResTaint = if (skippedPostDefSeeds != null && !baseAfterResTaint.containsAll(skippedPostDefSeeds)) {
+                        baseAfterResTaint + skippedPostDefSeeds
+                    } else {
+                        baseAfterResTaint
                     }
                     val afterResPtsKey = if (postState.pts[resReg] == moveResultPtsOverride) {
                         postState.ptsKey
@@ -2171,10 +2266,14 @@ class LocalHeapTaintEngine(private val engine: InterproceduralTaintEngine) {
                         if (moveResultPtsOverride != null) m[resReg] = moveResultPtsOverride else m.remove(resReg)
                         if (m.isEmpty()) EMPTY_PTS_KEY else PtsKey(m)
                     }
-                    val afterResState = if (afterResTaint === postState.taintedRegs && afterResPtsKey === postState.ptsKey) {
+                    val afterResWide = instructions[idx + 1].opcode.setsWideRegister()
+                    val afterResConds = if (postState.pathConds.isNotEmpty()) {
+                        killPathCondsForReg(postState.pathConds, resReg, afterResWide)
+                    } else postState.pathConds
+                    val afterResState = if (afterResTaint === postState.taintedRegs && afterResPtsKey === postState.ptsKey && afterResConds === postState.pathConds) {
                         postState
                     } else {
-                        postState.copy(taintedRegs = afterResTaint, ptsKey = afterResPtsKey)
+                        postState.copy(taintedRegs = afterResTaint, ptsKey = afterResPtsKey, pathConds = afterResConds)
                     }
                     for (afterMove in succEdges[idx + 1]) {
                         enqueue(afterMove, afterResState)
@@ -2183,9 +2282,40 @@ class LocalHeapTaintEngine(private val engine: InterproceduralTaintEngine) {
                         if (s != idx + 1) enqueue(s, pre)
                     }
                 } else {
-                    for (s in succEdges[idx]) {
-                        val isNormal = s in normalSuccs
-                        enqueue(s, if (isNormal) postState else pre)
+                    val guard = branchGuards?.get(idx)
+                    if (guard != null && ins is OffsetInstruction) {
+                        val takenTarget = cfg.instructionIndex(cfg.instructionAddress(idx) + ins.codeOffset)
+                        val fallTarget = idx + 1
+                        val existingMask = postState.pathConds[guard.key] ?: guard.key.fullMask
+                        for (s in succEdges[idx]) {
+                            val isNormal = s in normalSuccs
+                            if (!isNormal) {
+                                enqueue(s, pre)
+                                continue
+                            }
+                            val edgeMask = when {
+                                s == takenTarget && s != fallTarget -> guard.takenMask
+                                s == fallTarget && s != takenTarget -> guard.fallMask
+                                else -> guard.key.fullMask
+                            }
+                            val refined = existingMask and edgeMask
+                            if (refined == 0) continue // Provably infeasible path for this trace partition
+                            val edgeState = if (refined == existingMask && guard.key in postState.pathConds) {
+                                postState
+                            } else if (refined == guard.key.fullMask) {
+                                postState
+                            } else {
+                                val nextConds = HashMap(postState.pathConds)
+                                nextConds[guard.key] = refined
+                                postState.copy(pathConds = nextConds)
+                            }
+                            enqueue(s, edgeState)
+                        }
+                    } else {
+                        for (s in succEdges[idx]) {
+                            val isNormal = s in normalSuccs
+                            enqueue(s, if (isNormal) postState else pre)
+                        }
                     }
                 }
             }
@@ -2483,6 +2613,232 @@ class LocalHeapTaintEngine(private val engine: InterproceduralTaintEngine) {
                 out[k] = if (av == null) bv else av.join(bv)
             }
             return out
+        }
+
+        private val APACHE_HTTP_ENTITY_OR_REQ_CLASSES = setOf(
+            "Lorg/apache/http/entity/StringEntity;",
+            "Lorg/apache/http/entity/ByteArrayEntity;",
+            "Lorg/apache/http/entity/InputStreamEntity;",
+            "Lorg/apache/http/entity/BasicHttpEntity;",
+            "Lorg/apache/http/client/entity/UrlEncodedFormEntity;",
+            "Lorg/apache/http/message/BasicNameValuePair;",
+            "Lorg/apache/http/client/methods/HttpGet;",
+            "Lorg/apache/http/client/methods/HttpPost;",
+            "Lorg/apache/http/client/methods/HttpPut;",
+            "Lorg/apache/http/client/methods/HttpDelete;"
+        )
+
+        private val APACHE_HTTP_MUTATOR_CLASSES = setOf(
+            "Lorg/apache/http/client/methods/HttpPost;",
+            "Lorg/apache/http/client/methods/HttpPut;",
+            "Lorg/apache/http/client/methods/HttpEntityEnclosingRequestBase;",
+            "Lorg/apache/http/client/methods/HttpRequestBase;",
+            "Lorg/apache/http/client/methods/HttpUriRequest;",
+            "Lorg/apache/http/HttpEntityEnclosingRequest;",
+            "Lorg/apache/http/HttpMessage;",
+            "Lorg/apache/http/message/AbstractHttpMessage;"
+        )
+
+        private fun joinPathConds(
+            a: Map<SymPredKey, Int>,
+            b: Map<SymPredKey, Int>
+        ): Map<SymPredKey, Int> {
+            if (a === b) return a
+            if (a.isEmpty() || b.isEmpty()) return emptyMap()
+            var out: MutableMap<SymPredKey, Int>? = null
+            var keptAllFromA = true
+            for ((k, av) in a) {
+                val bv = b[k]
+                if (bv == null) {
+                    keptAllFromA = false
+                    continue
+                }
+                val merged = av or bv
+                if (merged == k.fullMask) {
+                    keptAllFromA = false
+                    continue
+                }
+                if (merged != av) keptAllFromA = false
+                if (out == null) out = HashMap()
+                out[k] = merged
+            }
+            if (keptAllFromA && out != null && out.size == a.size) return a
+            return out ?: emptyMap()
+        }
+
+        private fun killPathCondsForReg(
+            conds: Map<SymPredKey, Int>,
+            reg: Int,
+            wideWrite: Boolean
+        ): Map<SymPredKey, Int> {
+            var anyHit = false
+            for (k in conds.keys) {
+                if (k.referencesReg(reg, wideWrite)) {
+                    anyHit = true
+                    break
+                }
+            }
+            if (!anyHit) return conds
+            val out = HashMap<SymPredKey, Int>(conds.size)
+            for ((k, v) in conds) {
+                if (!k.referencesReg(reg, wideWrite)) out[k] = v
+            }
+            return if (out.isEmpty()) emptyMap() else out
+        }
+
+        /**
+         * Identify correlated conditional branches in [inScope] that test the same canonical
+         * symbolic comparison (including IEEE-754 `cmpl`/`cmpg` float/double and `cmp-long`).
+         * Returns `null` in O(n) whenever no predicate is tested at >= 2 conditional branches.
+         */
+        private fun computeCorrelatedBranchGuards(
+            instructions: List<Instruction>,
+            cfg: MethodCFG,
+            feasibleFlow: MethodCFG.FeasibleFlowResult,
+            inScope: BooleanArray
+        ): Array<BranchGuardInfo?>? {
+            val n = instructions.size
+            val condIndices = ArrayList<Int>()
+            for (i in 0 until n) {
+                if (!inScope[i]) continue
+                when (instructions[i].opcode) {
+                    Opcode.IF_EQZ, Opcode.IF_NEZ, Opcode.IF_LTZ, Opcode.IF_GEZ, Opcode.IF_GTZ, Opcode.IF_LEZ,
+                    Opcode.IF_EQ, Opcode.IF_NE, Opcode.IF_LT, Opcode.IF_GE, Opcode.IF_GT, Opcode.IF_LE -> condIndices.add(i)
+                    else -> {}
+                }
+            }
+            if (condIndices.size < 2) return null
+
+            fun resolveOperand(atIdx: Int, startReg: Int, isWide: Boolean): SymOperand? {
+                if (!isWide) {
+                    feasibleFlow.intervals.getOrNull(atIdx)?.get(startReg)?.constVal()?.let { c ->
+                        return SymOperand(isConst = true, value = c.toLong())
+                    }
+                }
+                var curIdx = atIdx
+                var curReg = startReg
+                var hops = 0
+                while (hops < 4) {
+                    hops++
+                    val defs = cfg.findReachingDefs(curIdx, curReg)
+                    if (defs.isEmpty()) {
+                        return SymOperand(isConst = false, value = -(curReg + 1).toLong(), reg = startReg, isWide = isWide)
+                    }
+                    if (defs.size != 1) return null
+                    val d = defs.first()
+                    val dIns = instructions[d]
+                    val dOp = dIns.opcode
+                    when {
+                        dIns is WideLiteralInstruction -> return SymOperand(isConst = true, value = dIns.wideLiteral)
+                        dIns is NarrowLiteralInstruction && (dOp == Opcode.CONST_4 || dOp == Opcode.CONST_16 ||
+                            dOp == Opcode.CONST || dOp == Opcode.CONST_HIGH16) ->
+                            return SymOperand(isConst = true, value = dIns.narrowLiteral.toLong())
+                        (DexUtils.isMoveObject(dOp) || DexUtils.isMoveInt(dOp) || isMoveWide(dOp)) &&
+                            dIns is TwoRegisterInstruction -> {
+                            curIdx = d
+                            curReg = dIns.registerB
+                        }
+                        else -> return SymOperand(isConst = false, value = d.toLong(), reg = startReg, isWide = isWide)
+                    }
+                }
+                return null
+            }
+
+            // 4-bit IEEE-754 masks: LT=1, EQ=2, GT=4, NAN=8
+            fun masksForBranch(op: Opcode, cmpOp: Opcode?): Pair<Int, Int>? {
+                val isCmpg = cmpOp == Opcode.CMPG_FLOAT || cmpOp == Opcode.CMPG_DOUBLE
+                val isCmpl = cmpOp == Opcode.CMPL_FLOAT || cmpOp == Opcode.CMPL_DOUBLE
+                val full = if (isCmpg || isCmpl) 15 else 7
+                val taken = when (op) {
+                    Opcode.IF_EQZ, Opcode.IF_EQ -> 2 // EQ
+                    Opcode.IF_NEZ, Opcode.IF_NE -> full and 2.inv()
+                    Opcode.IF_LTZ, Opcode.IF_LT -> if (isCmpl) 1 or 8 else 1 // LT (| NAN for cmpl)
+                    Opcode.IF_GEZ, Opcode.IF_GE -> if (isCmpg) 2 or 4 or 8 else 2 or 4 // EQ|GT (| NAN for cmpg)
+                    Opcode.IF_GTZ, Opcode.IF_GT -> if (isCmpg) 4 or 8 else 4 // GT (| NAN for cmpg)
+                    Opcode.IF_LEZ, Opcode.IF_LE -> if (isCmpl) 1 or 2 or 8 else 1 or 2 // LT|EQ (| NAN for cmpl)
+                    else -> return null
+                }
+                return taken to (full and taken.inv())
+            }
+
+            fun swapLtGt(mask: Int): Int {
+                val lt = (mask and 1) != 0
+                val gt = (mask and 4) != 0
+                var out = mask and (1 or 4).inv()
+                if (lt) out = out or 4
+                if (gt) out = out or 1
+                return out
+            }
+
+            val rawGuards = ArrayList<Pair<Int, BranchGuardInfo>>(condIndices.size)
+            val counts = HashMap<SymPredKey, Int>()
+            for (idx in condIndices) {
+                val ins = instructions[idx]
+                val op = ins.opcode
+                val isZeroBranch = op == Opcode.IF_EQZ || op == Opcode.IF_NEZ ||
+                    op == Opcode.IF_LTZ || op == Opcode.IF_GEZ || op == Opcode.IF_GTZ || op == Opcode.IF_LEZ
+
+                var lhs: SymOperand? = null
+                var rhs: SymOperand? = null
+                var cmpOp: Opcode? = null
+
+                if (isZeroBranch && ins is OneRegisterInstruction) {
+                    val defs = cfg.findReachingDefs(idx, ins.registerA)
+                    val singleDef = if (defs.size == 1) defs.first() else -1
+                    val defIns = if (singleDef >= 0) instructions[singleDef] else null
+                    val defOp = defIns?.opcode
+                    if (defIns is ThreeRegisterInstruction && (defOp == Opcode.CMP_LONG ||
+                            defOp == Opcode.CMPL_FLOAT || defOp == Opcode.CMPG_FLOAT ||
+                            defOp == Opcode.CMPL_DOUBLE || defOp == Opcode.CMPG_DOUBLE)
+                    ) {
+                        val isWide = defOp == Opcode.CMP_LONG || defOp == Opcode.CMPL_DOUBLE || defOp == Opcode.CMPG_DOUBLE
+                        lhs = resolveOperand(singleDef, defIns.registerB, isWide)
+                        rhs = resolveOperand(singleDef, defIns.registerC, isWide)
+                        cmpOp = defOp
+                    } else {
+                        lhs = resolveOperand(idx, ins.registerA, isWide = false)
+                        rhs = SymOperand(isConst = true, value = 0L)
+                    }
+                } else if (!isZeroBranch && ins is TwoRegisterInstruction) {
+                    lhs = resolveOperand(idx, ins.registerA, isWide = false)
+                    rhs = resolveOperand(idx, ins.registerB, isWide = false)
+                }
+
+                if (lhs == null || rhs == null || (lhs.isConst && rhs.isConst)) continue
+                val (rawTaken, rawFall) = masksForBranch(op, cmpOp) ?: continue
+                val isFloatOrDouble = cmpOp == Opcode.CMPL_FLOAT || cmpOp == Opcode.CMPG_FLOAT ||
+                    cmpOp == Opcode.CMPL_DOUBLE || cmpOp == Opcode.CMPG_DOUBLE
+
+                // Normalize operand order so `const op var` matches `var op const`
+                val swap = lhs.isConst && !rhs.isConst
+                val key = if (swap) {
+                    SymPredKey(rhs, lhs, isFloatOrDouble)
+                } else {
+                    SymPredKey(lhs, rhs, isFloatOrDouble)
+                }
+                val takenMask = if (swap) swapLtGt(rawTaken) else rawTaken
+                val fallMask = if (swap) swapLtGt(rawFall) else rawFall
+
+                rawGuards.add(idx to BranchGuardInfo(key, takenMask, fallMask))
+                counts[key] = (counts[key] ?: 0) + 1
+            }
+
+            var anyCorrelated = false
+            for (c in counts.values) {
+                if (c >= 2) {
+                    anyCorrelated = true
+                    break
+                }
+            }
+            if (!anyCorrelated) return null
+
+            val result = arrayOfNulls<BranchGuardInfo>(n)
+            for ((idx, g) in rawGuards) {
+                if ((counts[g.key] ?: 0) >= 2) {
+                    result[idx] = g
+                }
+            }
+            return result
         }
     }
 }

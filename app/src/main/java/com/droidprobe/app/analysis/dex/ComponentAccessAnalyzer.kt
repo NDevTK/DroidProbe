@@ -125,7 +125,9 @@ class ComponentAccessAnalyzer(
         for ((methodName, method) in startOverrides) {
             if (isStubMethod(method)) continue
             hasStart = true
-            val guard = inspectCallGraphForGuard(listOf(method), manifest)
+            // Service.onStartCommand / onHandleIntent run outside a synchronous Binder IPC transaction,
+            // so Binder.getCallingPid()/Uid() and *CallingOrSelfPermission() check self, never the caller.
+            val guard = inspectCallGraphForGuard(listOf(method), manifest, allowBinderCallingChecks = false)
             if (!guard.isGuarded) {
                 allStartGuarded = false
                 unguarded.add(methodName)
@@ -178,7 +180,8 @@ class ComponentAccessAnalyzer(
             roots = listOf(onReceive),
             manifest = manifest,
             maxDepth = 2,
-            rootAllowedIndices = scopedIndices
+            rootAllowedIndices = scopedIndices,
+            allowBinderCallingChecks = false
         )
 
         var readsPayload = false
@@ -256,11 +259,12 @@ class ComponentAccessAnalyzer(
         roots: List<DexBackedMethod>,
         manifest: ManifestAnalysis,
         maxDepth: Int = 4,
-        rootAllowedIndices: Set<Int>? = null
+        rootAllowedIndices: Set<Int>? = null,
+        allowBinderCallingChecks: Boolean = true
     ): RuntimeGuardResult {
         val useCache = roots.size == 1 && rootAllowedIndices == null
         val rootCacheKey = if (useCache) {
-            "${DexUtils.methodSignatureKey(roots[0].definingClass, roots[0].name, roots[0].parameterTypes)}|$maxDepth"
+            "${DexUtils.methodSignatureKey(roots[0].definingClass, roots[0].name, roots[0].parameterTypes)}|$maxDepth|$allowBinderCallingChecks"
         } else null
         if (rootCacheKey != null) {
             methodGuardCache[rootCacheKey]?.let { return it }
@@ -301,7 +305,7 @@ class ComponentAccessAnalyzer(
                         val dc = ref.definingClass
                         val mn = ref.name
 
-                        if (isDirectCallerPermissionCheck(dc, mn)) {
+                        if (allowBinderCallingChecks && isDirectCallerPermissionCheck(dc, mn)) {
                             val permName = extractPermissionArg(idx, instr, ref, ctx)
                             if (permName != null) {
                                 checkedPerms.add(permName)
@@ -323,7 +327,7 @@ class ComponentAccessAnalyzer(
                             }
                         }
 
-                        if (isCallerIdentitySource(dc, mn)) {
+                        if (isCallerIdentitySource(dc, mn, allowBinderCallingChecks)) {
                             hasCallerIdentitySource = true
                         }
 
@@ -599,14 +603,23 @@ class ComponentAccessAnalyzer(
             (methodName == "checkPermission" || methodName == "enforcePermission")) ||
             (definingClass == "Landroid/content/pm/PackageManager;" && methodName == "checkPermission")
 
-    private fun isCallerIdentitySource(definingClass: String, methodName: String): Boolean =
-        (definingClass == "Landroid/os/Binder;" &&
+    private fun isCallerIdentitySource(
+        definingClass: String,
+        methodName: String,
+        allowBinderCallingChecks: Boolean = true
+    ): Boolean {
+        if (DexUtils.isSubclassOf(definingClass, "Landroid/content/BroadcastReceiver;", classHierarchy) &&
+            (methodName == "getSentFromUid" || methodName == "getSentFromPackage")
+        ) {
+            return true
+        }
+        if (!allowBinderCallingChecks) return false
+        return (definingClass == "Landroid/os/Binder;" &&
             (methodName == "getCallingUid" || methodName == "getCallingUidOrThrow" || methodName == "getCallingPid")) ||
             (DexUtils.isSubclassOf(definingClass, "Landroid/content/ContentProvider;", classHierarchy) &&
                 (methodName == "getCallingPackage" || methodName == "getCallingPackageUnchecked" || methodName == "getCallingAttributionSource")) ||
-            (DexUtils.isSubclassOf(definingClass, "Landroid/content/BroadcastReceiver;", classHierarchy) &&
-                (methodName == "getSentFromUid" || methodName == "getSentFromPackage")) ||
             (methodName == "getCallingUid" || methodName == "getCallingUidOrThrow")
+    }
 
     private fun isCallerVerificationApi(definingClass: String, methodName: String): Boolean =
         (definingClass == "Landroid/content/pm/PackageManager;" &&

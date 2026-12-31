@@ -5,8 +5,10 @@ import com.android.tools.smali.dexlib2.dexbacked.DexBackedClassDef
 import com.android.tools.smali.dexlib2.dexbacked.DexBackedMethod
 import com.android.tools.smali.dexlib2.iface.MethodImplementation
 import com.android.tools.smali.dexlib2.iface.instruction.Instruction
+import com.android.tools.smali.dexlib2.iface.instruction.OneRegisterInstruction
 import com.android.tools.smali.dexlib2.iface.instruction.ReferenceInstruction
 import com.android.tools.smali.dexlib2.iface.reference.MethodReference
+import com.android.tools.smali.dexlib2.iface.reference.StringReference
 import com.android.tools.smali.dexlib2.iface.reference.TypeReference
 import com.droidprobe.app.analysis.dex.InterproceduralTaintEngine.TaintConfig
 import com.droidprobe.app.data.model.OutgoingIntentInfo
@@ -102,56 +104,78 @@ class SecurityPatternDetector(
         var hasSslProceed = false
         var hasLaunchCall = false
         var hasReflection = false
+        var hasParseUri = false
+        var hasExtStorageWebViewSource = false
 
         for (instr in instructions) {
-            val ref = (instr as? ReferenceInstruction)?.reference as? MethodReference ?: continue
-            val dc = ref.definingClass
-            val mn = ref.name
-            if (dc == "Landroid/webkit/WebSettings;" &&
-                (mn == "setJavaScriptEnabled" || mn in FILE_ACCESS_METHODS || mn in UNIVERSAL_FILE_ACCESS_METHODS)
-            ) {
-                hasWebSettings = true
-            }
-            if (mn in WEBVIEW_LOAD_METHODS && DexUtils.isSubclassOf(dc, DexUtils.WEBVIEW_CLASS, classHierarchy)) {
-                hasWebViewLoad = true
-            }
-            if (dc == "Landroid/content/Intent;" && mn in INTENT_DATA_SOURCES) {
-                hasIntentReadSource = true
-            }
-            if (dc == "Landroid/net/Uri;" && mn in URI_INCOMING_DATA_SOURCES) {
-                hasUriReadSource = true
-            }
-            if (isDirectIntentParcelableSource(dc, mn)) {
-                hasParcelableSource = true
-            }
-            if (dc == "Landroid/content/Intent;" && mn == "getExtras") {
-                hasGetExtras = true
-            }
-            if (isBundleParcelableSource(dc, mn)) {
-                hasBundleParcelable = true
-            }
-            if (isProvider && dc == "Landroid/net/Uri;" && mn in URI_PATH_SOURCES) {
-                hasPathSource = true
-            }
-            if (dc == "Landroid/app/PendingIntent;" && mn in PENDING_INTENT_FACTORY_METHODS) {
-                hasPendingIntent = true
-            }
-            if (dc == "Landroid/webkit/SslErrorHandler;" && mn == "proceed") {
-                hasSslProceed = true
-            }
-            if (mn in LAUNCH_METHODS) {
-                hasLaunchCall = true
-            }
-            if (dc == "Ljava/lang/reflect/Method;" && mn == "invoke") {
-                hasReflection = true
+            if (instr !is ReferenceInstruction) continue
+            when (val rawRef = instr.reference) {
+                is StringReference -> {
+                    if ((instr.opcode == Opcode.CONST_STRING || instr.opcode == Opcode.CONST_STRING_JUMBO) &&
+                        (InterproceduralTaintEngine.isExternalStoragePathLiteral(rawRef.string) ||
+                            isExternalStorageFileUrl(rawRef.string))
+                    ) {
+                        hasExtStorageWebViewSource = true
+                    }
+                }
+                is MethodReference -> {
+                    val dc = rawRef.definingClass
+                    val mn = rawRef.name
+                    if (dc == "Landroid/webkit/WebSettings;" &&
+                        (mn == "setJavaScriptEnabled" || mn in FILE_ACCESS_METHODS || mn in UNIVERSAL_FILE_ACCESS_METHODS)
+                    ) {
+                        hasWebSettings = true
+                    }
+                    if (mn in WEBVIEW_LOAD_METHODS && DexUtils.isSubclassOf(dc, DexUtils.WEBVIEW_CLASS, classHierarchy)) {
+                        hasWebViewLoad = true
+                    }
+                    if (dc == "Landroid/content/Intent;" && mn in INTENT_DATA_SOURCES) {
+                        hasIntentReadSource = true
+                    }
+                    if (dc == "Landroid/content/Intent;" && mn == "parseUri") {
+                        hasParseUri = true
+                    }
+                    if (dc == "Landroid/net/Uri;" && mn in URI_INCOMING_DATA_SOURCES) {
+                        hasUriReadSource = true
+                    }
+                    if (InterproceduralTaintEngine.isExternalStorageApi(dc, mn)) {
+                        hasExtStorageWebViewSource = true
+                    }
+                    if (isDirectIntentParcelableSource(dc, mn)) {
+                        hasParcelableSource = true
+                    }
+                    if (dc == "Landroid/content/Intent;" && mn == "getExtras") {
+                        hasGetExtras = true
+                    }
+                    if (isBundleParcelableSource(dc, mn)) {
+                        hasBundleParcelable = true
+                    }
+                    if (isProvider && dc == "Landroid/net/Uri;" && mn in URI_PATH_SOURCES) {
+                        hasPathSource = true
+                    }
+                    if (dc == "Landroid/app/PendingIntent;" && mn in PENDING_INTENT_FACTORY_METHODS) {
+                        hasPendingIntent = true
+                    }
+                    if (dc == "Landroid/webkit/SslErrorHandler;" && mn == "proceed") {
+                        hasSslProceed = true
+                    }
+                    if (mn in LAUNCH_METHODS) {
+                        hasLaunchCall = true
+                    }
+                    if (dc == "Ljava/lang/reflect/Method;" && mn == "invoke") {
+                        hasReflection = true
+                    }
+                }
             }
         }
 
         val checkWebViewTaint = hasWebViewLoad && (hasIntentReadSource || hasGetExtras)
+        val checkWebViewExtStorage = hasWebViewLoad && hasExtStorageWebViewSource
+        val checkUnsafeParseUri = hasParseUri && (hasLaunchCall || hasReflection)
         val checkIntentRedirect = (hasParcelableSource || (hasGetExtras && hasBundleParcelable)) &&
             (hasLaunchCall || hasReflection)
-        if (!hasWebSettings && !checkWebViewTaint && !checkIntentRedirect &&
-            !hasPathSource && !hasPendingIntent && !hasSslProceed && !hasLaunchCall
+        if (!hasWebSettings && !checkWebViewTaint && !checkWebViewExtStorage && !checkUnsafeParseUri &&
+            !checkIntentRedirect && !hasPathSource && !hasPendingIntent && !hasSslProceed && !hasLaunchCall
         ) {
             return
         }
@@ -229,7 +253,7 @@ class SecurityPatternDetector(
             )
         }
 
-        // 2. WebView URL injection heap taint (incoming Intent data/extras -> WebView.load*)
+        // 2. WebView URL injection & external-storage load heap taint
         if (checkWebViewTaint) {
             detectWebViewUrlInjection(
                 classType = classType,
@@ -242,6 +266,33 @@ class SecurityPatternDetector(
                 resolvedStrings = resolvedStrings,
                 reflectionInfo = reflectionInfo,
                 intentExtrasBundleRegs = if (hasGetExtras) intentExtrasBundleRegs else null
+            )
+        }
+        if (checkWebViewExtStorage) {
+            detectWebViewExternalStorageLoad(
+                classType = classType,
+                methodName = methodName,
+                method = method,
+                impl = impl,
+                instructions = instructions,
+                cfg = cfg,
+                feasibleFlow = feasibleFlow,
+                resolvedStrings = resolvedStrings,
+                reflectionInfo = reflectionInfo
+            )
+        }
+        if (checkUnsafeParseUri) {
+            detectUnsafeIntentUriScheme(
+                classType = classType,
+                methodName = methodName,
+                method = method,
+                impl = impl,
+                instructions = instructions,
+                cfg = cfg,
+                feasibleFlow = feasibleFlow,
+                resolvedStrings = resolvedStrings,
+                reflectionInfo = reflectionInfo,
+                resolveIntAt = ::resolveIntAt
             )
         }
 
@@ -798,6 +849,267 @@ class SecurityPatternDetector(
                 )
             }
         }
+    }
+
+    /**
+     * Detects unsafe `Intent.parseUri(url, ...)` -> `startActivity*`/`startService*`/`sendBroadcast*`
+     * flows in `WebViewClient` callbacks or from incoming `Intent`/`Uri`/`WebResourceRequest` data
+     * where the parsed `Intent` is neither destination-pinned (`setPackage`/`setClass`/`setClassName`),
+     * nor stripped via Android's browsable recipe (`setComponent(null)` + `addCategory(CATEGORY_BROWSABLE)`),
+     * nor validated on `getPackage()`/`getComponent()` before launch.
+     */
+    private fun detectUnsafeIntentUriScheme(
+        classType: String,
+        methodName: String,
+        method: DexBackedMethod?,
+        impl: MethodImplementation?,
+        instructions: List<Instruction>,
+        cfg: MethodCFG,
+        feasibleFlow: MethodCFG.FeasibleFlowResult,
+        resolvedStrings: Array<Map<Int, String>?>,
+        reflectionInfo: ReflectionResolver.MethodReflectionInfo?,
+        resolveIntAt: (Int, Int) -> Int?
+    ) {
+        val isWebViewClientMethod = methodName == "shouldOverrideUrlLoading" ||
+            DexUtils.isSubclassOf(classType, "Landroid/webkit/WebViewClient;", classHierarchy)
+
+        // When outside WebViewClient, require parseUri's URI argument to be tainted by incoming Intent/Uri/WebResourceRequest
+        val untrustedUriRegs: Array<Set<Int>?>? = if (isWebViewClientMethod) null else {
+            val uriSeeds = mutableListOf<Pair<Int, Int>>()
+            for ((i, ins) in instructions.withIndex()) {
+                if (!feasibleFlow.reachable[i]) continue
+                val ref = (ins as? ReferenceInstruction)?.reference as? MethodReference ?: continue
+                val dc = ref.definingClass
+                val mn = ref.name
+                val isSrc = (dc == "Landroid/content/Intent;" && mn in INTENT_DATA_SOURCES) ||
+                    (dc == "Landroid/net/Uri;" && mn in URI_INCOMING_DATA_SOURCES) ||
+                    (dc == "Landroid/webkit/WebResourceRequest;" && mn == "getUrl")
+                if (isSrc) {
+                    val res = DexUtils.getMoveResultRegister(instructions, i) ?: continue
+                    if (i + 2 < instructions.size) uriSeeds.add((i + 2) to res)
+                }
+            }
+            if (uriSeeds.isEmpty()) return
+            taintEngine.heapEngine.propagate(
+                method = method,
+                impl = impl,
+                instructions = instructions,
+                cfg = cfg,
+                cfgStrings = resolvedStrings,
+                feasibleFlow = feasibleFlow,
+                initialSeeds = uriSeeds,
+                config = TaintConfig(propagateFilesAndUris = true),
+                reflectionInfo = reflectionInfo
+            ).taintedRegsAt
+        }
+
+        for ((i, ins) in instructions.withIndex()) {
+            if (!feasibleFlow.reachable[i]) continue
+            val ref = (ins as? ReferenceInstruction)?.reference as? MethodReference ?: continue
+            if (ref.definingClass != "Landroid/content/Intent;" || ref.name != "parseUri") continue
+            val uriReg = DexUtils.getArgReg(ins, 0) ?: continue
+            if (resolvedStrings.getOrNull(i)?.get(uriReg) != null) continue
+            if (untrustedUriRegs != null && untrustedUriRegs[i]?.contains(uriReg) != true) continue
+
+            val resultReg = DexUtils.getMoveResultRegister(instructions, i) ?: continue
+            val startIdx = i + 2
+            if (startIdx >= instructions.size || !feasibleFlow.reachable[startIdx]) continue
+
+            var launchSink: String? = null
+            var hasExplicitPin = false
+            var strippedComponentNull = false
+            var addedBrowsable = false
+            var hasPackageOrComponentCheck = false
+            var hasResolveActivityCheck = false
+
+            val heapRes = taintEngine.heapEngine.propagate(
+                method = method,
+                impl = impl,
+                instructions = instructions,
+                cfg = cfg,
+                cfgStrings = resolvedStrings,
+                feasibleFlow = feasibleFlow,
+                initialSeeds = listOf(startIdx to resultReg),
+                config = TaintConfig(
+                    propagateStringsAndBuilders = false,
+                    propagateNumericToString = false,
+                    propagateJsonSerialization = false,
+                    killOnCheckCastNotIn = INTENT_COMPATIBLE_TYPES,
+                    onInstruction = { idx, cIns, pre, _, _ ->
+                        val cRef = (cIns as? ReferenceInstruction)?.reference as? MethodReference
+                            ?: return@TaintConfig false
+                        val dc = cRef.definingClass
+                        val mn = cRef.name
+
+                        if (dc == "Landroid/content/Intent;" && DexUtils.getArgReg(cIns, 0)?.let { it in pre } == true) {
+                            when (mn) {
+                                "setPackage", "setClass", "setClassName" -> hasExplicitPin = true
+                                "setComponent" -> {
+                                    val compReg = DexUtils.getArgReg(cIns, 1)
+                                    val isNull = compReg != null && resolveIntAt(idx, compReg) == 0
+                                    if (isNull) strippedComponentNull = true else hasExplicitPin = true
+                                }
+                                "addCategory" -> {
+                                    val cat = DexUtils.getArgReg(cIns, 1)?.let { resolvedStrings.getOrNull(idx)?.get(it) }
+                                    if (cat == "android.intent.category.BROWSABLE") addedBrowsable = true
+                                }
+                                "getPackage", "getComponent" -> hasPackageOrComponentCheck = true
+                            }
+                        } else if (dc == "Landroid/content/pm/PackageManager;" &&
+                            (mn == "resolveActivity" || mn == "queryIntentActivities") &&
+                            DexUtils.getArgReg(cIns, 1)?.let { it in pre } == true
+                        ) {
+                            hasResolveActivityCheck = true
+                        }
+
+                        if (mn in LAUNCH_METHODS) {
+                            val isStatic = cIns.opcode == Opcode.INVOKE_STATIC || cIns.opcode == Opcode.INVOKE_STATIC_RANGE
+                            for ((pIdx, pType) in cRef.parameterTypes.withIndex()) {
+                                val pt = pType.toString()
+                                if (pt == "Landroid/content/Intent;" || pt == "[Landroid/content/Intent;") {
+                                    val wordPos = DexUtils.paramIndexToWordPos(cRef.parameterTypes, isStatic, pIdx)
+                                    val argReg = DexUtils.getArgReg(cIns, wordPos)
+                                    if (argReg != null && argReg in pre) {
+                                        launchSink = mn
+                                        break
+                                    }
+                                }
+                            }
+                        }
+                        false
+                    }
+                ),
+                reflectionInfo = reflectionInfo
+            )
+
+            if (launchSink == null && reflectionInfo != null && heapRes.taintedReflectedArgs.isNotEmpty()) {
+                for ((rIdx, taintedArgs) in heapRes.taintedReflectedArgs) {
+                    val rSite = reflectionInfo.invokeSites[rIdx] ?: continue
+                    if (rSite.methodName in LAUNCH_METHODS && taintedArgs.isNotEmpty()) {
+                        launchSink = rSite.methodName
+                        break
+                    }
+                }
+            }
+
+            val isSanitized = hasExplicitPin ||
+                (strippedComponentNull && addedBrowsable) ||
+                hasPackageOrComponentCheck ||
+                hasResolveActivityCheck
+            if (launchSink != null && !isSanitized) {
+                results.add(
+                    DetectedPattern(
+                        category = "UNSAFE_INTENT_URI_SCHEME",
+                        detail = "Intent.parseUri() flows into $launchSink() without component stripping/BROWSABLE or package validation",
+                        sourceClass = classType,
+                        sourceMethod = methodName
+                    )
+                )
+            }
+        }
+    }
+
+    /**
+     * Detects `WebView.loadUrl()` loading a `file://` URL from world-writable external storage
+     * (either via a literal `file:///sdcard/...` / `file:///storage/emulated/...` URL or via
+     * CFG heap taint from `Environment.getExternalStorageDirectory()` / `getExternalFilesDir()`).
+     */
+    private fun detectWebViewExternalStorageLoad(
+        classType: String,
+        methodName: String,
+        method: DexBackedMethod?,
+        impl: MethodImplementation?,
+        instructions: List<Instruction>,
+        cfg: MethodCFG,
+        feasibleFlow: MethodCFG.FeasibleFlowResult,
+        resolvedStrings: Array<Map<Int, String>?>,
+        reflectionInfo: ReflectionResolver.MethodReflectionInfo?
+    ) {
+        // 1. Direct literal check at reachable WebView.loadUrl(url)
+        var reported = false
+        for ((i, ins) in instructions.withIndex()) {
+            if (!feasibleFlow.reachable[i]) continue
+            val ref = (ins as? ReferenceInstruction)?.reference as? MethodReference ?: continue
+            if (ref.name == "loadUrl" && DexUtils.isSubclassOf(ref.definingClass, DexUtils.WEBVIEW_CLASS, classHierarchy)) {
+                val url = DexUtils.getArgReg(ins, 1)?.let { resolvedStrings.getOrNull(i)?.get(it) } ?: continue
+                if (isExternalStorageFileUrl(url)) {
+                    results.add(
+                        DetectedPattern(
+                            category = "WEBVIEW_EXTERNAL_STORAGE_LOAD",
+                            detail = "WebView.loadUrl(\"$url\") loads content from world-writable external storage",
+                            sourceClass = classType,
+                            sourceMethod = methodName
+                        )
+                    )
+                    reported = true
+                }
+            }
+        }
+        if (reported) return
+
+        // 2. Dynamic heap taint from external storage APIs/literals into WebView.loadUrl()
+        val seeds = mutableListOf<Pair<Int, Int>>()
+        for ((i, ins) in instructions.withIndex()) {
+            if (!feasibleFlow.reachable[i]) continue
+            when {
+                (ins.opcode == Opcode.CONST_STRING || ins.opcode == Opcode.CONST_STRING_JUMBO) &&
+                    ins is OneRegisterInstruction && ins is ReferenceInstruction -> {
+                    val s = (ins.reference as? StringReference)?.string ?: continue
+                    if (InterproceduralTaintEngine.isExternalStoragePathLiteral(s) || isExternalStorageFileUrl(s)) {
+                        for (succ in feasibleFlow.feasibleNormalSuccessors[i]) seeds.add(succ to ins.registerA)
+                    }
+                }
+                ins is ReferenceInstruction && ins.reference is MethodReference -> {
+                    val ref = ins.reference as MethodReference
+                    if (InterproceduralTaintEngine.isExternalStorageApi(ref.definingClass, ref.name)) {
+                        val res = DexUtils.getMoveResultRegister(instructions, i) ?: continue
+                        if (i + 2 < instructions.size) seeds.add((i + 2) to res)
+                    }
+                }
+            }
+        }
+        if (seeds.isEmpty()) return
+
+        taintEngine.heapEngine.propagate(
+            method = method,
+            impl = impl,
+            instructions = instructions,
+            cfg = cfg,
+            cfgStrings = resolvedStrings,
+            feasibleFlow = feasibleFlow,
+            initialSeeds = seeds,
+            config = TaintConfig(
+                propagateFilesAndUris = true,
+                propagateJsonSerialization = false,
+                onInstruction = { _, ins, pre, _, _ ->
+                    val ref = (ins as? ReferenceInstruction)?.reference as? MethodReference
+                        ?: return@TaintConfig false
+                    if (ref.name == "loadUrl" &&
+                        DexUtils.isSubclassOf(ref.definingClass, DexUtils.WEBVIEW_CLASS, classHierarchy) &&
+                        DexUtils.getArgReg(ins, 1)?.let { it in pre } == true
+                    ) {
+                        results.add(
+                            DetectedPattern(
+                                category = "WEBVIEW_EXTERNAL_STORAGE_LOAD",
+                                detail = "WebView.loadUrl() loads untrusted content from world-writable external storage",
+                                sourceClass = classType,
+                                sourceMethod = methodName
+                            )
+                        )
+                        return@TaintConfig true
+                    }
+                    false
+                }
+            ),
+            reflectionInfo = reflectionInfo
+        )
+    }
+
+    private fun isExternalStorageFileUrl(url: String): Boolean {
+        val low = url.lowercase()
+        return low.startsWith("file:///sdcard") ||
+            low.startsWith("file:///storage/emulated/") ||
+            low.startsWith("file:///mnt/sdcard")
     }
 
     // ==================== Outgoing IPC Edge Extraction ====================
