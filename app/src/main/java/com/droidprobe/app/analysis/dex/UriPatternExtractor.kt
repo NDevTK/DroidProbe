@@ -1438,15 +1438,15 @@ class UriPatternExtractor(
     // --- Strategy 8: Uri.Builder chain detection ---
 
     private data class UriBuilderState(
-        val scheme: String? = null,
-        val authority: String? = null,
+        val schemes: Set<String> = emptySet(),
+        val authorities: Set<String> = emptySet(),
         val pathSegments: List<String> = emptyList(),
         val appliedPathSites: Set<Int> = emptySet(),
         val pathConflicted: Boolean = false,
         val queryParams: Set<Pair<String, String>> = emptySet()
     )
 
-    private fun detectUriBuilderChains(
+    internal fun detectUriBuilderChains(
         instructions: List<Instruction>,
         successors: Array<IntArray>,
         cfgStrings: Array<Map<Int, String>?>,
@@ -1464,6 +1464,13 @@ class UriPatternExtractor(
         }
         if (!hasBuilder) return
 
+        fun commonPrefix(a: List<String>, b: List<String>): List<String> {
+            val minLen = minOf(a.size, b.size)
+            var k = 0
+            while (k < minLen && a[k] == b[k]) k++
+            return if (k == a.size) a else a.subList(0, k)
+        }
+
         fun joinState(a: UriBuilderState, b: UriBuilderState): UriBuilderState {
             if (a == b) return a
             val mergedParams = a.queryParams + b.queryParams
@@ -1471,12 +1478,8 @@ class UriPatternExtractor(
             val mergedPaths: List<String>
             val mergedConflicted: Boolean
             when {
-                a.pathConflicted -> {
-                    mergedPaths = a.pathSegments
-                    mergedConflicted = true
-                }
-                b.pathConflicted -> {
-                    mergedPaths = b.pathSegments
+                a.pathConflicted || b.pathConflicted -> {
+                    mergedPaths = commonPrefix(a.pathSegments, b.pathSegments)
                     mergedConflicted = true
                 }
                 a.pathSegments == b.pathSegments -> {
@@ -1492,19 +1495,13 @@ class UriPatternExtractor(
                     mergedConflicted = false
                 }
                 else -> {
-                    val prefix = mutableListOf<String>()
-                    val minLen = minOf(a.pathSegments.size, b.pathSegments.size)
-                    for (idx in 0 until minLen) {
-                        if (a.pathSegments[idx] == b.pathSegments[idx]) prefix.add(a.pathSegments[idx])
-                        else break
-                    }
-                    mergedPaths = prefix
+                    mergedPaths = commonPrefix(a.pathSegments, b.pathSegments)
                     mergedConflicted = true
                 }
             }
             return UriBuilderState(
-                scheme = a.scheme ?: b.scheme,
-                authority = a.authority ?: b.authority,
+                schemes = a.schemes + b.schemes,
+                authorities = a.authorities + b.authorities,
                 pathSegments = mergedPaths,
                 appliedPathSites = unionSites,
                 pathConflicted = mergedConflicted,
@@ -1575,10 +1572,10 @@ class UriPatternExtractor(
                         if (!targetIds.isNullOrEmpty()) {
                             when (ref.name) {
                                 "scheme" -> DexUtils.getArgReg(instr, 1)?.let { regStrings[it] }?.let { v ->
-                                    updateAllocIds(targetIds) { it.copy(scheme = v) }
+                                    updateAllocIds(targetIds) { it.copy(schemes = setOf(v)) }
                                 }
                                 "authority" -> DexUtils.getArgReg(instr, 1)?.let { regStrings[it] }?.let { v ->
-                                    updateAllocIds(targetIds) { it.copy(authority = v) }
+                                    updateAllocIds(targetIds) { it.copy(authorities = setOf(v)) }
                                 }
                                 "appendPath", "appendEncodedPath" -> DexUtils.getArgReg(instr, 1)?.let { regStrings[it] }?.let { v ->
                                     updateAllocIds(targetIds) { st ->
@@ -1656,8 +1653,7 @@ class UriPatternExtractor(
             val receiverReg = DexUtils.getArgReg(instr, 0) ?: continue
             val states = stateAt[i]?.get(receiverReg)?.values ?: continue
             for (state in states) {
-                val scheme = state.scheme ?: continue
-                val authority = state.authority ?: continue
+                if (state.schemes.isEmpty() || state.authorities.isEmpty()) continue
                 val path = if (state.pathSegments.isNotEmpty()) {
                     "/" + state.pathSegments.joinToString("/")
                 } else ""
@@ -1666,12 +1662,16 @@ class UriPatternExtractor(
                         if (v.isNotEmpty()) "$k=$v" else k
                     }
                 } else ""
-                val uri = "$scheme://$authority$path$queryString"
-                DexDebugLog.log("[UriBuilder] Detected builder URI: $uri in ${classDef.type}::${method.name}")
-                if (state.queryParams.isNotEmpty()) {
-                    addResultWithInlineParams(uri, classDef, method.name)
-                } else {
-                    addResult(uri, null, classDef, method.name)
+                for (scheme in state.schemes) {
+                    for (authority in state.authorities) {
+                        val uri = "$scheme://$authority$path$queryString"
+                        DexDebugLog.log("[UriBuilder] Detected builder URI: $uri in ${classDef.type}::${method.name}")
+                        if (state.queryParams.isNotEmpty()) {
+                            addResultWithInlineParams(uri, classDef, method.name)
+                        } else {
+                            addResult(uri, null, classDef, method.name)
+                        }
+                    }
                 }
             }
         }

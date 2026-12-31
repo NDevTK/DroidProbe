@@ -14,6 +14,7 @@ import com.android.tools.smali.dexlib2.immutable.instruction.ImmutableInstructio
 import com.android.tools.smali.dexlib2.immutable.instruction.ImmutableInstruction22t
 import com.android.tools.smali.dexlib2.immutable.instruction.ImmutableInstruction23x
 import com.android.tools.smali.dexlib2.immutable.instruction.ImmutableInstruction35c
+import com.android.tools.smali.dexlib2.immutable.instruction.ImmutableInstruction3rc
 import com.android.tools.smali.dexlib2.immutable.instruction.ImmutableInstruction51l
 import com.android.tools.smali.dexlib2.immutable.reference.ImmutableFieldReference
 import com.android.tools.smali.dexlib2.immutable.reference.ImmutableMethodReference
@@ -1269,6 +1270,81 @@ class LearningUpgradesUnitTest {
         val cfg = MethodCFG(instructions)
         val elems = DexUtils.extractStringArray(instructions, cfg, cfg.computeStringRegisters(), 9, 1)
         assertThat(elems).containsExactly("first", "second").inOrder()
+    }
+
+    @Test
+    fun `SecurityPatternDetector propagates taint across 6-argument invoke-range calls`() {
+        val getLastSeg = ImmutableMethodReference(
+            "Landroid/net/Uri;", "getLastPathSegment", emptyList(), "Ljava/lang/String;"
+        )
+        val stringsKtCall = ImmutableMethodReference(
+            "Lkotlin/text/StringsKt;",
+            "replace\$default",
+            listOf("Ljava/lang/String;", "Ljava/lang/String;", "Ljava/lang/String;", "Z", "I", "Ljava/lang/Object;"),
+            "Ljava/lang/String;"
+        )
+        val fileInit = ImmutableMethodReference("Ljava/io/File;", "<init>", listOf("Ljava/lang/String;"), "V")
+
+        val instructions = listOf(
+            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 1, 8, 0, 0, 0, 0, getLastSeg),
+            // Tainted value placed in v5 = 6th argument slot (index 5) of invoke-static/range {v0..v5}
+            ImmutableInstruction11x(Opcode.MOVE_RESULT_OBJECT, 5),
+            ImmutableInstruction3rc(Opcode.INVOKE_STATIC_RANGE, 0, 6, stringsKtCall),
+            ImmutableInstruction11x(Opcode.MOVE_RESULT_OBJECT, 6),
+            ImmutableInstruction21c(Opcode.NEW_INSTANCE, 7, ImmutableTypeReference("Ljava/io/File;")),
+            ImmutableInstruction35c(Opcode.INVOKE_DIRECT, 2, 7, 6, 0, 0, 0, fileInit),
+            ImmutableInstruction10x(Opcode.RETURN_VOID)
+        )
+
+        val detector = SecurityPatternDetector(emptyMap())
+        detector.processMethod("Lcom/example/Prov;", "openFile", instructions, isProvider = true)
+        assertThat(detector.getResults().map { it.category }).containsExactly("PATH_TRAVERSAL")
+    }
+
+    @Test
+    fun `UrlExtractor processOkHttpUrlBuilder preserves diamond hosts and common conflicted path prefix`() {
+        val initRef = ImmutableMethodReference("Lokhttp3/HttpUrl\$Builder;", "<init>", emptyList(), "V")
+        val schemeRef = ImmutableMethodReference(
+            "Lokhttp3/HttpUrl\$Builder;", "scheme", listOf("Ljava/lang/String;"), "Lokhttp3/HttpUrl\$Builder;"
+        )
+        val hostRef = ImmutableMethodReference(
+            "Lokhttp3/HttpUrl\$Builder;", "host", listOf("Ljava/lang/String;"), "Lokhttp3/HttpUrl\$Builder;"
+        )
+        val segRef = ImmutableMethodReference(
+            "Lokhttp3/HttpUrl\$Builder;", "addPathSegment", listOf("Ljava/lang/String;"), "Lokhttp3/HttpUrl\$Builder;"
+        )
+        val buildRef = ImmutableMethodReference("Lokhttp3/HttpUrl\$Builder;", "build", emptyList(), "Lokhttp3/HttpUrl;")
+
+        val instructions = listOf(
+            ImmutableInstruction21c(Opcode.NEW_INSTANCE, 0, ImmutableTypeReference("Lokhttp3/HttpUrl\$Builder;")),
+            ImmutableInstruction35c(Opcode.INVOKE_DIRECT, 1, 0, 0, 0, 0, 0, initRef),
+            ImmutableInstruction21c(Opcode.CONST_STRING, 1, ImmutableStringReference("https")),
+            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 2, 0, 1, 0, 0, 0, schemeRef),
+            ImmutableInstruction21c(Opcode.CONST_STRING, 1, ImmutableStringReference("v1")),
+            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 2, 0, 1, 0, 0, 0, segRef),
+            ImmutableInstruction21t(Opcode.IF_EQZ, 5, 13),
+            ImmutableInstruction21c(Opcode.CONST_STRING, 1, ImmutableStringReference("alpha.example.com")),
+            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 2, 0, 1, 0, 0, 0, hostRef),
+            ImmutableInstruction21c(Opcode.CONST_STRING, 1, ImmutableStringReference("users")),
+            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 2, 0, 1, 0, 0, 0, segRef),
+            ImmutableInstruction10t(Opcode.GOTO, 11),
+            ImmutableInstruction21c(Opcode.CONST_STRING, 1, ImmutableStringReference("beta.example.com")),
+            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 2, 0, 1, 0, 0, 0, hostRef),
+            ImmutableInstruction21c(Opcode.CONST_STRING, 1, ImmutableStringReference("orders")),
+            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 2, 0, 1, 0, 0, 0, segRef),
+            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 1, 0, 0, 0, 0, 0, buildRef),
+            ImmutableInstruction10x(Opcode.RETURN_VOID)
+        )
+
+        val cfg = MethodCFG(instructions)
+        val extractor = UrlExtractor(emptyMap())
+        extractor.processOkHttpUrlBuilder(
+            instructions, cfg.successors, cfg.computeStringRegisters(), cfg.computeIntRegisters(), "Lcom/example/Client;"
+        )
+        assertThat(extractor.getResults().map { it.fullUrl }).containsExactly(
+            "https://alpha.example.com/v1/{segment}",
+            "https://beta.example.com/v1/{segment}"
+        )
     }
 
     // ==================== Synthetic resources.arsc builder ====================

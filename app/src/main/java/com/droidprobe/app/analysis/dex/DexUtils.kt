@@ -40,6 +40,13 @@ object DexUtils {
         else -> null
     }
 
+    /** Total argument register word count for an invoke instruction (both 35c and 3rc). */
+    fun getArgCount(instr: Instruction): Int = when (instr) {
+        is Instruction35c -> instr.registerCount
+        is Instruction3rc -> instr.registerCount
+        else -> 0
+    }
+
     /**
      * True if [opcode] writes a new value to its destination register.
      * Excludes [Opcode.CHECK_CAST], which narrows an object's type in place rather than replacing it.

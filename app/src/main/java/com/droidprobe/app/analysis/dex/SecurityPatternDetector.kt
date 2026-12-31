@@ -435,7 +435,8 @@ class SecurityPatternDetector(
     }
 
     private fun hasAnyTaintedArg(instr: Instruction, tainted: Set<Int>): Boolean {
-        for (pos in 0..4) {
+        val count = DexUtils.getArgCount(instr)
+        for (pos in 0 until count) {
             val reg = DexUtils.getArgReg(instr, pos) ?: break
             if (reg in tainted) return true
         }

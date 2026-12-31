@@ -46,9 +46,9 @@ class UrlExtractor(
     )
 
     private data class HttpUrlBuilderState(
-        val scheme: String? = null,
-        val host: String? = null,
-        val port: Int? = null,
+        val schemes: Set<String> = emptySet(),
+        val hosts: Set<String> = emptySet(),
+        val ports: Set<Int> = emptySet(),
         val pathSegments: List<String> = emptyList(),
         val appliedPathSites: Set<Int> = emptySet(),
         val pathConflicted: Boolean = false,
@@ -1342,7 +1342,7 @@ class UrlExtractor(
      * Strategy 2b: CFG-based OkHttp `HttpUrl.Builder` tracker
      * (`scheme`, `host`, `port`, `addPathSegment`/`addPathSegments`/`addEncodedPathSegment`, `addQueryParameter`, `build`).
      */
-    private fun processOkHttpUrlBuilder(
+    internal fun processOkHttpUrlBuilder(
         instructions: List<Instruction>,
         successors: Array<IntArray>,
         stringRegs: Array<Map<Int, String>?>,
@@ -1354,6 +1354,19 @@ class UrlExtractor(
         val stateAt = arrayOfNulls<MutableMap<Int, MutableMap<Int, HttpUrlBuilderState>>>(n)
         stateAt[0] = mutableMapOf()
 
+        fun commonNonPlaceholderPrefix(a: List<String>, b: List<String>): List<String> {
+            val aCore = if (a.lastOrNull() == "{segment}") a.dropLast(1) else a
+            val bCore = if (b.lastOrNull() == "{segment}") b.dropLast(1) else b
+            val minLen = minOf(aCore.size, bCore.size)
+            val prefix = mutableListOf<String>()
+            for (idx in 0 until minLen) {
+                if (aCore[idx] == bCore[idx]) prefix.add(aCore[idx])
+                else break
+            }
+            prefix.add("{segment}")
+            return prefix
+        }
+
         fun joinBuilder(a: HttpUrlBuilderState, b: HttpUrlBuilderState): HttpUrlBuilderState {
             if (a == b) return a
             val mergedParams = a.queryParams + b.queryParams
@@ -1364,12 +1377,8 @@ class UrlExtractor(
             val mergedPaths: List<String>
             val mergedConflicted: Boolean
             when {
-                a.pathConflicted -> {
-                    mergedPaths = a.pathSegments
-                    mergedConflicted = true
-                }
-                b.pathConflicted -> {
-                    mergedPaths = b.pathSegments
+                a.pathConflicted || b.pathConflicted -> {
+                    mergedPaths = commonNonPlaceholderPrefix(a.pathSegments, b.pathSegments)
                     mergedConflicted = true
                 }
                 a.pathSegments == b.pathSegments -> {
@@ -1385,21 +1394,14 @@ class UrlExtractor(
                     mergedConflicted = false
                 }
                 else -> {
-                    val prefix = mutableListOf<String>()
-                    val minLen = minOf(a.pathSegments.size, b.pathSegments.size)
-                    for (idx in 0 until minLen) {
-                        if (a.pathSegments[idx] == b.pathSegments[idx]) prefix.add(a.pathSegments[idx])
-                        else break
-                    }
-                    prefix.add("{segment}")
-                    mergedPaths = prefix
+                    mergedPaths = commonNonPlaceholderPrefix(a.pathSegments, b.pathSegments)
                     mergedConflicted = true
                 }
             }
             return HttpUrlBuilderState(
-                scheme = a.scheme ?: b.scheme,
-                host = a.host ?: b.host,
-                port = a.port ?: b.port,
+                schemes = a.schemes + b.schemes,
+                hosts = a.hosts + b.hosts,
+                ports = a.ports + b.ports,
                 pathSegments = mergedPaths,
                 appliedPathSites = unionSites,
                 pathConflicted = mergedConflicted,
@@ -1470,13 +1472,13 @@ class UrlExtractor(
                                 if (!targetIds.isNullOrEmpty()) {
                                     when (ref.name) {
                                         "scheme" -> DexUtils.getArgReg(instr, 1)?.let { stringRegs[i]?.get(it) }?.let { v ->
-                                            updateAllocIds(targetIds) { it.copy(scheme = v) }
+                                            updateAllocIds(targetIds) { it.copy(schemes = setOf(v)) }
                                         }
                                         "host" -> DexUtils.getArgReg(instr, 1)?.let { stringRegs[i]?.get(it) }?.let { v ->
-                                            updateAllocIds(targetIds) { it.copy(host = v) }
+                                            updateAllocIds(targetIds) { it.copy(hosts = setOf(v)) }
                                         }
                                         "port" -> DexUtils.getArgReg(instr, 1)?.let { cfgInts[i]?.get(it) }?.let { v ->
-                                            updateAllocIds(targetIds) { it.copy(port = v) }
+                                            updateAllocIds(targetIds) { it.copy(ports = setOf(v)) }
                                         }
                                         "addPathSegment", "addEncodedPathSegment", "addPathSegments", "addEncodedPathSegments" -> {
                                             val seg = DexUtils.getArgReg(instr, 1)?.let { stringRegs[i]?.get(it) }
@@ -1560,25 +1562,35 @@ class UrlExtractor(
             val thisReg = DexUtils.getArgReg(instr, 0) ?: continue
             val states = stateAt[i]?.get(thisReg)?.values ?: continue
             for (state in states) {
-                val host = state.host
-                if (!host.isNullOrEmpty()) {
-                    val scheme = state.scheme ?: "https"
-                    val portPart = state.port?.takeIf { it > 0 && it != 80 && it != 443 }?.let { ":$it" } ?: ""
-                    val baseUrl = "$scheme://$host$portPart"
-                    val path = if (state.pathSegments.isNotEmpty()) "/" + state.pathSegments.joinToString("/") else ""
-                    addEndpoint(
-                        ApiEndpoint(
-                            fullUrl = "$baseUrl$path",
-                            baseUrl = baseUrl,
-                            path = path,
-                            httpMethod = null,
-                            sourceClass = className,
-                            sourceType = "okhttp",
-                            queryParams = state.queryParams.toList(),
-                            queryParamExamples = state.queryParamValues.mapValues { it.value.toList() }
-                                .filterValues { it.isNotEmpty() }
-                        )
-                    )
+                val hosts = state.hosts.filter { it.isNotEmpty() }
+                if (hosts.isEmpty()) continue
+                val schemes = state.schemes.ifEmpty { setOf("https") }
+                val portParts = state.ports
+                    .map { p -> if (p > 0 && p != 80 && p != 443) ":$p" else "" }
+                    .ifEmpty { listOf("") }
+                    .distinct()
+                val path = if (state.pathSegments.isNotEmpty()) "/" + state.pathSegments.joinToString("/") else ""
+                val queryParams = state.queryParams.toList()
+                val queryParamExamples = state.queryParamValues.mapValues { it.value.toList() }
+                    .filterValues { it.isNotEmpty() }
+                for (scheme in schemes) {
+                    for (host in hosts) {
+                        for (portPart in portParts) {
+                            val baseUrl = "$scheme://$host$portPart"
+                            addEndpoint(
+                                ApiEndpoint(
+                                    fullUrl = "$baseUrl$path",
+                                    baseUrl = baseUrl,
+                                    path = path,
+                                    httpMethod = null,
+                                    sourceClass = className,
+                                    sourceType = "okhttp",
+                                    queryParams = queryParams,
+                                    queryParamExamples = queryParamExamples
+                                )
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -1729,8 +1741,7 @@ class UrlExtractor(
             if (a == b) return a
             val unionSites = a.appliedSites + b.appliedSites
             return when {
-                a.conflicted -> SbState(a.parts, unionSites, conflicted = true)
-                b.conflicted -> SbState(b.parts, unionSites, conflicted = true)
+                a.conflicted || b.conflicted -> SbState(listOf("\u0000"), unionSites, conflicted = true)
                 a.parts == b.parts -> SbState(a.parts, unionSites, conflicted = false)
                 b.appliedSites.size > a.appliedSites.size && b.appliedSites.containsAll(a.appliedSites) -> b
                 a.appliedSites.size > b.appliedSites.size && a.appliedSites.containsAll(b.appliedSites) -> a
@@ -1907,6 +1918,13 @@ class UrlExtractor(
         stringRegs: Array<Map<Int, String>?>,
         className: String
     ) {
+        fun commonPrefix(a: List<UriPathSegment>, b: List<UriPathSegment>): List<UriPathSegment> {
+            val minLen = minOf(a.size, b.size)
+            var k = 0
+            while (k < minLen && a[k] == b[k]) k++
+            return if (k == a.size) a else a.subList(0, k)
+        }
+
         fun joinUriBuilder(a: UriBuilderState, b: UriBuilderState): UriBuilderState {
             if (a == b) return a
             val mergedParams = a.queryParams + b.queryParams
@@ -1917,12 +1935,8 @@ class UrlExtractor(
             val mergedPaths: List<UriPathSegment>
             val mergedConflicted: Boolean
             when {
-                a.pathConflicted -> {
-                    mergedPaths = a.pathSegments
-                    mergedConflicted = true
-                }
-                b.pathConflicted -> {
-                    mergedPaths = b.pathSegments
+                a.pathConflicted || b.pathConflicted -> {
+                    mergedPaths = commonPrefix(a.pathSegments, b.pathSegments)
                     mergedConflicted = true
                 }
                 a.pathSegments == b.pathSegments -> {
@@ -1938,18 +1952,12 @@ class UrlExtractor(
                     mergedConflicted = false
                 }
                 else -> {
-                    val prefix = mutableListOf<UriPathSegment>()
-                    val minLen = minOf(a.pathSegments.size, b.pathSegments.size)
-                    for (idx in 0 until minLen) {
-                        if (a.pathSegments[idx] == b.pathSegments[idx]) prefix.add(a.pathSegments[idx])
-                        else break
-                    }
-                    mergedPaths = prefix
+                    mergedPaths = commonPrefix(a.pathSegments, b.pathSegments)
                     mergedConflicted = true
                 }
             }
             return UriBuilderState(
-                baseUri = a.baseUri,
+                baseUri = if (a.baseUri == b.baseUri) a.baseUri else minOf(a.baseUri, b.baseUri),
                 pathSegments = mergedPaths,
                 appliedPathSites = unionSites,
                 pathConflicted = mergedConflicted,
