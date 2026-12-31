@@ -480,6 +480,7 @@ class LocalHeapTaintEngine(private val engine: InterproceduralTaintEngine) {
 
         val fieldWrites = LinkedHashSet<FieldWriteRecord>()
         val objIdsFromStaticField = HashMap<Int, MutableSet<String>>()
+        val objIdsFromInstanceField = HashMap<Int, MutableSet<Pair<Int, String>>>()
 
         fun enqueue(target: Int, state: HeapState) {
             if (target !in 0 until n || !inScope[target]) return
@@ -518,19 +519,63 @@ class LocalHeapTaintEngine(private val engine: InterproceduralTaintEngine) {
             }
         }
 
-        fun isArrayDeeplyTainted(state: HeapState, arrId: Int, visited: MutableSet<Int>): Boolean {
-            if (state.arrayTaint.isEmpty() || !visited.add(arrId)) return false
-            if (state.arrayTaint[arrId]?.isAnyTainted() == true) return true
+        fun isContainerDeeplyTainted(state: HeapState, objId: Int, visited: MutableSet<Int>): Boolean {
+            if (state.arrayTaint.isEmpty() && state.listTaint.isEmpty() && state.mapTaint.isEmpty()) return false
+            if (!visited.add(objId)) return false
+            if (state.arrayTaint[objId]?.isAnyTainted() == true) return true
+            if (state.listTaint[objId]?.isAnyTainted() == true) return true
+            if (state.mapTaint[objId]?.isAnyTainted() == true) return true
             if (state.arrayElemPts.isNotEmpty()) {
                 for ((k, childIds) in state.arrayElemPts) {
-                    if (k.first == arrId) {
+                    if (k.first == objId) {
                         for (cid in childIds) {
-                            if (isArrayDeeplyTainted(state, cid, visited)) return true
+                            if (isContainerDeeplyTainted(state, cid, visited)) return true
                         }
                     }
                 }
             }
             return false
+        }
+
+        fun isArrayDeeplyTainted(state: HeapState, arrId: Int, visited: MutableSet<Int>): Boolean =
+            isContainerDeeplyTainted(state, arrId, visited)
+
+        fun isRegOrContainerTainted(state: HeapState, reg: Int): Boolean {
+            if (reg in state.taintedRegs) return true
+            if (state.arrayTaint.isEmpty() && state.listTaint.isEmpty() && state.mapTaint.isEmpty()) return false
+            val oids = state.pts[reg] ?: return false
+            return oids.any { isContainerDeeplyTainted(state, it, HashSet()) }
+        }
+
+        fun hasAnyRegOrContainerTainted(state: HeapState, ins: Instruction, startPos: Int): Boolean {
+            if (hasAnyRegIn(ins, state.taintedRegs, startPos)) return true
+            if (state.arrayTaint.isEmpty() && state.listTaint.isEmpty() && state.mapTaint.isEmpty()) return false
+            val count = DexUtils.getArgCount(ins)
+            for (pos in startPos until count) {
+                val r = DexUtils.getArgReg(ins, pos) ?: continue
+                if (isRegOrContainerTainted(state, r)) return true
+            }
+            return false
+        }
+
+        fun recordContainerFieldMutation(instrIdx: Int, containerIds: Set<Int>, objTags: Map<Int, Int>) {
+            for (cid in containerIds) {
+                staticLazyIdToField[cid]?.let { sf ->
+                    fieldWrites.add(FieldWriteRecord(instrIdx, sf, isStatic = true))
+                }
+                objIdsFromStaticField[cid]?.forEach { sf ->
+                    fieldWrites.add(FieldWriteRecord(instrIdx, sf, isStatic = true))
+                }
+                objIdsFromInstanceField[cid]?.forEach { (ownerOid, fk) ->
+                    fieldWrites.add(
+                        FieldWriteRecord(
+                            instrIdx,
+                            qualifyEscapedFieldKey(objTags, ownerOid, fk, instrIdx),
+                            isStatic = false
+                        )
+                    )
+                }
+            }
         }
 
         fun isReflectedArgTainted(state: HeapState, rSite: ReflectionResolver.ResolvedInvokeSite, argIdx: Int): Boolean {
@@ -606,6 +651,16 @@ class LocalHeapTaintEngine(private val engine: InterproceduralTaintEngine) {
                 fun addTaint(r: Int) {
                     if (r !in curTaint()) {
                         (postTaint ?: HashSet(pre.taintedRegs).also { postTaint = it }).add(r)
+                    }
+                }
+                fun addObjectTaint(recv: Int) {
+                    addTaint(recv)
+                    val rIds = pre.pts[recv] ?: return
+                    if (rIds.size == 1) {
+                        val targetOid = rIds.first()
+                        for ((r, oids) in pre.pts) {
+                            if (r != recv && targetOid in oids) addTaint(r)
+                        }
                     }
                 }
                 fun removeTaint(r: Int) {
@@ -732,31 +787,32 @@ class LocalHeapTaintEngine(private val engine: InterproceduralTaintEngine) {
                 val preDestTainted = ins is OneRegisterInstruction && ins.registerA in pre.taintedRegs
                 if (config.onInstruction != null) {
                     var callbackPre: Set<Int> = pre.taintedRegs
-                    // Whole-container sinks (ContentResolver.insert/update with ContentValues, Intent.putExtras with Bundle,
-                    // Messenger.send / Handler.dispatchMessage|sendMessage* with Message, AsyncTask.execute with Object[])
+                    // Whole-container sinks & app callees carrying array/list/map/Message heap taint
                     if ((pre.mapTaint.isNotEmpty() || pre.listTaint.isNotEmpty() ||
                             pre.arrayTaint.isNotEmpty() || pre.fieldTaint.isNotEmpty()) &&
                         ins is ReferenceInstruction && ins.reference is MethodReference
                     ) {
                         val mRef = ins.reference as MethodReference
+                        val mDc = mRef.definingClass
+                        val mMn = mRef.name
                         val containerArgWord = when {
-                            mRef.definingClass == "Landroid/content/ContentResolver;" &&
-                                (mRef.name == "insert" || mRef.name == "update") -> 2
-                            mRef.definingClass == "Landroid/content/Intent;" &&
-                                (mRef.name == "putExtras" || mRef.name == "putExtra") ->
-                                if (mRef.name == "putExtras") 1 else 2
-                            mRef.definingClass == "Landroid/os/Messenger;" && mRef.name == "send" -> 1
-                            mRef.name in HANDLER_SEND_METHODS &&
-                                (mRef.definingClass == "Landroid/os/Handler;" ||
-                                    engine.isSubclassOf(mRef.definingClass, "Landroid/os/Handler;")) -> 1
-                            mRef.name == "execute" && mRef.parameterTypes.size == 1 &&
+                            mDc == "Landroid/content/ContentResolver;" &&
+                                (mMn == "insert" || mMn == "update") -> 2
+                            mDc == "Landroid/content/Intent;" &&
+                                (mMn == "putExtras" || mMn == "putExtra") ->
+                                if (mMn == "putExtras") 1 else 2
+                            mDc == "Landroid/os/Messenger;" && mMn == "send" -> 1
+                            mMn in HANDLER_SEND_METHODS &&
+                                (mDc == "Landroid/os/Handler;" ||
+                                    engine.isSubclassOf(mDc, "Landroid/os/Handler;")) -> 1
+                            mMn == "execute" && mRef.parameterTypes.size == 1 &&
                                 mRef.parameterTypes[0].toString().startsWith("[") &&
-                                (mRef.definingClass == "Landroid/os/AsyncTask;" ||
-                                    engine.isSubclassOf(mRef.definingClass, "Landroid/os/AsyncTask;")) -> 1
-                            mRef.name == "executeOnExecutor" && mRef.parameterTypes.size == 2 &&
+                                (mDc == "Landroid/os/AsyncTask;" ||
+                                    engine.isSubclassOf(mDc, "Landroid/os/AsyncTask;")) -> 1
+                            mMn == "executeOnExecutor" && mRef.parameterTypes.size == 2 &&
                                 mRef.parameterTypes[1].toString().startsWith("[") &&
-                                (mRef.definingClass == "Landroid/os/AsyncTask;" ||
-                                    engine.isSubclassOf(mRef.definingClass, "Landroid/os/AsyncTask;")) -> 2
+                                (mDc == "Landroid/os/AsyncTask;" ||
+                                    engine.isSubclassOf(mDc, "Landroid/os/AsyncTask;")) -> 2
                             else -> -1
                         }
                         if (containerArgWord >= 0) {
@@ -764,9 +820,7 @@ class LocalHeapTaintEngine(private val engine: InterproceduralTaintEngine) {
                             if (cReg != null && cReg !in callbackPre) {
                                 val cIds = pre.pts[cReg].orEmpty()
                                 if (cIds.any {
-                                        pre.mapTaint[it]?.isAnyTainted() == true ||
-                                            pre.listTaint[it]?.isAnyTainted() == true ||
-                                            isArrayDeeplyTainted(pre, it, HashSet()) ||
+                                        isContainerDeeplyTainted(pre, it, HashSet()) ||
                                             (it to "Landroid/os/Message;->obj") in pre.fieldTaint ||
                                             (it to "Landroid/os/Message;->arg1") in pre.fieldTaint ||
                                             (it to "Landroid/os/Message;->arg2") in pre.fieldTaint
@@ -775,6 +829,22 @@ class LocalHeapTaintEngine(private val engine: InterproceduralTaintEngine) {
                                     callbackPre = callbackPre + cReg
                                 }
                             }
+                        } else if ((pre.mapTaint.isNotEmpty() || pre.listTaint.isNotEmpty() || pre.arrayTaint.isNotEmpty()) &&
+                            ((!DexUtils.isFrameworkClass(mDc) && mMn != "<init>") ||
+                                InterproceduralTaintEngine.isStreamWriteCall(mDc, mMn) ||
+                                (mDc in InterproceduralTaintEngine.APACHE_HTTP_CLIENT_CLASSES && mMn == "execute"))
+                        ) {
+                            val isStaticCall = op == Opcode.INVOKE_STATIC || op == Opcode.INVOKE_STATIC_RANGE
+                            val startPos = if (isStaticCall) 0 else 1
+                            val argCount = DexUtils.getArgCount(ins)
+                            var added: MutableSet<Int>? = null
+                            for (pos in startPos until argCount) {
+                                val cReg = DexUtils.getArgReg(ins, pos) ?: continue
+                                if (cReg !in callbackPre && isRegOrContainerTainted(pre, cReg)) {
+                                    (added ?: HashSet(callbackPre).also { added = it }).add(cReg)
+                                }
+                            }
+                            if (added != null) callbackPre = added!!
                         }
                     }
                     if (callbackPre.isNotEmpty()) {
@@ -898,7 +968,7 @@ class LocalHeapTaintEngine(private val engine: InterproceduralTaintEngine) {
                             val valTainted = ins.registerA in pre.taintedRegs
                             val objIds = pre.pts[ins.registerB].orEmpty()
                             if (valTainted) {
-                                addTaint(ins.registerB)
+                                addObjectTaint(ins.registerB)
                                 for (oid in objIds) addFieldTaint(oid to fKey)
                             } else if (objIds.size == 1) {
                                 removeFieldTaint(objIds.first() to fKey)
@@ -924,27 +994,33 @@ class LocalHeapTaintEngine(private val engine: InterproceduralTaintEngine) {
                             }
 
                             // Track cross-method field writes ONLY when writing onto a non-local object (`this`, param, lazy external)
-                            if (valTainted || (pre.fieldTaint.isNotEmpty() && !valPts.isNullOrEmpty())) {
-                                val nonLocalObjIds = objIds.filter { it !in localAllocIds }
-                                val writesNonLocalObj = objIds.isEmpty() || nonLocalObjIds.isNotEmpty()
-                                if (writesNonLocalObj) {
-                                    if (valTainted) {
-                                        if (nonLocalObjIds.isEmpty()) {
-                                            fieldWrites.add(FieldWriteRecord(idx, fKey, isStatic = false))
-                                        } else {
-                                            val tags = curObjTag()
-                                            for (oid in nonLocalObjIds) {
-                                                fieldWrites.add(FieldWriteRecord(idx, qualifyEscapedFieldKey(tags, oid, fKey, idx), isStatic = false))
-                                            }
+                            val nonLocalObjIds = if (objIds.isEmpty()) emptyList() else objIds.filter { it !in localAllocIds }
+                            val writesNonLocalObj = objIds.isEmpty() || nonLocalObjIds.isNotEmpty()
+                            if (writesNonLocalObj) {
+                                if (!valPts.isNullOrEmpty() && nonLocalObjIds.isNotEmpty()) {
+                                    for (vid in valPts) {
+                                        val backs = objIdsFromInstanceField.getOrPut(vid) { linkedSetOf() }
+                                        for (oid in nonLocalObjIds) backs.add(oid to fKey)
+                                    }
+                                }
+                                val valContainerTainted = !valTainted && !valPts.isNullOrEmpty() &&
+                                    valPts.any { isContainerDeeplyTainted(pre, it, HashSet()) }
+                                if (valTainted || valContainerTainted) {
+                                    if (nonLocalObjIds.isEmpty()) {
+                                        fieldWrites.add(FieldWriteRecord(idx, fKey, isStatic = false))
+                                    } else {
+                                        val tags = curObjTag()
+                                        for (oid in nonLocalObjIds) {
+                                            fieldWrites.add(FieldWriteRecord(idx, qualifyEscapedFieldKey(tags, oid, fKey, idx), isStatic = false))
                                         }
                                     }
-                                    // If an object carrying tainted fields is stored into `this`/external field, those fields escape!
-                                    if (pre.fieldTaint.isNotEmpty() && !valPts.isNullOrEmpty()) {
-                                        val escaped = LinkedHashSet<String>()
-                                        val vis = HashSet<Int>()
-                                        for (vid in valPts) collectTaintedFieldsOfObject(pre, vid, vis, escaped, idx)
-                                        for (ef in escaped) fieldWrites.add(FieldWriteRecord(idx, ef, isStatic = false))
-                                    }
+                                }
+                                // If an object carrying tainted fields is stored into `this`/external field, those fields escape!
+                                if (pre.fieldTaint.isNotEmpty() && !valPts.isNullOrEmpty()) {
+                                    val escaped = LinkedHashSet<String>()
+                                    val vis = HashSet<Int>()
+                                    for (vid in valPts) collectTaintedFieldsOfObject(pre, vid, vis, escaped, idx)
+                                    for (ef in escaped) fieldWrites.add(FieldWriteRecord(idx, ef, isStatic = false))
                                 }
                             }
                         }
@@ -971,18 +1047,27 @@ class LocalHeapTaintEngine(private val engine: InterproceduralTaintEngine) {
                             if (op == Opcode.IGET_WIDE) removeTaint(dst + 1)
 
                             if (op == Opcode.IGET_OBJECT) {
+                                val isAppField = !DexUtils.isFrameworkClass(fRef.definingClass)
                                 if (objIds.size == 1) {
                                     val oid = objIds.first()
                                     val stored = pre.fieldPts[oid to fKey]
-                                    setPts(dst, if (!stored.isNullOrEmpty()) stored else setOf(lazyChildObjId(oid, "F:$fKey")))
+                                    val ids = if (!stored.isNullOrEmpty()) stored else setOf(lazyChildObjId(oid, "F:$fKey"))
+                                    setPts(dst, ids)
+                                    if (isAppField && oid !in localAllocIds) {
+                                        for (cid in ids) {
+                                            objIdsFromInstanceField.getOrPut(cid) { linkedSetOf() }.add(oid to fKey)
+                                        }
+                                    }
                                 } else if (objIds.isNotEmpty()) {
                                     val resolvedPts = LinkedHashSet<Int>()
                                     for (oid in objIds) {
                                         val stored = pre.fieldPts[oid to fKey]
-                                        if (!stored.isNullOrEmpty()) {
-                                            resolvedPts.addAll(stored)
-                                        } else {
-                                            resolvedPts.add(lazyChildObjId(oid, "F:$fKey"))
+                                        val ids = if (!stored.isNullOrEmpty()) stored else setOf(lazyChildObjId(oid, "F:$fKey"))
+                                        resolvedPts.addAll(ids)
+                                        if (isAppField && oid !in localAllocIds) {
+                                            for (cid in ids) {
+                                                objIdsFromInstanceField.getOrPut(cid) { linkedSetOf() }.add(oid to fKey)
+                                            }
                                         }
                                     }
                                     setPts(dst, resolvedPts)
@@ -1024,10 +1109,7 @@ class LocalHeapTaintEngine(private val engine: InterproceduralTaintEngine) {
                                 }
                                 if (pre.arrayTaint.isNotEmpty() || pre.listTaint.isNotEmpty() || pre.mapTaint.isNotEmpty()) {
                                     for (vid in valPts) {
-                                        if (isArrayDeeplyTainted(pre, vid, HashSet()) ||
-                                            pre.listTaint[vid]?.isAnyTainted() == true ||
-                                            pre.mapTaint[vid]?.isAnyTainted() == true
-                                        ) {
+                                        if (isContainerDeeplyTainted(pre, vid, HashSet())) {
                                             fieldWrites.add(FieldWriteRecord(idx, fKey, isStatic = true))
                                         }
                                     }
@@ -1114,15 +1196,8 @@ class LocalHeapTaintEngine(private val engine: InterproceduralTaintEngine) {
                             addTaint(ins.registerB)
                         }
 
-                        if (valTainted) {
-                            for (aid in arrIds) {
-                                staticLazyIdToField[aid]?.let { sf ->
-                                    fieldWrites.add(FieldWriteRecord(idx, sf, isStatic = true))
-                                }
-                                objIdsFromStaticField[aid]?.forEach { sf ->
-                                    fieldWrites.add(FieldWriteRecord(idx, sf, isStatic = true))
-                                }
-                            }
+                        if (valTainted || (!valPts.isNullOrEmpty() && valPts.any { isContainerDeeplyTainted(pre, it, HashSet()) })) {
+                            recordContainerFieldMutation(idx, arrIds, curObjTag())
                         }
                     }
 
@@ -1318,7 +1393,7 @@ class LocalHeapTaintEngine(private val engine: InterproceduralTaintEngine) {
                                         val argTainted = hasAnyRegIn(ins, pre.taintedRegs, 1) ||
                                             (pre.arrayTaint.isNotEmpty() && arg1 != null &&
                                                 pre.pts[arg1].orEmpty().any { isArrayDeeplyTainted(pre, it, HashSet()) })
-                                        if (argTainted) addTaint(recv)
+                                        if (argTainted) addObjectTaint(recv)
                                     }
                                     "toString", "toByteArray", "toCharArray" -> {
                                         if (recv in pre.taintedRegs) propagatedResult = true
@@ -1368,7 +1443,7 @@ class LocalHeapTaintEngine(private val engine: InterproceduralTaintEngine) {
                                             }
                                         }
                                         if (argTainted) {
-                                            addTaint(recv)
+                                            addObjectTaint(recv)
                                             propagatedResult = true
                                             for (fid in fmtIds) {
                                                 val outBufIds = pre.fieldPts[fid to FORMATTER_OUT_SLOT].orEmpty()
@@ -1405,7 +1480,7 @@ class LocalHeapTaintEngine(private val engine: InterproceduralTaintEngine) {
                                     }
                                 }
                                 if (argTainted) {
-                                    addTaint(recv)
+                                    addObjectTaint(recv)
                                     if (mn == "command") propagatedResult = true
                                 }
                                 if (mn == "command") pre.pts[recv]?.let { moveResultPtsOverride = it }
@@ -1416,7 +1491,7 @@ class LocalHeapTaintEngine(private val engine: InterproceduralTaintEngine) {
                         if (mn == "<init>" && pre.taintedRegs.isNotEmpty() &&
                             hasAnyRegIn(ins, pre.taintedRegs, 1) && engine.isThrowableClass(dc)
                         ) {
-                            DexUtils.getArgReg(ins, 0)?.let { addTaint(it) }
+                            DexUtils.getArgReg(ins, 0)?.let { addObjectTaint(it) }
                         } else if (!propagatedResult &&
                             (mn == "getMessage" || mn == "getLocalizedMessage" || mn == "getCause") &&
                             ref.parameterTypes.isEmpty() && !isSt &&
@@ -1427,7 +1502,7 @@ class LocalHeapTaintEngine(private val engine: InterproceduralTaintEngine) {
 
                         // java.net.URL.<init>(spec/protocol/host/file) -> taints URL receiver
                         if (dc == "Ljava/net/URL;" && mn == "<init>" && hasAnyRegIn(ins, pre.taintedRegs, 1)) {
-                            DexUtils.getArgReg(ins, 0)?.let { addTaint(it) }
+                            DexUtils.getArgReg(ins, 0)?.let { addObjectTaint(it) }
                         }
 
                         // System.arraycopy(src, srcPos, dst, dstPos, length)
@@ -1475,7 +1550,7 @@ class LocalHeapTaintEngine(private val engine: InterproceduralTaintEngine) {
                                         }
                                     }
                                 } else if (srcAnyElemTainted) {
-                                    addTaint(dstReg)
+                                    addObjectTaint(dstReg)
                                 }
                             }
                         }
@@ -1504,7 +1579,7 @@ class LocalHeapTaintEngine(private val engine: InterproceduralTaintEngine) {
                                 "<init>", "append", "insert" -> {
                                     val recv = DexUtils.getArgReg(ins, 0)
                                     if (recv != null && hasAnyRegIn(ins, pre.taintedRegs, 0)) {
-                                        addTaint(recv)
+                                        addObjectTaint(recv)
                                         if (mn != "<init>") {
                                             propagatedResult = true
                                             pre.pts[recv]?.let { moveResultPtsOverride = it }
@@ -1536,13 +1611,13 @@ class LocalHeapTaintEngine(private val engine: InterproceduralTaintEngine) {
                                     val arg1Tainted = hasAnyRegIn(ins, pre.taintedRegs, 1) ||
                                         (pre.arrayTaint.isNotEmpty() && arg1 != null &&
                                             pre.pts[arg1].orEmpty().any { isArrayDeeplyTainted(pre, it, HashSet()) })
-                                    if (recv != null && arg1Tainted) addTaint(recv)
+                                    if (recv != null && arg1Tainted) addObjectTaint(recv)
                                 }
                                 dc == "Ljava/lang/String;" && mn == "getChars" && ref.parameterTypes.size == 4 -> {
                                     val recv = DexUtils.getArgReg(ins, 0)
                                     val dst = DexUtils.getArgReg(ins, 3)
                                     if (recv != null && dst != null && recv in pre.taintedRegs) {
-                                        addTaint(dst)
+                                        addObjectTaint(dst)
                                         for (did in pre.pts[dst].orEmpty()) {
                                             setArrayTaint(did, (curArrayTaint(did) ?: IndexTaint()).withWildcard())
                                         }
@@ -1565,8 +1640,11 @@ class LocalHeapTaintEngine(private val engine: InterproceduralTaintEngine) {
                                     (mn == "charAt" || mn == "codePointAt") && !isSt -> {
                                     if (hasAnyRegIn(ins, pre.taintedRegs, 0)) propagatedResult = true
                                 }
-                                ((dc == "Landroid/net/Uri;" || dc == "Ljava/net/URLDecoder;") && mn == "decode") -> {
-                                    if (hasAnyRegIn(ins, pre.taintedRegs, 0)) propagatedResult = true
+                                ((dc == "Landroid/net/Uri;" || dc == "Ljava/net/URLDecoder;") && mn == "decode") ||
+                                    ((dc == "Landroid/net/Uri;" || dc == "Ljava/net/URLEncoder;") && mn == "encode") ||
+                                    (dc == "Ljavax/crypto/Cipher;" && (mn == "doFinal" || mn == "update") && !isSt) -> {
+                                    val start = if (dc == "Ljavax/crypto/Cipher;") 1 else 0
+                                    if (hasAnyRegIn(ins, pre.taintedRegs, start)) propagatedResult = true
                                 }
                                 dc == "Lkotlin/text/StringsKt;" && ref.returnType == "Ljava/lang/String;" -> {
                                     if (hasAnyRegIn(ins, pre.taintedRegs, 0)) propagatedResult = true
@@ -1638,7 +1716,7 @@ class LocalHeapTaintEngine(private val engine: InterproceduralTaintEngine) {
                                             (pre.arrayTaint.isNotEmpty() &&
                                                 ((arg1 != null && pre.pts[arg1].orEmpty().any { isArrayDeeplyTainted(pre, it, HashSet()) }) ||
                                                     (arg2 != null && pre.pts[arg2].orEmpty().any { isArrayDeeplyTainted(pre, it, HashSet()) })))
-                                        if (recv != null && hasTaintedArg) addTaint(recv)
+                                        if (recv != null && hasTaintedArg) addObjectTaint(recv)
                                     } else if (mn == "toString" || mn == "toByteArray") {
                                         if (DexUtils.getArgReg(ins, 0)?.let { it in pre.taintedRegs } == true) {
                                             propagatedResult = true
@@ -1659,7 +1737,7 @@ class LocalHeapTaintEngine(private val engine: InterproceduralTaintEngine) {
                                         mn.startsWith("put") && !isSt -> {
                                             val recv = DexUtils.getArgReg(ins, 0)
                                             if (recv != null && hasAnyRegIn(ins, pre.taintedRegs, 1)) {
-                                                addTaint(recv)
+                                                addObjectTaint(recv)
                                                 if (ref.returnType == "Ljava/nio/ByteBuffer;") propagatedResult = true
                                             }
                                         }
@@ -1683,14 +1761,14 @@ class LocalHeapTaintEngine(private val engine: InterproceduralTaintEngine) {
                                         ref.parameterTypes.size == 2 && ref.parameterTypes[0].toString() == "I"
                                     val valWord = if (isTwoArgIndexed) 2 else 1
                                     val valReg = DexUtils.getArgReg(ins, valWord)
-                                    val valTainted = valReg != null && valReg in pre.taintedRegs
+                                    val valTainted = valReg != null && isRegOrContainerTainted(pre, valReg)
                                     if (recvIds.size == 1) {
                                         val lid = recvIds.first()
                                         val cur = curListTaint(lid) ?: ListTaint()
                                         val nextList = when {
                                             mn == "addAll" -> {
                                                 val otherIds = valReg?.let { pre.pts[it] }.orEmpty()
-                                                val otherT = valTainted || otherIds.any { pre.listTaint[it]?.isAnyTainted() == true }
+                                                val otherT = valTainted || otherIds.any { isContainerDeeplyTainted(pre, it, HashSet()) }
                                                 cur.copy(nextIdx = -1, wildcard = cur.wildcard || otherT)
                                             }
                                             isTwoArgIndexed -> {
@@ -1720,6 +1798,9 @@ class LocalHeapTaintEngine(private val engine: InterproceduralTaintEngine) {
                                         }
                                     } else if (valTainted) {
                                         addTaint(recv)
+                                    }
+                                    if (valTainted && recvIds.isNotEmpty()) {
+                                        recordContainerFieldMutation(idx, recvIds, curObjTag())
                                     }
                                 }
                                 mn in InterproceduralTaintEngine.COLLECTION_READ_METHODS && recv != null -> {
@@ -1769,12 +1850,13 @@ class LocalHeapTaintEngine(private val engine: InterproceduralTaintEngine) {
                                                     }
                                                     if (!cur.isEmpty()) setMapTaint(mid, cur)
                                                 }
+                                                recordContainerFieldMutation(idx, recvIds, curObjTag())
                                             } else {
                                                 addTaint(recv)
                                             }
                                         }
                                     } else {
-                                        val valTainted = hasAnyRegIn(ins, pre.taintedRegs, 2)
+                                        val valTainted = hasAnyRegOrContainerTainted(pre, ins, 2)
                                         if (valTainted || (recvIds.size == 1 && recvIds.first() in pre.mapTaint)) {
                                             val keyStr = DexUtils.getArgReg(ins, 1)?.let { resolveStringKey(idx, it) }
                                             if (recvIds.size == 1) {
@@ -1791,13 +1873,16 @@ class LocalHeapTaintEngine(private val engine: InterproceduralTaintEngine) {
                                                 addTaint(recv)
                                             }
                                         }
+                                        if (valTainted && recvIds.isNotEmpty()) {
+                                            recordContainerFieldMutation(idx, recvIds, curObjTag())
+                                        }
                                     }
                                 }
                                 mn in InterproceduralTaintEngine.MAP_READ_METHODS && recv != null -> {
                                     if (recv in pre.taintedRegs) {
                                         propagatedResult = true
                                     } else if (pre.mapTaint.isNotEmpty() && recvIds.isNotEmpty()) {
-                                        val isKeyedLookup = mn != "values" && mn != "toString" && ref.parameterTypes.isNotEmpty()
+                                        val isKeyedLookup = mn != "values" && mn != "entrySet" && mn != "toString" && ref.parameterTypes.isNotEmpty()
                                         val keyStr = if (isKeyedLookup) {
                                             DexUtils.getArgReg(ins, 1)?.let { resolveStringKey(idx, it) }
                                         } else null
@@ -1813,17 +1898,58 @@ class LocalHeapTaintEngine(private val engine: InterproceduralTaintEngine) {
                             }
                         }
 
-                        // Iterator / Intent / Message / Parcel / InputStream / Reader
+                        // Iterator / Map.Entry / NameValuePair / HTTP & Uri builders / Intent / Message / Parcel / InputStream / Reader
                         if (!propagatedResult && config.propagateArraysAndCollections) {
                             when {
                                 dc == "Ljava/util/Iterator;" && mn == "next" -> {
+                                    if (DexUtils.getArgReg(ins, 0)?.let { it in pre.taintedRegs } == true) propagatedResult = true
+                                }
+                                dc == "Ljava/util/Map\$Entry;" && (mn == "getKey" || mn == "getValue") -> {
+                                    if (DexUtils.getArgReg(ins, 0)?.let { it in pre.taintedRegs } == true) propagatedResult = true
+                                }
+                                (dc == "Landroid/database/Cursor;" || dc == "Landroid/database/AbstractCursor;" ||
+                                    dc == "Landroid/database/CursorWrapper;") &&
+                                    (mn == "getString" || mn == "getBlob" || mn == "getInt" || mn == "getLong" ||
+                                        mn == "getShort" || mn == "getFloat" || mn == "getDouble") && !isSt -> {
+                                    if (DexUtils.getArgReg(ins, 0)?.let { it in pre.taintedRegs } == true) propagatedResult = true
+                                }
+                                (dc == "Lorg/apache/http/NameValuePair;" || dc == "Lorg/apache/http/message/BasicNameValuePair;") &&
+                                    (mn == "getName" || mn == "getValue") && !isSt -> {
+                                    if (DexUtils.getArgReg(ins, 0)?.let { it in pre.taintedRegs } == true) propagatedResult = true
+                                }
+                                dc == "Lorg/apache/http/client/utils/URLEncodedUtils;" && mn == "format" && isSt -> {
+                                    if (hasAnyRegOrContainerTainted(pre, ins, 0)) propagatedResult = true
+                                }
+                                dc == "Lorg/apache/http/entity/mime/MultipartEntity;" && mn == "addPart" && !isSt -> {
+                                    val recv = DexUtils.getArgReg(ins, 0)
+                                    if (recv != null && hasAnyRegOrContainerTainted(pre, ins, 1)) addObjectTaint(recv)
+                                }
+                                dc == "Landroid/net/Uri\$Builder;" && !isSt -> {
+                                    val recv = DexUtils.getArgReg(ins, 0)
+                                    if (mn == "build") {
+                                        if (recv != null && recv in pre.taintedRegs) propagatedResult = true
+                                    } else if (recv != null) {
+                                        if (recv in pre.taintedRegs || hasAnyRegIn(ins, pre.taintedRegs, 1)) {
+                                            addObjectTaint(recv)
+                                            if (ref.returnType == "Landroid/net/Uri\$Builder;") {
+                                                propagatedResult = true
+                                                pre.pts[recv]?.let { moveResultPtsOverride = it }
+                                            }
+                                        } else if (ref.returnType == "Landroid/net/Uri\$Builder;") {
+                                            pre.pts[recv]?.let { moveResultPtsOverride = it }
+                                        }
+                                    }
+                                }
+                                (dc == "Ljava/net/URL;" && (mn == "openConnection" || mn == "openStream")) ||
+                                    (dc in InterproceduralTaintEngine.URL_CONNECTION_CLASSES &&
+                                        (mn == "getInputStream" || mn == "getOutputStream")) -> {
                                     if (DexUtils.getArgReg(ins, 0)?.let { it in pre.taintedRegs } == true) propagatedResult = true
                                 }
                                 dc == "Landroid/content/Intent;" && mn == "<init>" &&
                                     ref.parameterTypes.size == 1 && ref.parameterTypes[0].toString() == "Landroid/content/Intent;" -> {
                                     val recv = DexUtils.getArgReg(ins, 0)
                                     val src = DexUtils.getArgReg(ins, 1)
-                                    if (recv != null && src != null && src in pre.taintedRegs) addTaint(recv)
+                                    if (recv != null && src != null && src in pre.taintedRegs) addObjectTaint(recv)
                                 }
                                 dc == "Landroid/content/Intent;" && (mn == "cloneFilter" || mn == "createChooser") -> {
                                     if (DexUtils.getArgReg(ins, 0)?.let { it in pre.taintedRegs } == true) propagatedResult = true
@@ -1833,7 +1959,7 @@ class LocalHeapTaintEngine(private val engine: InterproceduralTaintEngine) {
                                     val recv = DexUtils.getArgReg(ins, 0)
                                     val startArg = if (mn == "putExtra") 2 else 1
                                     if (recv != null && hasAnyRegIn(ins, pre.taintedRegs, startArg)) {
-                                        addTaint(recv)
+                                        addObjectTaint(recv)
                                         if (ref.returnType == "Landroid/content/Intent;") {
                                             propagatedResult = true
                                             pre.pts[recv]?.let { moveResultPtsOverride = it }
@@ -1858,19 +1984,19 @@ class LocalHeapTaintEngine(private val engine: InterproceduralTaintEngine) {
                                     val arg1Tainted = hasAnyRegIn(ins, pre.taintedRegs, 1) ||
                                         (pre.mapTaint.isNotEmpty() && arg1 != null &&
                                             pre.pts[arg1].orEmpty().any { pre.mapTaint[it]?.isAnyTainted() == true })
-                                    if (recv != null && arg1Tainted) addTaint(recv)
+                                    if (recv != null && arg1Tainted) addObjectTaint(recv)
                                 }
                                 dc == "Landroid/os/Message;" && mn == "getData" -> {
                                     if (DexUtils.getArgReg(ins, 0)?.let { it in pre.taintedRegs } == true) propagatedResult = true
                                 }
                                 dc == "Landroid/os/Parcel;" && mn.startsWith("write") -> {
                                     val recv = DexUtils.getArgReg(ins, 0)
-                                    if (recv != null && hasAnyRegIn(ins, pre.taintedRegs, 1)) addTaint(recv)
+                                    if (recv != null && hasAnyRegIn(ins, pre.taintedRegs, 1)) addObjectTaint(recv)
                                 }
                                 dc == "Landroid/os/Parcel;" && (mn.startsWith("read") || mn == "marshall" || mn == "unmarshall") -> {
                                     if (mn == "unmarshall") {
                                         val recv = DexUtils.getArgReg(ins, 0)
-                                        if (recv != null && hasAnyRegIn(ins, pre.taintedRegs, 1)) addTaint(recv)
+                                        if (recv != null && hasAnyRegIn(ins, pre.taintedRegs, 1)) addObjectTaint(recv)
                                     } else if (DexUtils.getArgReg(ins, 0)?.let { it in pre.taintedRegs } == true) {
                                         propagatedResult = true
                                     }
@@ -1881,7 +2007,7 @@ class LocalHeapTaintEngine(private val engine: InterproceduralTaintEngine) {
                                     when (mn) {
                                         "<init>" -> {
                                             val recv = DexUtils.getArgReg(ins, 0)
-                                            if (recv != null && hasAnyRegIn(ins, pre.taintedRegs, 1)) addTaint(recv)
+                                            if (recv != null && hasAnyRegIn(ins, pre.taintedRegs, 1)) addObjectTaint(recv)
                                         }
                                         "read" -> {
                                             if (DexUtils.getArgReg(ins, 0)?.let { it in pre.taintedRegs } == true) {
@@ -1889,7 +2015,7 @@ class LocalHeapTaintEngine(private val engine: InterproceduralTaintEngine) {
                                                     (ref.parameterTypes[0].toString() == "[B" || ref.parameterTypes[0].toString() == "[C")
                                                 ) {
                                                     DexUtils.getArgReg(ins, 1)?.let { bufReg ->
-                                                        addTaint(bufReg)
+                                                        addObjectTaint(bufReg)
                                                         for (bid in pre.pts[bufReg].orEmpty()) {
                                                             setArrayTaint(bid, (curArrayTaint(bid) ?: IndexTaint()).withWildcard())
                                                         }
@@ -1968,7 +2094,7 @@ class LocalHeapTaintEngine(private val engine: InterproceduralTaintEngine) {
                                 }
                                 !propagatedResult && pre.taintedRegs.isNotEmpty() && dc == "Ljava/io/File;" && mn == "<init>" -> {
                                     val recv = DexUtils.getArgReg(ins, 0)
-                                    if (recv != null && hasAnyRegIn(ins, pre.taintedRegs, 1)) addTaint(recv)
+                                    if (recv != null && hasAnyRegIn(ins, pre.taintedRegs, 1)) addObjectTaint(recv)
                                 }
                                 !propagatedResult && pre.taintedRegs.isNotEmpty() &&
                                     ((dc == "Ljava/nio/file/Paths;" && mn == "get") ||
@@ -1999,7 +2125,7 @@ class LocalHeapTaintEngine(private val engine: InterproceduralTaintEngine) {
                             ) {
                                 if (dc == "Lorg/json/JSONObject;" && mn == "put") {
                                     val recv = DexUtils.getArgReg(ins, 0)
-                                    if (recv != null && hasAnyRegIn(ins, pre.taintedRegs, 2)) addTaint(recv)
+                                    if (recv != null && hasAnyRegIn(ins, pre.taintedRegs, 2)) addObjectTaint(recv)
                                 } else {
                                     val start = if (isSt) 0 else 1
                                     var jsonArgTainted = hasAnyRegIn(ins, pre.taintedRegs, start) ||
@@ -2046,8 +2172,7 @@ class LocalHeapTaintEngine(private val engine: InterproceduralTaintEngine) {
                                 }
                             }
 
-                            val hasTaintedCallArg = pre.taintedRegs.isNotEmpty() &&
-                                hasAnyRegIn(ins, pre.taintedRegs, if (isSt) 0 else 1)
+                            val hasTaintedCallArg = hasAnyRegOrContainerTainted(pre, ins, if (isSt) 0 else 1)
                             val hasRecvFieldToClear = !isSt && recvIds.size == 1 && pre.fieldTaint.isNotEmpty() &&
                                 pre.fieldTaint.any { it.first == recvIds.first() }
                             val needFieldWriteSummary = hasTaintedCallArg || hasRecvFieldToClear ||
@@ -2065,7 +2190,7 @@ class LocalHeapTaintEngine(private val engine: InterproceduralTaintEngine) {
                                 }
                                 for ((fKey, pWords) in writersByField) {
                                     val anyWriterTainted = hasTaintedCallArg && pWords.any { pw ->
-                                        DexUtils.getArgReg(ins, pw)?.let { it in pre.taintedRegs } == true
+                                        DexUtils.getArgReg(ins, pw)?.let { isRegOrContainerTainted(pre, it) } == true
                                     }
                                     val isStaticFieldWrite = engine.isStaticFieldKey(fKey)
                                     if (isStaticFieldWrite) {
@@ -2111,7 +2236,7 @@ class LocalHeapTaintEngine(private val engine: InterproceduralTaintEngine) {
                                 hasTaintedCallArg && engine.resolveMethod(dc, mn, ref.parameterTypes)?.implementation == null
                             ) {
                                 // Fallback only for constructors whose bytecode is unavailable in the DEX
-                                addTaint(recvReg)
+                                addObjectTaint(recvReg)
                             }
 
                             // 2. Field getter helper on locally tracked receiver (e.g. d1.getSecret() vs d1.getDescription())
@@ -2134,23 +2259,7 @@ class LocalHeapTaintEngine(private val engine: InterproceduralTaintEngine) {
                                 (pre.taintedRegs.isNotEmpty() || pre.arrayTaint.isNotEmpty() ||
                                     pre.listTaint.isNotEmpty() || pre.mapTaint.isNotEmpty())
                             ) {
-                                val argCount = DexUtils.getArgCount(ins)
-                                var anyArgPossiblyTainted = false
-                                for (w in 0 until argCount) {
-                                    val argReg = DexUtils.getArgReg(ins, w) ?: continue
-                                    if (argReg in pre.taintedRegs ||
-                                        ((pre.arrayTaint.isNotEmpty() || pre.listTaint.isNotEmpty() || pre.mapTaint.isNotEmpty()) &&
-                                            pre.pts[argReg].orEmpty().any { oid ->
-                                                isArrayDeeplyTainted(pre, oid, HashSet()) ||
-                                                    pre.listTaint[oid]?.isAnyTainted() == true ||
-                                                    pre.mapTaint[oid]?.isAnyTainted() == true
-                                            })
-                                    ) {
-                                        anyArgPossiblyTainted = true
-                                        break
-                                    }
-                                }
-                                if (anyArgPossiblyTainted) {
+                                if (hasAnyRegOrContainerTainted(pre, ins, 0)) {
                                     val retWords = if (config.killOnCanonicalPathCheck) {
                                         engine.summarizePathParamToReturn(ref, depth + 1)
                                     } else {
@@ -2158,13 +2267,7 @@ class LocalHeapTaintEngine(private val engine: InterproceduralTaintEngine) {
                                     }
                                     if (retWords.any { w ->
                                             val argReg = DexUtils.getArgReg(ins, w) ?: return@any false
-                                            argReg in pre.taintedRegs ||
-                                                ((pre.arrayTaint.isNotEmpty() || pre.listTaint.isNotEmpty() || pre.mapTaint.isNotEmpty()) &&
-                                                    pre.pts[argReg].orEmpty().any { oid ->
-                                                        isArrayDeeplyTainted(pre, oid, HashSet()) ||
-                                                            pre.listTaint[oid]?.isAnyTainted() == true ||
-                                                            pre.mapTaint[oid]?.isAnyTainted() == true
-                                                    })
+                                            isRegOrContainerTainted(pre, argReg)
                                         }
                                     ) {
                                         propagatedResult = true
@@ -2215,13 +2318,13 @@ class LocalHeapTaintEngine(private val engine: InterproceduralTaintEngine) {
                                     dc in APACHE_HTTP_ENTITY_OR_REQ_CLASSES)
                             ) {
                                 val recv = DexUtils.getArgReg(ins, 0)
-                                if (recv != null && hasAnyRegIn(ins, pre.taintedRegs, 1)) addTaint(recv)
+                                if (recv != null && hasAnyRegOrContainerTainted(pre, ins, 1)) addObjectTaint(recv)
                             }
                             if (dc in APACHE_HTTP_MUTATOR_CLASSES &&
                                 (mn == "setEntity" || mn == "addHeader" || mn == "setHeader" || mn == "setURI")
                             ) {
                                 val recv = DexUtils.getArgReg(ins, 0)
-                                if (recv != null && hasAnyRegIn(ins, pre.taintedRegs, 1)) addTaint(recv)
+                                if (recv != null && hasAnyRegOrContainerTainted(pre, ins, 1)) addObjectTaint(recv)
                             }
                             // Resolved reflective Method.invoke(recv, args) dispatch (Reflection3/7/10, Reflection_ICC)
                             val rSite = reflectionInfo?.invokeSites?.get(idx)
@@ -2232,7 +2335,7 @@ class LocalHeapTaintEngine(private val engine: InterproceduralTaintEngine) {
                                 ) {
                                     val valIdx = if (rSite.methodName == "putExtra") 1 else 0
                                     if (isReflectedArgTainted(pre, rSite, valIdx)) {
-                                        rSite.receiverReg?.let { addTaint(it) }
+                                        rSite.receiverReg?.let { addObjectTaint(it) }
                                     }
                                 } else if (!DexUtils.isFrameworkClass(rSite.ownerClass)) {
                                     val targets = engine.reflectionResolver.resolveTargetMethods(
@@ -2297,10 +2400,13 @@ class LocalHeapTaintEngine(private val engine: InterproceduralTaintEngine) {
                             }
 
                             // If a local app object with tainted fields is passed into a framework API
-                            // (e.g., new Thread(myRunnable), executor.execute(r), view.setOnClickListener(l)),
+                            // (e.g., new Thread(myRunnable), executor.execute(r), view.setOnClickListener(l))
+                            // OR is the receiver of a framework lifecycle trigger (e.g. Thread.start(), AsyncTask.execute()),
                             // those fields escape into framework callbacks.
                             if (pre.fieldTaint.isNotEmpty() && dc != "Ljava/lang/reflect/Method;") {
-                                val startArg = if (isSt) 0 else 1
+                                val escapeReceiver = !isSt && (mn in RECEIVER_ESCAPE_FRAMEWORK_METHODS ||
+                                    mn in HANDLER_SEND_METHODS || mn.startsWith("post"))
+                                val startArg = if (isSt || escapeReceiver) 0 else 1
                                 val argCount = DexUtils.getArgCount(ins)
                                 for (pos in startArg until argCount) {
                                     val argReg = DexUtils.getArgReg(ins, pos) ?: continue
@@ -2822,7 +2928,10 @@ class LocalHeapTaintEngine(private val engine: InterproceduralTaintEngine) {
             "Lorg/apache/http/client/methods/HttpGet;",
             "Lorg/apache/http/client/methods/HttpPost;",
             "Lorg/apache/http/client/methods/HttpPut;",
-            "Lorg/apache/http/client/methods/HttpDelete;"
+            "Lorg/apache/http/client/methods/HttpDelete;",
+            "Lorg/apache/http/entity/mime/content/StringBody;",
+            "Lorg/apache/http/entity/mime/content/FileBody;",
+            "Lorg/apache/http/entity/mime/content/ByteArrayBody;"
         )
 
         private val APACHE_HTTP_MUTATOR_CLASSES = setOf(
@@ -2834,6 +2943,17 @@ class LocalHeapTaintEngine(private val engine: InterproceduralTaintEngine) {
             "Lorg/apache/http/HttpEntityEnclosingRequest;",
             "Lorg/apache/http/HttpMessage;",
             "Lorg/apache/http/message/AbstractHttpMessage;"
+        )
+
+        private val RECEIVER_ESCAPE_FRAMEWORK_METHODS = setOf(
+            "start",
+            "execute",
+            "executeOnExecutor",
+            "run",
+            "show",
+            "enqueue",
+            "register",
+            "subscribe"
         )
 
         private fun joinPathConds(

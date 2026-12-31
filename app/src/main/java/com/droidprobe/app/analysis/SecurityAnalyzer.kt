@@ -848,6 +848,112 @@ class SecurityAnalyzer {
                     }
                 }
 
+                "PBE_LOW_ITERATIONS" -> {
+                    if (seen.add("PBE_LOW_ITERATIONS:${pattern.sourceClass}:${pattern.sourceMethod}:${pattern.detail}")) {
+                        val srcJava = smaliToJava(pattern.sourceClass)
+                        warnings.add(
+                            SecurityWarning(
+                                severity = Severity.MEDIUM,
+                                category = "PBE_LOW_ITERATIONS",
+                                title = "Insufficient PBE iteration count",
+                                description = "${srcJava.substringAfterLast('.')} configures password-based key derivation " +
+                                    "with too few iterations, making offline brute-force attacks practical.",
+                                componentName = srcJava,
+                                sourceClass = pattern.sourceClass,
+                                evidence = pattern.detail
+                            )
+                        )
+                    }
+                }
+
+                "WEAK_CRYPTO_ALGORITHM" -> {
+                    if (seen.add("WEAK_CRYPTO_ALGORITHM:${pattern.sourceClass}:${pattern.sourceMethod}:${pattern.detail}")) {
+                        val srcJava = smaliToJava(pattern.sourceClass)
+                        warnings.add(
+                            SecurityWarning(
+                                severity = Severity.HIGH,
+                                category = "WEAK_CRYPTO_ALGORITHM",
+                                title = "Broken cryptographic cipher algorithm",
+                                description = "${srcJava.substringAfterLast('.')} initializes a Cipher with a cryptographically " +
+                                    "broken algorithm (DES, 3DES, RC2, RC4, RC5, Blowfish, or IDEA).",
+                                componentName = srcJava,
+                                sourceClass = pattern.sourceClass,
+                                evidence = pattern.detail
+                            )
+                        )
+                    }
+                }
+
+                "WEAK_KEY_SIZE" -> {
+                    if (seen.add("WEAK_KEY_SIZE:${pattern.sourceClass}:${pattern.sourceMethod}:${pattern.detail}")) {
+                        val srcJava = smaliToJava(pattern.sourceClass)
+                        warnings.add(
+                            SecurityWarning(
+                                severity = Severity.HIGH,
+                                category = "WEAK_KEY_SIZE",
+                                title = "Insufficient cryptographic key size",
+                                description = "${srcJava.substringAfterLast('.')} generates a cryptographic key with an " +
+                                    "insecurely small key size (e.g., RSA/DSA/DH < 2048 bits, EC < 224 bits, AES < 128 bits).",
+                                componentName = srcJava,
+                                sourceClass = pattern.sourceClass,
+                                evidence = pattern.detail
+                            )
+                        )
+                    }
+                }
+
+                "PREDICTABLE_PRNG_SEED" -> {
+                    if (seen.add("PREDICTABLE_PRNG_SEED:${pattern.sourceClass}:${pattern.sourceMethod}:${pattern.detail}")) {
+                        val srcJava = smaliToJava(pattern.sourceClass)
+                        warnings.add(
+                            SecurityWarning(
+                                severity = Severity.HIGH,
+                                category = "PREDICTABLE_PRNG_SEED",
+                                title = "SecureRandom seeded with hardcoded constant",
+                                description = "${srcJava.substringAfterLast('.')} seeds SecureRandom with a constant value, " +
+                                    "making generated keys, IVs, and nonces predictable.",
+                                componentName = srcJava,
+                                sourceClass = pattern.sourceClass,
+                                evidence = pattern.detail
+                            )
+                        )
+                    }
+                }
+
+                "WEAK_CRYPTO_MAC" -> {
+                    if (seen.add("WEAK_CRYPTO_MAC:${pattern.sourceClass}:${pattern.sourceMethod}:${pattern.detail}")) {
+                        val srcJava = smaliToJava(pattern.sourceClass)
+                        warnings.add(
+                            SecurityWarning(
+                                severity = Severity.MEDIUM,
+                                category = "WEAK_CRYPTO_MAC",
+                                title = "Broken message authentication code (MAC)",
+                                description = "${srcJava.substringAfterLast('.')} uses a deprecated broken MAC algorithm (HmacMD2/MD4/MD5).",
+                                componentName = srcJava,
+                                sourceClass = pattern.sourceClass,
+                                evidence = pattern.detail
+                            )
+                        )
+                    }
+                }
+
+                "BROKEN_CRYPTO_HASH" -> {
+                    if (seen.add("BROKEN_CRYPTO_HASH:${pattern.sourceClass}:${pattern.sourceMethod}:${pattern.detail}")) {
+                        val srcJava = smaliToJava(pattern.sourceClass)
+                        warnings.add(
+                            SecurityWarning(
+                                severity = Severity.MEDIUM,
+                                category = "BROKEN_CRYPTO_HASH",
+                                title = "Obsolete broken hash algorithm (MD2/MD4)",
+                                description = "${srcJava.substringAfterLast('.')} uses MD2 or MD4, which are completely broken.",
+                                componentName = srcJava,
+                                sourceClass = pattern.sourceClass,
+                                evidence = pattern.detail
+                            )
+                        )
+                    }
+                }
+
                 "INSECURE_TRUST_MANAGER" -> {
                     if (seen.add("INSECURE_TRUST_MANAGER:${pattern.sourceClass}")) {
                         val srcJava = smaliToJava(pattern.sourceClass)

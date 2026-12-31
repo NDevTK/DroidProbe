@@ -201,12 +201,17 @@ class DexAnalyzer {
             taintEngine = taintEngine,
             packageName = effectiveManifest.packageName
         )
+        val hasManifestComponents = effectiveManifest.activities.isNotEmpty() ||
+            effectiveManifest.services.isNotEmpty() ||
+            effectiveManifest.receivers.isNotEmpty() ||
+            effectiveManifest.providers.isNotEmpty()
         val deepSecurityAnalyzer = DeepBytecodeSecurityAnalyzer(
             engine = taintEngine,
             receiverActionsByClass = receiverActionsByClass,
             manifestComponentsByAction = manifestComponentsByAction,
             manifestComponentsByScheme = manifestComponentsByScheme,
-            manifestComponentsByMimeType = manifestComponentsByMimeType
+            manifestComponentsByMimeType = manifestComponentsByMimeType,
+            hasManifestComponents = hasManifestComponents
         )
 
         // --- Pass 1.4: Structural fingerprinting of R8 HTTP libraries & multi-hop wrappers ---
