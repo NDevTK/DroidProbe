@@ -75,7 +75,12 @@ class DexAnalyzer {
             BinaryManifestParser.ParseResult(emptyMap(), emptyMap())
         }
 
+        val disabledComps = binaryManifest.disabledComponents
         val effectiveManifest = manifestAnalysis.copy(
+            activities = manifestAnalysis.activities.map { c -> if (c.name in disabledComps) c.copy(isEnabled = false) else c },
+            services = manifestAnalysis.services.map { c -> if (c.name in disabledComps) c.copy(isEnabled = false) else c },
+            receivers = manifestAnalysis.receivers.map { c -> if (c.name in disabledComps) c.copy(isEnabled = false) else c },
+            providers = manifestAnalysis.providers.map { p -> if (p.name in disabledComps) p.copy(isEnabled = false) else p },
             targetSdkVersion = if (manifestAnalysis.targetSdkVersion > 0) {
                 manifestAnalysis.targetSdkVersion
             } else {
@@ -109,7 +114,7 @@ class DexAnalyzer {
         }
 
         // Extract FileProvider XML configs across base + split APKs
-        val fileProviderExtractor = FileProviderExtractor(manifestAnalysis, classHierarchy)
+        val fileProviderExtractor = FileProviderExtractor(effectiveManifest, classHierarchy)
         fileProviderExtractor.processApkResources(validApkPaths, arscData, binaryManifest)
 
         // All manifest component classes in smali format (exported + non-exported, plus activity-alias targets)
@@ -127,29 +132,57 @@ class DexAnalyzer {
                 }
             }
         }
-        addComponents(manifestAnalysis.activities)
-        addComponents(manifestAnalysis.services)
-        addComponents(manifestAnalysis.receivers)
-        manifestAnalysis.providers.forEach { p ->
+        addComponents(effectiveManifest.activities)
+        addComponents(effectiveManifest.services)
+        addComponents(effectiveManifest.receivers)
+        effectiveManifest.providers.forEach { p ->
             manifestProtectedClasses.add("L${p.name.replace('.', '/')};")
         }
 
-        // Action -> list of manifest component names (for outgoing implicit Intent attribution)
+        // Action / data-scheme / mimeType -> manifest component maps (for outgoing Intent attribution & intra-app ICC)
         val actionToComponents = mutableMapOf<String, MutableList<String>>()
-        for (comp in manifestAnalysis.activities + manifestAnalysis.services + manifestAnalysis.receivers) {
+        val manifestComponentsByAction = mutableMapOf<String, MutableSet<String>>()
+        val manifestComponentsByScheme = mutableMapOf<String, MutableSet<String>>()
+        val manifestComponentsByMimeType = mutableMapOf<String, MutableSet<String>>()
+        val receiverActionsByClass = mutableMapOf<String, MutableSet<String>>()
+        for (comp in effectiveManifest.activities + effectiveManifest.services + effectiveManifest.receivers) {
+            if (!comp.isEnabled) continue
+            val compSmali = "L${comp.name.replace('.', '/')};"
+            val targetSmali = comp.targetActivity?.let { "L${it.replace('.', '/')};" }
             for (filter in comp.intentFilters) {
                 for (act in filter.actions) {
                     val list = actionToComponents.getOrPut(act) { mutableListOf() }
                     if (comp.name !in list) list.add(comp.name)
+                    manifestComponentsByAction.getOrPut(act) { linkedSetOf() }.add(compSmali)
+                    targetSmali?.let { manifestComponentsByAction.getOrPut(act) { linkedSetOf() }.add(it) }
+                }
+                for (scheme in filter.dataSchemes) {
+                    manifestComponentsByScheme.getOrPut(scheme) { linkedSetOf() }.add(compSmali)
+                    targetSmali?.let { manifestComponentsByScheme.getOrPut(scheme) { linkedSetOf() }.add(it) }
+                }
+                for (mime in filter.mimeTypes) {
+                    manifestComponentsByMimeType.getOrPut(mime) { linkedSetOf() }.add(compSmali)
+                    targetSmali?.let { manifestComponentsByMimeType.getOrPut(mime) { linkedSetOf() }.add(it) }
                 }
             }
         }
+        for (rec in effectiveManifest.receivers) {
+            if (!rec.isEnabled) continue
+            val recSmali = "L${rec.name.replace('.', '/')};"
+            for (filter in rec.intentFilters) {
+                for (act in filter.actions) {
+                    receiverActionsByClass.getOrPut(recSmali) { linkedSetOf() }.add(act)
+                }
+            }
+        }
+
+        val passwordViewIds = LayoutInputAnalyzer.extractPasswordViewIds(validApkPaths)
 
         // Shared static field tables populated in Pass 1.5
         val staticUriFields = mutableMapOf<String, String>()
         val staticStringArrays = mutableMapOf<String, List<String>>()
 
-        val uriExtractor = UriPatternExtractor(manifestAnalysis, classIndex, staticUriFields)
+        val uriExtractor = UriPatternExtractor(effectiveManifest, classIndex, staticUriFields)
         val intentExtractor = IntentExtraExtractor(
             classHierarchy = classHierarchy,
             componentClasses = componentClasses,
@@ -162,7 +195,7 @@ class DexAnalyzer {
         val callExtractor = ContentProviderCallExtractor(staticUriFields, staticStringArrays)
         val crudExtractor = ContentProviderCrudExtractor(
             classHierarchy = classHierarchy,
-            manifestAnalysis = manifestAnalysis,
+            manifestAnalysis = effectiveManifest,
             classIndex = classIndex,
             sharedStaticStringArrays = staticStringArrays
         )
@@ -171,7 +204,19 @@ class DexAnalyzer {
         val dynamicReceiverExtractor = DynamicReceiverExtractor(classHierarchy, classIndex)
         val webViewBridgeExtractor = WebViewBridgeExtractor(classHierarchy)
         val securityDetector = SecurityPatternDetector(classHierarchy, effectiveManifest.packageName, classIndex)
-        val deepSecurityAnalyzer = DeepBytecodeSecurityAnalyzer(classHierarchy, classIndex, staticUriFields)
+        val taintEngine = InterproceduralTaintEngine(
+            classHierarchy = classHierarchy,
+            classIndex = classIndex,
+            staticUriFields = staticUriFields,
+            passwordViewIds = passwordViewIds
+        )
+        val deepSecurityAnalyzer = DeepBytecodeSecurityAnalyzer(
+            engine = taintEngine,
+            receiverActionsByClass = receiverActionsByClass,
+            manifestComponentsByAction = manifestComponentsByAction,
+            manifestComponentsByScheme = manifestComponentsByScheme,
+            manifestComponentsByMimeType = manifestComponentsByMimeType
+        )
 
         // --- Pass 1.4: Structural fingerprinting of R8-obfuscated HTTP libraries & registerReceiver wrappers ---
         coroutineContext.ensureActive()
@@ -201,14 +246,15 @@ class DexAnalyzer {
                 urlExtractor.preScanRetrofitBuilders(classDef)
             }
         }
-        // Pass 1.5c: Index Retrofit interface methods (with resolved baseUrls, @Url & credential param offsets)
-        // before Pass 2 visits caller classes
+        // Pass 1.5c: Index Retrofit interface methods and compiled password-input View fields
+        // (DataBinding, ViewBinding, findViewById, setInputType, lambda captures) before Pass 2
         for (dexFile in dexFiles) {
             coroutineContext.ensureActive()
             for (classDef in dexFile.classes) {
                 val className = classDef.type
                 if (DexUtils.isFrameworkClass(className) && className !in manifestProtectedClasses) continue
                 urlExtractor.preScanRetrofitInterfaces(classDef)
+                taintEngine.preScanPasswordViews(classDef)
             }
         }
 
@@ -698,6 +744,53 @@ class DexAnalyzer {
                         val bytes = zipFile.getInputStream(entry).use { it.readBytes() }
                         results.add(DexBackedDexFile(opcodes, bytes))
                         index++
+                    }
+
+                    // Also inspect embedded DEX payloads bundled under assets/ (e.g. dynamic.jar / plugin.dex)
+                    val entries = zipFile.entries()
+                    while (entries.hasMoreElements()) {
+                        val entry = entries.nextElement()
+                        if (entry.isDirectory) continue
+                        val name = entry.name
+                        if (!name.startsWith("assets/")) continue
+                        when {
+                            name.endsWith(".dex", ignoreCase = true) -> {
+                                try {
+                                    val bytes = zipFile.getInputStream(entry).use { it.readBytes() }
+                                    if (bytes.size >= 4 && bytes[0] == 'd'.code.toByte() &&
+                                        bytes[1] == 'e'.code.toByte() && bytes[2] == 'x'.code.toByte() &&
+                                        bytes[3] == '\n'.code.toByte()
+                                    ) {
+                                        results.add(DexBackedDexFile(opcodes, bytes))
+                                    }
+                                } catch (e: Exception) {
+                                    Log.w(TAG, "Failed to parse embedded DEX asset $name in $apkPath", e)
+                                }
+                            }
+                            name.endsWith(".jar", ignoreCase = true) || name.endsWith(".apk", ignoreCase = true) -> {
+                                try {
+                                    val nestedBytes = zipFile.getInputStream(entry).use { it.readBytes() }
+                                    java.util.zip.ZipInputStream(java.io.ByteArrayInputStream(nestedBytes)).use { zis ->
+                                        var nested = zis.nextEntry
+                                        while (nested != null) {
+                                            if (!nested.isDirectory && nested.name.endsWith(".dex", ignoreCase = true)) {
+                                                val dexBytes = zis.readBytes()
+                                                if (dexBytes.size >= 4 && dexBytes[0] == 'd'.code.toByte() &&
+                                                    dexBytes[1] == 'e'.code.toByte() && dexBytes[2] == 'x'.code.toByte() &&
+                                                    dexBytes[3] == '\n'.code.toByte()
+                                                ) {
+                                                    results.add(DexBackedDexFile(opcodes, dexBytes))
+                                                }
+                                            }
+                                            zis.closeEntry()
+                                            nested = zis.nextEntry
+                                        }
+                                    }
+                                } catch (e: Exception) {
+                                    Log.w(TAG, "Failed to inspect embedded DEX archive $name in $apkPath", e)
+                                }
+                            }
+                        }
                     }
                 }
             } catch (e: Exception) {

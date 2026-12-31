@@ -92,7 +92,7 @@ data class CrossAppSummary(
             // Map unprotected exported component smali classes -> component Java name
             val unprotectedBySmali = mutableMapOf<String, String>()
             for (comp in manifest.activities + manifest.services + manifest.receivers) {
-                if (!comp.isExported || comp.permission != null) continue
+                if (!comp.isExported || !comp.isEnabled || comp.permission != null) continue
                 val smali = "L${comp.name.replace('.', '/')};"
                 unprotectedBySmali[smali] = comp.name
                 comp.targetActivity?.let { target ->
@@ -111,7 +111,7 @@ data class CrossAppSummary(
             }
 
             val exportedAuthorities = manifest.providers
-                .filter { it.isExported }
+                .filter { it.isExported && it.isEnabled }
                 .flatMap { it.authority?.split(';').orEmpty() }
                 .map { it.trim() }
                 .filter { it.isNotEmpty() }
@@ -129,7 +129,7 @@ data class CrossAppSummary(
             val exportedCustomActions = linkedSetOf<String>()
             val genericActionTargets = mutableListOf<CrossAppGenericActionTarget>()
             for (comp in manifest.activities + manifest.services + manifest.receivers) {
-                if (!comp.isExported) continue
+                if (!comp.isExported || !comp.isEnabled) continue
                 val genericActs = linkedSetOf<String>()
                 val mimeTypes = linkedSetOf<String>()
                 for (filter in comp.intentFilters) {

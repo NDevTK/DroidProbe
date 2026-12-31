@@ -69,7 +69,8 @@ class ManifestAnalyzer(private val packageManager: PackageManager) {
                     parseResult.targetSdkVersion > 0 ||
                     parseResult.requestedPermissions.isNotEmpty() ||
                     parseResult.permissionProtectionLevels.isNotEmpty() ||
-                    parseResult.sharedUserId != null
+                    parseResult.sharedUserId != null ||
+                    parseResult.disabledComponents.isNotEmpty()
                 ) {
                     return enrichWithBinaryFilters(base, parseResult)
                 }
@@ -87,10 +88,15 @@ class ManifestAnalyzer(private val packageManager: PackageManager) {
     ): ManifestAnalysis {
         val binaryFilters = parseResult.filters
         val aliasTargets = parseResult.aliasTargets
+        val disabled = parseResult.disabledComponents
 
         fun enrichComponents(components: List<ExportedComponent>): List<ExportedComponent> {
             return components.map { component ->
-                var enriched = component
+                var enriched = if (component.name in disabled) {
+                    component.copy(isEnabled = false)
+                } else {
+                    component
+                }
                 // Set targetActivity from binary manifest for activity-aliases
                 val target = aliasTargets[component.name]
                 if (target != null && enriched.targetActivity == null) {
@@ -128,6 +134,7 @@ class ManifestAnalyzer(private val packageManager: PackageManager) {
             activities = enrichComponents(base.activities),
             services = enrichComponents(base.services),
             receivers = enrichComponents(base.receivers),
+            providers = base.providers.map { p -> if (p.name in disabled) p.copy(isEnabled = false) else p },
             targetSdkVersion = if (base.targetSdkVersion > 0) base.targetSdkVersion else parseResult.targetSdkVersion,
             requestedPermissions = mergedRequested,
             customPermissionProtectionLevels = mergedProtectionLevels,
@@ -152,7 +159,8 @@ class ManifestAnalyzer(private val packageManager: PackageManager) {
                 intentFilters = queryFilters(component.packageName, component.name, type),
                 targetActivity = if (type == ComponentType.ACTIVITY) {
                     (component as? ActivityInfo)?.targetActivity
-                } else null
+                } else null,
+                isEnabled = component.enabled
             )
         }
     }
@@ -229,7 +237,8 @@ class ManifestAnalyzer(private val packageManager: PackageManager) {
                         readPermission = pp.readPermission,
                         writePermission = pp.writePermission
                     )
-                } ?: emptyList()
+                } ?: emptyList(),
+                isEnabled = provider.enabled
             )
         }
     }

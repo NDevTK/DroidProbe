@@ -48,11 +48,11 @@ class SecurityAnalyzer {
     ): List<SecurityWarning> {
         val warnings = mutableListOf<SecurityWarning>()
 
-        // Index exported components by smali class (including activity-alias targets)
+        // Index enabled exported components by smali class (including activity-alias targets)
         val exportedBySmali = mutableMapOf<String, ExportedComponent>()
         fun indexExported(components: List<ExportedComponent>) {
             for (comp in components) {
-                if (!comp.isExported) continue
+                if (!comp.isExported || !comp.isEnabled) continue
                 val smali = javaToSmali(comp.name)
                 exportedBySmali[smali] = comp
                 comp.targetActivity?.let { target ->
@@ -65,10 +65,12 @@ class SecurityAnalyzer {
         indexExported(manifest.receivers)
 
         val exportedByName = (manifest.activities + manifest.services + manifest.receivers)
-            .filter { it.isExported }
+            .filter { it.isExported && it.isEnabled }
             .associateBy { it.name }
 
-        val providersBySmali = manifest.providers.associateBy { javaToSmali(it.name) }
+        val providersBySmali = manifest.providers
+            .filter { it.isEnabled }
+            .associateBy { javaToSmali(it.name) }
 
         // Exposed dynamic BroadcastReceiver classes (for Intent redirection reachability)
         val exposedDynamicReceiverClasses = dex.dynamicReceivers
@@ -129,7 +131,7 @@ class SecurityAnalyzer {
         warnings: MutableList<SecurityWarning>
     ) {
         for (prov in manifest.providers) {
-            if (!prov.isExported) continue
+            if (!prov.isExported || !prov.isEnabled) continue
             val profile = providerAccessProfiles[prov.name]
             if (profile != null) {
                 if (profile.unguardedMethods.isEmpty()) continue
@@ -183,7 +185,7 @@ class SecurityAnalyzer {
         }
 
         for (svc in manifest.services) {
-            if (!svc.isExported) continue
+            if (!svc.isExported || !svc.isEnabled) continue
             val svcPerm = svc.permission
             if (svcPerm != null && !isNormalPermission(svcPerm, manifest)) continue
             val actions = svc.intentFilters.flatMap { it.actions }
@@ -255,6 +257,42 @@ class SecurityAnalyzer {
         warnings: MutableList<SecurityWarning>
     ) {
         val seen = mutableSetOf<String>()
+        val activeActivityOrServiceSmali = buildSet {
+            for (c in manifest.activities + manifest.services) {
+                if (!c.isEnabled) continue
+                add(javaToSmali(c.name))
+                c.targetActivity?.let { add(javaToSmali(it)) }
+            }
+        }
+        val disabledComponentSmali = buildSet {
+            for (c in manifest.activities + manifest.services + manifest.receivers) {
+                if (!c.isEnabled) add(javaToSmali(c.name))
+            }
+            for (p in manifest.providers) {
+                if (!p.isEnabled) add(javaToSmali(p.name))
+            }
+        }
+
+        fun isSubclassInHierarchy(cls: String, ancestor: String): Boolean {
+            var cur: String? = cls
+            val visited = mutableSetOf<String>()
+            while (cur != null && visited.add(cur)) {
+                if (cur == ancestor) return true
+                cur = classHierarchy[cur]
+            }
+            return false
+        }
+
+        fun isUndeclaredActivityOrService(sourceClass: String): Boolean {
+            val outer = if ('$' in sourceClass) sourceClass.substringBefore('$') + ";" else sourceClass
+            if (outer in disabledComponentSmali) return true
+            if (activeActivityOrServiceSmali.isEmpty() || classHierarchy.isEmpty()) return false
+            val isActOrSvc = isSubclassInHierarchy(outer, "Landroid/app/Activity;") ||
+                isSubclassInHierarchy(outer, "Landroid/app/Service;")
+            if (!isActOrSvc) return false
+            if (outer in activeActivityOrServiceSmali) return false
+            return activeActivityOrServiceSmali.none { decl -> isSubclassInHierarchy(decl, outer) }
+        }
 
         for (pattern in dexPatterns) {
             val exportedComp = resolveExportedComponent(
@@ -635,6 +673,7 @@ class SecurityAnalyzer {
                 }
 
                 "CREDENTIAL_LOG_LEAK" -> {
+                    if (isUndeclaredActivityOrService(pattern.sourceClass)) continue
                     if (seen.add("CREDENTIAL_LOG_LEAK:${pattern.sourceClass}:${pattern.sourceMethod}")) {
                         val srcJava = smaliToJava(pattern.sourceClass)
                         warnings.add(
@@ -691,6 +730,7 @@ class SecurityAnalyzer {
                 }
 
                 "SENSITIVE_DATA_IN_IMPLICIT_INTENT" -> {
+                    if (isUndeclaredActivityOrService(pattern.sourceClass)) continue
                     if (seen.add("SENSITIVE_DATA_IN_IMPLICIT_INTENT:${pattern.sourceClass}:${pattern.sourceMethod}:${pattern.detail}")) {
                         warnings.add(
                             SecurityWarning(
@@ -701,6 +741,25 @@ class SecurityAnalyzer {
                                     "device, location, or credential data into an implicit Intent without pinning a target package/component " +
                                     "or requiring a receiver permission, allowing any app to intercept it.",
                                 componentName = componentName ?: smaliToJava(pattern.sourceClass),
+                                sourceClass = pattern.sourceClass,
+                                evidence = pattern.detail
+                            )
+                        )
+                    }
+                }
+
+                "SENSITIVE_DATA_LEAK" -> {
+                    if (isUndeclaredActivityOrService(pattern.sourceClass)) continue
+                    if (seen.add("SENSITIVE_DATA_LEAK:${pattern.sourceClass}:${pattern.sourceMethod}:${pattern.detail}")) {
+                        val srcJava = smaliToJava(pattern.sourceClass)
+                        warnings.add(
+                            SecurityWarning(
+                                severity = Severity.HIGH,
+                                category = "SENSITIVE_DATA_LEAK",
+                                title = "Sensitive data leaked to log, SMS, or external storage",
+                                description = "${srcJava.substringAfterLast('.')} leaks sensitive device identifier, " +
+                                    "location, or password data to system logs, SMS, or plaintext external storage.",
+                                componentName = componentName ?: srcJava,
                                 sourceClass = pattern.sourceClass,
                                 evidence = pattern.detail
                             )
@@ -841,7 +900,7 @@ class SecurityAnalyzer {
         val seenWarnings = mutableSetOf<String>()
         val seenLinks = mutableSetOf<String>()
 
-        val allThisComponents = manifest.activities + manifest.services + manifest.receivers
+        val allThisComponents = (manifest.activities + manifest.services + manifest.receivers).filter { it.isEnabled }
         val allThisComponentsByName = allThisComponents.associateBy { it.name }
         val thisExportedComponents = allThisComponents.filter { it.isExported }
         val thisExportedComponentsByName = thisExportedComponents.associateBy { it.name }
@@ -887,7 +946,7 @@ class SecurityAnalyzer {
 
         val thisProviderByAuth = mutableMapOf<String, ProviderComponent>()
         for (prov in manifest.providers) {
-            if (!prov.isExported) continue
+            if (!prov.isExported || !prov.isEnabled) continue
             for (auth in prov.authority?.split(';').orEmpty().map { it.trim() }.filter { it.isNotEmpty() }) {
                 thisProviderByAuth[auth] = prov
             }

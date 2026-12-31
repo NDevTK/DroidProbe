@@ -53,7 +53,8 @@ class BinaryManifestParser {
         val targetSdkVersion: Int = 0,
         val requestedPermissions: List<String> = emptyList(),
         val permissionProtectionLevels: Map<String, String> = emptyMap(),
-        val sharedUserId: String? = null
+        val sharedUserId: String? = null,
+        val disabledComponents: Set<String> = emptySet()
     )
 
     fun parseFromApk(apkPath: String, arscData: ArscParser.ArscData? = null): ParseResult {
@@ -83,6 +84,7 @@ class BinaryManifestParser {
         val allMetaData = mutableListOf<Pair<String, String>>()
         val providerFilePaths = mutableListOf<ProviderFilePathsRef>()
         val shortcutXmlPaths = mutableSetOf<String>()
+        val disabledComponents = mutableSetOf<String>()
 
         var currentComponentName: String? = null
         var currentComponentTag: String? = null
@@ -139,12 +141,19 @@ class BinaryManifestParser {
                         in componentTags -> {
                             if (inApplication) {
                                 val rawName = event.attributes["name"] ?: ""
-                                currentComponentName = resolveComponentName(rawName, packageName)
+                                val resolvedName = resolveComponentName(rawName, packageName)
+                                currentComponentName = resolvedName
                                 currentComponentTag = event.name
+                                val enabledAttr = resolveAttr(event.attributes["enabled"]) ?: event.attributes["enabled"]
+                                if (enabledAttr != null &&
+                                    (enabledAttr.equals("false", ignoreCase = true) || enabledAttr == "0" || enabledAttr == "0x0")
+                                ) {
+                                    disabledComponents.add(resolvedName)
+                                }
                                 if (event.name == "activity-alias") {
                                     val rawTarget = event.attributes["targetActivity"] ?: ""
                                     if (rawTarget.isNotEmpty()) {
-                                        aliasTargets[currentComponentName!!] =
+                                        aliasTargets[resolvedName] =
                                             resolveComponentName(rawTarget, packageName)
                                     }
                                 }
@@ -264,7 +273,8 @@ class BinaryManifestParser {
             targetSdkVersion = targetSdkVersion,
             requestedPermissions = requestedPermissions.toList(),
             permissionProtectionLevels = permissionProtectionLevels,
-            sharedUserId = sharedUserId
+            sharedUserId = sharedUserId,
+            disabledComponents = disabledComponents
         )
     }
 

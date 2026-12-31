@@ -22,7 +22,8 @@ data class ExportedComponent(
     val isExported: Boolean,
     val permission: String?,
     val intentFilters: List<IntentFilterInfo>,
-    val targetActivity: String? = null
+    val targetActivity: String? = null,
+    val isEnabled: Boolean = true
 )
 
 @Serializable
@@ -44,7 +45,8 @@ data class ProviderComponent(
     val readPermission: String?,
     val writePermission: String?,
     val grantUriPermissions: Boolean,
-    val pathPermissions: List<PathPermissionInfo>
+    val pathPermissions: List<PathPermissionInfo>,
+    val isEnabled: Boolean = true
 )
 
 @Serializable

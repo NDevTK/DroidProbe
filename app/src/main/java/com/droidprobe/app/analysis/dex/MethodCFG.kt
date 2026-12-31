@@ -76,8 +76,15 @@ class MethodCFG(
     private val instructions: List<Instruction>,
     tryBlocks: Iterable<TryBlock<out ExceptionHandler>>? = null
 ) {
-    /** For each instruction index → array of successor indices. */
+    /** For each instruction index → array of successor indices (including implicit exception-handler edges). */
     val successors: Array<IntArray>
+
+    /**
+     * For each instruction index → array of normal-flow successor indices (fall-through, branches,
+     * switches, and explicit `THROW` instructions to their catch handlers, excluding implicit
+     * `canThrow()` edges into `catch` blocks).
+     */
+    val normalSuccessors: Array<IntArray>
 
     /** Code-unit address → instruction index. */
     private val addressToIndex: IntArray   // indexed by code-unit address
@@ -110,6 +117,7 @@ class MethodCFG(
 
         // Build successor edges
         val succ = Array(n) { mutableSetOf<Int>() }
+        val normalSucc = Array(n) { mutableSetOf<Int>() }
 
         for (i in 0 until n) {
             val instr = instructions[i]
@@ -118,6 +126,7 @@ class MethodCFG(
             // Fall-through: if the instruction can continue to the next one
             if (op.canContinue() && i + 1 < n) {
                 succ[i].add(i + 1)
+                normalSucc[i].add(i + 1)
             }
 
             // Branch/jump target
@@ -138,7 +147,10 @@ class MethodCFG(
                                         val targetAddr = idxToAddr[i] + elem.offset
                                         if (targetAddr in addrToIdx.indices) {
                                             val targetIdx = addrToIdx[targetAddr]
-                                            if (targetIdx >= 0) succ[i].add(targetIdx)
+                                            if (targetIdx >= 0) {
+                                                succ[i].add(targetIdx)
+                                                normalSucc[i].add(targetIdx)
+                                            }
                                         }
                                     }
                                 }
@@ -152,15 +164,18 @@ class MethodCFG(
                         val targetAddr = idxToAddr[i] + instr.codeOffset
                         if (targetAddr in addrToIdx.indices) {
                             val targetIdx = addrToIdx[targetAddr]
-                            if (targetIdx >= 0) succ[i].add(targetIdx)
+                            if (targetIdx >= 0) {
+                                succ[i].add(targetIdx)
+                                normalSucc[i].add(targetIdx)
+                            }
                         }
                     }
                 }
             }
         }
 
-        // Exception handler edges: every instruction in a try range can jump
-        // to each associated catch handler
+        // Exception handler edges: every throwing instruction in a try range can jump
+        // to each associated catch handler; normalSuccessors only wires explicit THROW.
         if (tryBlocks != null && n > 0) {
             for (tryBlock in tryBlocks) {
                 val startAddr = tryBlock.startCodeAddress
@@ -178,7 +193,7 @@ class MethodCFG(
                 if (handlerIndices.isEmpty()) continue
 
                 // Jump directly to startIdx (or binary search) and break past endAddr
-                var startIdx = if (startAddr in addrToIdx.indices && addrToIdx[startAddr] >= 0) {
+                val startIdx = if (startAddr in addrToIdx.indices && addrToIdx[startAddr] >= 0) {
                     addrToIdx[startAddr]
                 } else {
                     val bs = idxToAddr.binarySearch(startAddr)
@@ -187,14 +202,19 @@ class MethodCFG(
                 for (i in startIdx until n) {
                     val instrAddr = idxToAddr[i]
                     if (instrAddr >= endAddr) break
-                    if (instructions[i].opcode.canThrow()) {
+                    val op = instructions[i].opcode
+                    if (op.canThrow()) {
                         succ[i].addAll(handlerIndices)
+                        if (op == Opcode.THROW) {
+                            normalSucc[i].addAll(handlerIndices)
+                        }
                     }
                 }
             }
         }
 
         successors = Array(n) { succ[it].toIntArray() }
+        normalSuccessors = Array(n) { normalSucc[it].toIntArray() }
     }
 
     /**
