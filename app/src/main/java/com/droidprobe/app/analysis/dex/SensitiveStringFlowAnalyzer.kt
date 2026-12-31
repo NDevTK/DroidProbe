@@ -27,8 +27,14 @@ import com.android.tools.smali.dexlib2.iface.value.StringEncodedValue
 class SensitiveStringFlowAnalyzer(
     private val classIndex: Map<String, DexBackedClassDef>,
     private val okhttpHeaderMethods: Set<String> = DEFAULT_OKHTTP_HEADER_METHODS,
-    private val okhttpUrlMethods: Set<String> = DEFAULT_OKHTTP_URL_METHODS
+    private val okhttpUrlMethods: Set<String> = DEFAULT_OKHTTP_URL_METHODS,
+    private val retrofitMethodUrls: Map<String, Set<String>> = emptyMap()
 ) {
+    private sealed class SinkHit {
+        data class ReceiverSink(val sinkIdx: Int, val receiverReg: Int) : SinkHit()
+        data class DirectUrlSink(val urls: Set<String>) : SinkHit()
+    }
+
     private val sensitiveFields = mutableMapOf<String, String>()
 
     fun analyze(sensitiveValues: Set<String>): Map<String, Set<String>> {
@@ -98,7 +104,8 @@ class SensitiveStringFlowAnalyzer(
         result: MutableMap<String, MutableSet<String>>
     ) {
         var hasSensitive = false
-        var hasHttpSink = false
+        var hasBuilderHttpSink = false
+        var hasRetrofitSink = false
         for (instr in instructions) {
             if (instr !is ReferenceInstruction) continue
             val ref = instr.reference
@@ -108,17 +115,28 @@ class SensitiveStringFlowAnalyzer(
                     val key = "${ref.definingClass}->${ref.name}:${ref.type}"
                     if (key in sensitiveFields) hasSensitive = true
                 }
-                ref is MethodReference && isHttpSinkMethod(ref) -> hasHttpSink = true
+                ref is MethodReference -> {
+                    if (isHttpSinkMethod(ref)) hasBuilderHttpSink = true
+                    if (!hasRetrofitSink && retrofitMethodUrls.isNotEmpty() &&
+                        methodSignatureKey(ref) in retrofitMethodUrls
+                    ) {
+                        hasRetrofitSink = true
+                    }
+                }
             }
-            if (hasSensitive && hasHttpSink) break
+            if (hasSensitive && hasBuilderHttpSink && hasRetrofitSink) break
         }
-        if (!hasSensitive || !hasHttpSink) return
+        if (!hasSensitive || (!hasBuilderHttpSink && !hasRetrofitSink)) return
 
         val cfg = MethodCFG(instructions, tryBlocks)
-        val stringRegs = cfg.computeStringRegisters()
+        val stringRegs by lazy(LazyThreadSafetyMode.NONE) { cfg.computeStringRegisters() }
 
-        val urlBindings = traceHttpReceiverUrls(instructions, cfg, stringRegs)
-        if (urlBindings.allUrls.isEmpty()) return
+        val urlBindings = if (hasBuilderHttpSink) {
+            traceHttpReceiverUrls(instructions, cfg, stringRegs)
+        } else {
+            null
+        }
+        if ((urlBindings == null || urlBindings.allUrls.isEmpty()) && !hasRetrofitSink) return
 
         for ((i, instr) in instructions.withIndex()) {
             if (instr !is ReferenceInstruction) continue
@@ -146,18 +164,32 @@ class SensitiveStringFlowAnalyzer(
             if (sinkHits.isEmpty()) continue
 
             val matchedUrls = mutableSetOf<String>()
-            for ((sinkIdx, receiverReg) in sinkHits) {
-                val objIds = urlBindings.regObjectsAt[sinkIdx]?.get(receiverReg)
-                if (!objIds.isNullOrEmpty()) {
-                    for (objId in objIds) {
-                        urlBindings.urlsByObject[objId]?.let { matchedUrls.addAll(it) }
+            var hasUnresolvedBuilderHit = false
+            for (hit in sinkHits) {
+                when (hit) {
+                    is SinkHit.DirectUrlSink -> matchedUrls.addAll(hit.urls)
+                    is SinkHit.ReceiverSink -> {
+                        val objIds = urlBindings?.regObjectsAt?.get(hit.sinkIdx)?.get(hit.receiverReg)
+                        var resolvedAny = false
+                        if (!objIds.isNullOrEmpty()) {
+                            for (objId in objIds) {
+                                val u = urlBindings.urlsByObject[objId]
+                                if (!u.isNullOrEmpty()) {
+                                    matchedUrls.addAll(u)
+                                    resolvedAny = true
+                                }
+                            }
+                        }
+                        if (!resolvedAny) hasUnresolvedBuilderHit = true
                     }
                 }
             }
 
             // If sink receiver came from outside the method (e.g., helper parameter) with no
             // directly bound URL, only fall back to unclaimed URLs not bound to another sink.
-            if (matchedUrls.isEmpty() && urlBindings.unclaimedUrls.isNotEmpty()) {
+            if (matchedUrls.isEmpty() && hasUnresolvedBuilderHit &&
+                urlBindings != null && urlBindings.unclaimedUrls.isNotEmpty()
+            ) {
                 matchedUrls.addAll(urlBindings.unclaimedUrls)
             }
 
@@ -331,15 +363,14 @@ class SensitiveStringFlowAnalyzer(
         url != null && (url.startsWith("http://") || url.startsWith("https://")) && url.length > 10
 
     /**
-     * Forward CFG register taint from a sensitive string load to all reached HTTP sink calls,
-     * returning `(sinkInstructionIndex, sinkReceiverRegister)` pairs.
+     * Forward CFG register taint from a sensitive string load to all reached HTTP sink calls.
      */
     private fun findTaintedHttpSinks(
         startIdx: Int,
         startReg: Int,
         instructions: List<Instruction>,
         successors: Array<IntArray>
-    ): List<Pair<Int, Int>> {
+    ): List<SinkHit> {
         val n = instructions.size
         val taintedRegs = arrayOfNulls<MutableSet<Int>>(n)
         taintedRegs[startIdx] = mutableSetOf(startReg)
@@ -350,7 +381,7 @@ class SensitiveStringFlowAnalyzer(
             worklist.add(s)
         }
 
-        val sinkHits = linkedSetOf<Pair<Int, Int>>()
+        val sinkHits = linkedSetOf<SinkHit>()
 
         while (worklist.isNotEmpty()) {
             val idx = worklist.removeFirst()
@@ -359,9 +390,9 @@ class SensitiveStringFlowAnalyzer(
 
             val instr = instructions[idx]
 
-            val sinkReceiver = getTaintedHttpSinkReceiver(instr, regs)
-            if (sinkReceiver != null) {
-                sinkHits.add(idx to sinkReceiver)
+            val hit = getTaintedHttpSinkHit(idx, instr, regs)
+            if (hit != null) {
+                sinkHits.add(hit)
             }
 
             val postRegs = regs.toMutableSet()
@@ -436,13 +467,14 @@ class SensitiveStringFlowAnalyzer(
     }
 
     /**
-     * If [instr] is an HTTP sink receiving a tainted value register, returns its receiver
-     * register (the `Request.Builder`, `HttpUrl.Builder`, or `HttpURLConnection` instance).
+     * If [instr] is an HTTP sink receiving a tainted value register, returns a [SinkHit]
+     * (either a builder/connection receiver or direct Retrofit endpoint URLs).
      */
-    private fun getTaintedHttpSinkReceiver(
+    private fun getTaintedHttpSinkHit(
+        instrIdx: Int,
         instr: Instruction,
         taintedRegs: Set<Int>
-    ): Int? {
+    ): SinkHit? {
         if (instr !is ReferenceInstruction) return null
         val ref = instr.reference as? MethodReference ?: return null
         val mKey = "${ref.definingClass}->${ref.name}"
@@ -450,7 +482,11 @@ class SensitiveStringFlowAnalyzer(
         // OkHttp Request.Builder.addHeader/header (including R8-fingerprinted)
         if (mKey in okhttpHeaderMethods && ref.parameterTypes.size == 2) {
             val valueReg = DexUtils.getArgReg(instr, 2) ?: return null
-            return if (valueReg in taintedRegs) DexUtils.getArgReg(instr, 0) else null
+            if (valueReg in taintedRegs) {
+                val recv = DexUtils.getArgReg(instr, 0) ?: return null
+                return SinkHit.ReceiverSink(instrIdx, recv)
+            }
+            return null
         }
 
         // HttpUrl.Builder.addQueryParameter(name, value)
@@ -459,7 +495,11 @@ class SensitiveStringFlowAnalyzer(
             ref.parameterTypes.size == 2
         ) {
             val valueReg = DexUtils.getArgReg(instr, 2) ?: return null
-            return if (valueReg in taintedRegs) DexUtils.getArgReg(instr, 0) else null
+            if (valueReg in taintedRegs) {
+                val recv = DexUtils.getArgReg(instr, 0) ?: return null
+                return SinkHit.ReceiverSink(instrIdx, recv)
+            }
+            return null
         }
 
         // URLConnection / HttpURLConnection.setRequestProperty / addRequestProperty
@@ -470,11 +510,30 @@ class SensitiveStringFlowAnalyzer(
             ref.parameterTypes.size == 2
         ) {
             val valueReg = DexUtils.getArgReg(instr, 2) ?: return null
-            return if (valueReg in taintedRegs) DexUtils.getArgReg(instr, 0) else null
+            if (valueReg in taintedRegs) {
+                val recv = DexUtils.getArgReg(instr, 0) ?: return null
+                return SinkHit.ReceiverSink(instrIdx, recv)
+            }
+            return null
+        }
+
+        // Retrofit interface method invocation: any tainted argument links directly to endpoint URLs
+        if (retrofitMethodUrls.isNotEmpty()) {
+            val urls = retrofitMethodUrls[methodSignatureKey(ref)]
+            if (!urls.isNullOrEmpty()) {
+                val argCount = DexUtils.getArgCount(instr)
+                for (pos in 1 until argCount) {
+                    val reg = DexUtils.getArgReg(instr, pos) ?: break
+                    if (reg in taintedRegs) return SinkHit.DirectUrlSink(urls)
+                }
+            }
         }
 
         return null
     }
+
+    private fun methodSignatureKey(ref: MethodReference): String =
+        "${ref.definingClass}->${ref.name}(${ref.parameterTypes.joinToString("")})"
 
     private fun isHttpSinkMethod(ref: MethodReference): Boolean {
         val mKey = "${ref.definingClass}->${ref.name}"

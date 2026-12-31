@@ -347,6 +347,34 @@ fun AnalysisScreen(
                                 }
                             }
                         }
+
+                        // Dynamically registered BroadcastReceivers
+                        if (dex.dynamicReceivers.isNotEmpty()) {
+                            SectionHeader(
+                                title = "Dynamic Receivers",
+                                count = dex.dynamicReceivers.size
+                            ) {
+                                Column(modifier = Modifier.padding(horizontal = 16.dp)) {
+                                    dex.dynamicReceivers.forEach { receiver ->
+                                        DynamicReceiverRow(receiver)
+                                    }
+                                }
+                            }
+                        }
+
+                        // WebView @JavascriptInterface JS-to-Native Bridges
+                        if (dex.webViewBridges.isNotEmpty()) {
+                            SectionHeader(
+                                title = "WebView JS Bridges",
+                                count = dex.webViewBridges.size
+                            ) {
+                                Column(modifier = Modifier.padding(horizontal = 16.dp)) {
+                                    dex.webViewBridges.forEach { bridge ->
+                                        WebViewBridgeRow(bridge)
+                                    }
+                                }
+                            }
+                        }
                     }
 
                     Spacer(modifier = Modifier.height(32.dp))
@@ -799,6 +827,131 @@ private fun SecurityWarningRow(warning: com.droidprobe.app.data.model.SecurityWa
                     )
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun DynamicReceiverRow(receiver: com.droidprobe.app.data.model.DynamicReceiverInfo) {
+    val context = LocalContext.current
+    val exportLabel = when (receiver.isExported) {
+        true -> "EXPORTED"
+        false -> "NOT_EXPORTED"
+        null -> "LEGACY"
+    }
+    val badgeColor = when (receiver.isExported) {
+        true -> MaterialTheme.colorScheme.error
+        false -> MaterialTheme.colorScheme.primary
+        null -> MaterialTheme.colorScheme.tertiary
+    }
+    val actionsText = receiver.actions.joinToString(", ").ifEmpty { "(dynamic IntentFilter)" }
+
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable { copyToClipboard(context, "Dynamic Receiver", actionsText) }
+            .padding(vertical = 3.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f),
+        shape = MaterialTheme.shapes.small
+    ) {
+        Column(modifier = Modifier.padding(8.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Surface(
+                    color = badgeColor.copy(alpha = 0.18f),
+                    shape = MaterialTheme.shapes.small
+                ) {
+                    Text(
+                        text = exportLabel,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = badgeColor
+                    )
+                }
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = smaliToReadable(receiver.receiverClass ?: receiver.registeringClass).substringAfterLast('.'),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            Text(
+                text = actionsText,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(top = 3.dp)
+            )
+            val regDesc = buildString {
+                append("Registered in ")
+                append(smaliToReadable(receiver.registeringClass).substringAfterLast('.'))
+                receiver.registeringMethod?.let { append(".$it()") }
+                receiver.permission?.let { append(" · perm: $it") }
+            }
+            Text(
+                text = regDesc,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+                modifier = Modifier.padding(top = 1.dp),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
+@Composable
+private fun WebViewBridgeRow(bridge: com.droidprobe.app.data.model.WebViewBridgeInfo) {
+    val context = LocalContext.current
+    val jsLabel = bridge.jsObjectName?.let { "window.$it" } ?: smaliToReadable(bridge.bridgeClass).substringAfterLast('.')
+    val methodsText = bridge.exposedMethods.joinToString(", ").ifEmpty { "(no @JavascriptInterface methods resolved)" }
+
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable { copyToClipboard(context, "WebView JS Bridge", "$jsLabel: $methodsText") }
+            .padding(vertical = 3.dp),
+        color = MaterialTheme.colorScheme.error.copy(alpha = 0.06f),
+        shape = MaterialTheme.shapes.small
+    ) {
+        Column(modifier = Modifier.padding(8.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Surface(
+                    color = MaterialTheme.colorScheme.error.copy(alpha = 0.18f),
+                    shape = MaterialTheme.shapes.small
+                ) {
+                    Text(
+                        text = "JS BRIDGE",
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = jsLabel,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            Text(
+                text = methodsText,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(top = 3.dp)
+            )
+            Text(
+                text = "${smaliToReadable(bridge.hostClass).substringAfterLast('.')}" +
+                    (bridge.hostMethod?.let { ".$it()" } ?: "") +
+                    " → ${smaliToReadable(bridge.bridgeClass).substringAfterLast('.')}",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+                modifier = Modifier.padding(top = 1.dp),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
         }
     }
 }

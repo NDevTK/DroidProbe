@@ -656,6 +656,63 @@ class MethodCFG(
             return pre
         }
 
+        // Exact bitwise constant folding for composite Android flags (e.g. PendingIntent, Intent, registerReceiver)
+        when (op) {
+            Opcode.OR_INT, Opcode.AND_INT, Opcode.XOR_INT -> {
+                if (instr is com.android.tools.smali.dexlib2.iface.instruction.ThreeRegisterInstruction) {
+                    val b = pre[instr.registerB]
+                    val c = pre[instr.registerC]
+                    val dst = instr.registerA
+                    if (b != null && c != null) {
+                        val folded = when (op) {
+                            Opcode.OR_INT -> b or c
+                            Opcode.AND_INT -> b and c
+                            else -> b xor c
+                        }
+                        if (pre[dst] == folded) return pre
+                        return pre.toMutableMap().apply { this[dst] = folded }
+                    }
+                }
+            }
+            Opcode.OR_INT_2ADDR, Opcode.AND_INT_2ADDR, Opcode.XOR_INT_2ADDR -> {
+                if (instr is TwoRegisterInstruction) {
+                    val a = pre[instr.registerA]
+                    val b = pre[instr.registerB]
+                    val dst = instr.registerA
+                    if (a != null && b != null) {
+                        val folded = when (op) {
+                            Opcode.OR_INT_2ADDR -> a or b
+                            Opcode.AND_INT_2ADDR -> a and b
+                            else -> a xor b
+                        }
+                        if (pre[dst] == folded) return pre
+                        return pre.toMutableMap().apply { this[dst] = folded }
+                    }
+                }
+            }
+            Opcode.OR_INT_LIT16, Opcode.OR_INT_LIT8,
+            Opcode.AND_INT_LIT16, Opcode.AND_INT_LIT8,
+            Opcode.XOR_INT_LIT16, Opcode.XOR_INT_LIT8 -> {
+                if (instr is TwoRegisterInstruction &&
+                    instr is com.android.tools.smali.dexlib2.iface.instruction.NarrowLiteralInstruction
+                ) {
+                    val b = pre[instr.registerB]
+                    val lit = instr.narrowLiteral
+                    val dst = instr.registerA
+                    if (b != null) {
+                        val folded = when (op) {
+                            Opcode.OR_INT_LIT16, Opcode.OR_INT_LIT8 -> b or lit
+                            Opcode.AND_INT_LIT16, Opcode.AND_INT_LIT8 -> b and lit
+                            else -> b xor lit
+                        }
+                        if (pre[dst] == folded) return pre
+                        return pre.toMutableMap().apply { this[dst] = folded }
+                    }
+                }
+            }
+            else -> {}
+        }
+
         if (DexUtils.writesNewValue(op) && instr is OneRegisterInstruction) {
             val reg = instr.registerA
             val killLo = reg in pre

@@ -42,7 +42,7 @@ data class ApiExplorerUiState(
 
 /** Categories of sensitive strings that represent API keys/tokens (vs other secrets). */
 val KEY_CATEGORIES = setOf(
-    "Google API Key", "Stripe Key", "Square Key", "Slack Token",
+    "API Key", "JWT", "Google API Key", "Stripe Key", "Square Key", "Slack Token",
     "GitHub Token", "GitLab Token", "Twilio Key", "SendGrid Key",
     "Mapbox Token", "Algolia Key", "Bearer Token"
 )

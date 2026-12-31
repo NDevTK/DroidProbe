@@ -126,13 +126,21 @@ class IntentBuilderViewModel(
                 val dexCategories = dex?.discoveredCategories ?: emptySet()
 
                 val extrasByComponent = discoveredExtras.groupBy { it.associatedComponent }
+                val discoveredCompActions = dex?.discoveredComponentActions ?: emptyMap()
                 val orderedBroadcasts = dex?.orderedBroadcasts ?: emptyList()
 
                 val targets = mutableListOf<LaunchableTarget>()
 
                 fun addTargets(components: List<ExportedComponent>, type: String) {
                     components.filter { it.isExported }.forEach { comp ->
-                        val allActions = comp.intentFilters.flatMap { it.actions }
+                        val manifestActions = comp.intentFilters.flatMap { it.actions }
+                        val bytecodeActions = buildList {
+                            discoveredCompActions[comp.name]?.let { addAll(it) }
+                            comp.targetActivity?.let { ta ->
+                                discoveredCompActions[ta]?.let { addAll(it) }
+                            }
+                        }
+                        val allActions = (manifestActions + bytecodeActions).distinct()
                         val allCategories = comp.intentFilters.flatMap { it.categories }
                         val allSchemes = comp.intentFilters.flatMap { it.dataSchemes }
 

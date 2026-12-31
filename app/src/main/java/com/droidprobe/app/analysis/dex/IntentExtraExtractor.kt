@@ -38,7 +38,8 @@ class IntentExtraExtractor(
         val keyParamWordOffset: Int,
         val inferredType: String,
         val isWrite: Boolean,
-        val intentParamWordOffset: Int? = null
+        val intentParamWordOffset: Int? = null,
+        val isIntentApi: Boolean = false
     )
 
     internal data class IntentTargetInfo(
@@ -49,7 +50,12 @@ class IntentExtraExtractor(
     private val results = mutableListOf<IntentInfo>()
     // Maps dedup key -> index in results list, for merging values
     private val resultIndex = mutableMapOf<String, Int>()
+    // Tracks "sourceClass:extraKey:extraType" for READ extras coming strictly from Intent APIs
+    // (excludes Bundle/SavedStateHandle so Fragment arguments are not misattributed to Activities)
+    private val intentReadExtraKeys = mutableSetOf<String>()
     private val discoveredActions = mutableSetOf<String>()
+    // Smali class -> actions observed via Intent.getAction() comparisons in that class
+    private val componentActionsByClass = mutableMapOf<String, MutableSet<String>>()
     private val discoveredCategories = mutableSetOf<String>()
     private val discoveredDataUris = mutableSetOf<String>()
     private val discoveredDataMimeTypes = mutableMapOf<String, String>() // uri -> mimeType
@@ -227,12 +233,14 @@ class IntentExtraExtractor(
                     isIntentGetExtra(ref) -> ExtraWrapperSummary(
                         keyParamWordOffset = keyWordOffset,
                         inferredType = getExtraTypeMap[ref.name] ?: "Unknown",
-                        isWrite = false
+                        isWrite = false,
+                        isIntentApi = true
                     )
                     isIntentHasExtra(ref) -> ExtraWrapperSummary(
                         keyParamWordOffset = keyWordOffset,
                         inferredType = "Unknown",
-                        isWrite = false
+                        isWrite = false,
+                        isIntentApi = true
                     )
                     isIntentPutExtra(ref) -> {
                         val recvReg = DexUtils.getArgReg(instr, 0)
@@ -240,7 +248,8 @@ class IntentExtraExtractor(
                             keyParamWordOffset = keyWordOffset,
                             inferredType = inferPutExtraType(ref),
                             isWrite = true,
-                            intentParamWordOffset = recvReg?.let { cfgIntentParams?.get(i)?.get(it) }
+                            intentParamWordOffset = recvReg?.let { cfgIntentParams?.get(i)?.get(it) },
+                            isIntentApi = true
                         )
                     }
                     isBundleGet(ref) -> ExtraWrapperSummary(
@@ -261,7 +270,8 @@ class IntentExtraExtractor(
                     isIntentCompatGet(ref) -> ExtraWrapperSummary(
                         keyParamWordOffset = keyWordOffset,
                         inferredType = INTENT_COMPAT_METHODS[ref.name] ?: "Unknown",
-                        isWrite = false
+                        isWrite = false,
+                        isIntentApi = true
                     )
                     isBundleCompatGet(ref) -> ExtraWrapperSummary(
                         keyParamWordOffset = keyWordOffset,
@@ -382,46 +392,54 @@ class IntentExtraExtractor(
         return null
     }
 
-    fun resolveSuperclassExtras(): List<IntentInfo> {
-        val subclassMap = mutableMapOf<String, MutableSet<String>>()
-        for (compClass in componentClasses) {
-            var current: String? = classHierarchy[compClass]
-            val visited = mutableSetOf(compClass)
-            while (current != null && visited.add(current)) {
-                subclassMap.getOrPut(current) { mutableSetOf() }.add(compClass)
-                current = classHierarchy[current]
-            }
-        }
+    fun resolveSuperclassExtras(
+        helperToExportedComponents: Map<String, Set<String>> = emptyMap()
+    ): List<IntentInfo> {
+        val subclassMap = buildComponentSubclassMap()
 
         val additional = mutableListOf<IntentInfo>()
         val toRemove = mutableSetOf<Int>()
 
         for ((idx, result) in results.withIndex()) {
-            if (result.associatedComponent != null) continue
+            val ownComponentJava = resolveComponent(result.sourceClass)?.let { smaliToJava(it) }
+            // Skip extras explicitly attributed to a different target component (e.g. outgoing putExtra)
+            if (result.associatedComponent != null && result.associatedComponent != ownComponentJava) continue
 
-            // Check direct sourceClass AND outer classes (e.g. BaseActivity$onCreate$1 -> BaseActivity)
-            var descendants = subclassMap[result.sourceClass]
-            if (descendants.isNullOrEmpty()) {
-                var outer = result.sourceClass
-                while (true) {
-                    val dollar = outer.lastIndexOf('$')
-                    if (dollar <= 0) break
-                    outer = outer.substring(0, dollar) + ";"
-                    descendants = subclassMap[outer]
-                    if (!descendants.isNullOrEmpty()) break
-                }
-            }
-
+            // 1. Check direct sourceClass AND outer classes in component superclass hierarchy.
+            //    A base component may itself be declared in AndroidManifest.xml (non-exported or exported)
+            //    while also having manifest-declared subclasses that inherit its extras.
+            val descendants = findComponentDescendants(result.sourceClass, subclassMap)
             if (!descendants.isNullOrEmpty()) {
-                toRemove.add(idx)
+                if (result.associatedComponent == null) {
+                    toRemove.add(idx)
+                }
                 for (comp in descendants) {
                     val compJava = smaliToJava(comp)
-                    additional.add(result.copy(associatedComponent = compJava))
+                    if (compJava != result.associatedComponent) {
+                        additional.add(result.copy(associatedComponent = compJava))
+                    }
+                }
+                continue
+            }
+
+            if (result.associatedComponent != null) continue
+
+            // 2. For READ extras coming strictly from Intent APIs in helper classes reached from
+            //    exported components via directed IPC call graph, attribute to calling component(s)
+            if (helperToExportedComponents.isNotEmpty() &&
+                "${result.sourceClass}:${result.extraKey}:${result.extraType}" in intentReadExtraKeys
+            ) {
+                val callers = findHelperCallers(result.sourceClass, helperToExportedComponents)
+                if (!callers.isNullOrEmpty()) {
+                    toRemove.add(idx)
+                    for (compJava in callers) {
+                        additional.add(result.copy(associatedComponent = compJava))
+                    }
                 }
             }
         }
 
-        if (toRemove.isNotEmpty()) {
+        if (toRemove.isNotEmpty() || additional.isNotEmpty()) {
             val kept = results.filterIndexed { idx, _ -> idx !in toRemove }
             results.clear()
             resultIndex.clear()
@@ -446,6 +464,85 @@ class IntentExtraExtractor(
         }
 
         return results.toList()
+    }
+
+    /**
+     * Resolve bytecode-discovered `Intent.getAction()` comparisons to component names
+     * (direct component, superclass descendants, and directed IPC helper callers).
+     */
+    fun resolveComponentActions(
+        helperToExportedComponents: Map<String, Set<String>> = emptyMap()
+    ): Map<String, List<String>> {
+        if (componentActionsByClass.isEmpty()) return emptyMap()
+        val subclassMap = buildComponentSubclassMap()
+        val resolved = mutableMapOf<String, MutableSet<String>>()
+
+        for ((cls, actions) in componentActionsByClass) {
+            if (actions.isEmpty()) continue
+            val direct = resolveComponent(cls)
+            if (direct != null) {
+                resolved.getOrPut(smaliToJava(direct)) { linkedSetOf() }.addAll(actions)
+            }
+            val descendants = findComponentDescendants(cls, subclassMap)
+            if (!descendants.isNullOrEmpty()) {
+                for (comp in descendants) {
+                    resolved.getOrPut(smaliToJava(comp)) { linkedSetOf() }.addAll(actions)
+                }
+            }
+            if (direct == null && descendants.isNullOrEmpty()) {
+                val callers = findHelperCallers(cls, helperToExportedComponents)
+                if (!callers.isNullOrEmpty()) {
+                    for (compJava in callers) {
+                        resolved.getOrPut(compJava) { linkedSetOf() }.addAll(actions)
+                    }
+                }
+            }
+        }
+
+        return resolved.mapValues { (_, acts) -> acts.sorted() }
+    }
+
+    private fun buildComponentSubclassMap(): Map<String, Set<String>> {
+        val subclassMap = mutableMapOf<String, MutableSet<String>>()
+        for (compClass in componentClasses) {
+            var current: String? = classHierarchy[compClass]
+            val visited = mutableSetOf(compClass)
+            while (current != null && visited.add(current)) {
+                subclassMap.getOrPut(current) { mutableSetOf() }.add(compClass)
+                current = classHierarchy[current]
+            }
+        }
+        return subclassMap
+    }
+
+    private fun findComponentDescendants(
+        smaliClass: String,
+        subclassMap: Map<String, Set<String>>
+    ): Set<String>? {
+        subclassMap[smaliClass]?.takeIf { it.isNotEmpty() }?.let { return it }
+        var outer = smaliClass
+        while (true) {
+            val dollar = outer.lastIndexOf('$')
+            if (dollar <= 0) break
+            outer = outer.substring(0, dollar) + ";"
+            subclassMap[outer]?.takeIf { it.isNotEmpty() }?.let { return it }
+        }
+        return null
+    }
+
+    private fun findHelperCallers(
+        smaliClass: String,
+        helperToExportedComponents: Map<String, Set<String>>
+    ): Set<String>? {
+        helperToExportedComponents[smaliClass]?.takeIf { it.isNotEmpty() }?.let { return it }
+        var outer = smaliClass
+        while (true) {
+            val dollar = outer.lastIndexOf('$')
+            if (dollar <= 0) break
+            outer = outer.substring(0, dollar) + ";"
+            helperToExportedComponents[outer]?.takeIf { it.isNotEmpty() }?.let { return it }
+        }
+        return null
     }
 
     private fun hasRelevantCalls(instructions: List<Instruction>): Boolean {
@@ -502,14 +599,15 @@ class IntentExtraExtractor(
 
             when {
                 isIntentGetExtra(ref) -> handleGetExtra(ref, instructions, i, classDef, method, cfgStrings, cfgInts, cfg.successors)
-                isIntentHasExtra(ref) -> handleKeyPresenceCheck(instructions, i, classDef, method, cfgStrings)
+                isIntentHasExtra(ref) -> handleKeyPresenceCheck(instructions, i, classDef, method, cfgStrings, isIntentApiRead = true)
                 isIntentPutExtra(ref) -> handlePutExtra(ref, instructions, i, classDef, method, cfgStrings, cfgInts, intentTargetsAt)
                 isBundleGet(ref) -> handleBundleGet(ref, instructions, i, classDef, method, cfgStrings, cfgInts, cfg.successors)
                 isBundlePut(ref) -> handleBundlePut(ref, instructions, i, classDef, method, cfgStrings, cfgInts)
-                isBundleContainsKey(ref) -> handleKeyPresenceCheck(instructions, i, classDef, method, cfgStrings)
-                isIntentCompatGet(ref) -> handleCompatGet(INTENT_COMPAT_METHODS[ref.name] ?: "Unknown", instructions, i, classDef, method, cfgStrings)
-                isBundleCompatGet(ref) -> handleCompatGet(BUNDLE_COMPAT_METHODS[ref.name] ?: "Unknown", instructions, i, classDef, method, cfgStrings)
+                isBundleContainsKey(ref) -> handleKeyPresenceCheck(instructions, i, classDef, method, cfgStrings, isIntentApiRead = false)
+                isIntentCompatGet(ref) -> handleCompatGet(INTENT_COMPAT_METHODS[ref.name] ?: "Unknown", instructions, i, classDef, method, cfgStrings, isIntentApiRead = true)
+                isBundleCompatGet(ref) -> handleCompatGet(BUNDLE_COMPAT_METHODS[ref.name] ?: "Unknown", instructions, i, classDef, method, cfgStrings, isIntentApiRead = false)
                 isSavedStateHandleAccess(ref) -> handleSavedStateHandle(ref, instructions, i, classDef, method, cfgStrings, cfgInts, cfg.successors)
+                isGetAction(ref) -> handleGetAction(instructions, i, classDef, cfgStrings, cfg.successors)
                 isSetAction(ref) -> handleSetAction(instructions, i, cfgStrings)
                 isAddCategory(ref) -> handleAddCategory(instructions, i, cfgStrings)
                 isSetData(ref) -> handleSetData(instructions, i, cfg, cfgStrings)
@@ -795,6 +893,11 @@ class IntentExtraExtractor(
             ref.parameterTypes.isNotEmpty() &&
             ref.parameterTypes[0] == "Ljava/lang/String;"
 
+    private fun isGetAction(ref: MethodReference): Boolean =
+        ref.definingClass == "Landroid/content/Intent;" &&
+            ref.name == "getAction" &&
+            ref.parameterTypes.isEmpty()
+
     private fun isSetAction(ref: MethodReference): Boolean =
         ref.definingClass == "Landroid/content/Intent;" && ref.name == "setAction"
 
@@ -853,7 +956,7 @@ class IntentExtraExtractor(
             }
         }
 
-        addResult(key, type, classDef, method, values, defaultValue)
+        addResult(key, type, classDef, method, values, defaultValue, isIntentApiRead = true)
     }
 
     private fun extractDefaultValue(
@@ -984,11 +1087,12 @@ class IntentExtraExtractor(
         callIndex: Int,
         classDef: DexBackedClassDef,
         method: DexBackedMethod,
-        cfgStrings: Array<Map<Int, String>?>
+        cfgStrings: Array<Map<Int, String>?>,
+        isIntentApiRead: Boolean = false
     ) {
         val keyReg = DexUtils.getArgReg(instructions[callIndex], 1) ?: return
         val key = cfgStrings[callIndex]?.get(keyReg) ?: return
-        addResult(key, type, classDef, method)
+        addResult(key, type, classDef, method, isIntentApiRead = isIntentApiRead)
     }
 
     private fun handleSavedStateHandle(
@@ -1016,11 +1120,12 @@ class IntentExtraExtractor(
         callIndex: Int,
         classDef: DexBackedClassDef,
         method: DexBackedMethod,
-        cfgStrings: Array<Map<Int, String>?>
+        cfgStrings: Array<Map<Int, String>?>,
+        isIntentApiRead: Boolean = false
     ) {
         val keyReg = DexUtils.getArgReg(instructions[callIndex], 1) ?: return
         val key = cfgStrings[callIndex]?.get(keyReg) ?: return
-        addResult(key, "Unknown", classDef, method)
+        addResult(key, "Unknown", classDef, method, isIntentApiRead = isIntentApiRead)
     }
 
     private fun handleWrapperCall(
@@ -1062,7 +1167,24 @@ class IntentExtraExtractor(
                 values.addAll(ForwardValueScanner.resolveEnumValues(classIndex, instructions, callIndex + 2, resultReg, successors))
             }
         }
-        addResult(key, wrapper.inferredType, classDef, method, values)
+        addResult(key, wrapper.inferredType, classDef, method, values, isIntentApiRead = wrapper.isIntentApi)
+    }
+
+    private fun handleGetAction(
+        instructions: List<Instruction>,
+        callIndex: Int,
+        classDef: DexBackedClassDef,
+        cfgStrings: Array<Map<Int, String>?>,
+        successors: Array<IntArray>
+    ) {
+        val resultReg = ForwardValueScanner.getMoveResultRegister(instructions, callIndex) ?: return
+        val scan = ForwardValueScanner.scanStringValues(instructions, callIndex + 2, resultReg, cfgStrings, successors)
+        val actions = scan.values.filter { act ->
+            act.length in 3..200 && act.none { it.isWhitespace() }
+        }
+        if (actions.isEmpty()) return
+        discoveredActions.addAll(actions)
+        componentActionsByClass.getOrPut(classDef.type) { linkedSetOf() }.addAll(actions)
     }
 
     private fun handleSetAction(
@@ -1239,8 +1361,12 @@ class IntentExtraExtractor(
         values: List<String> = emptyList(),
         defaultValue: String? = null,
         overrideComponentJava: String? = null,
-        associatedAction: String? = null
+        associatedAction: String? = null,
+        isIntentApiRead: Boolean = false
     ) {
+        if (isIntentApiRead) {
+            intentReadExtraKeys.add("${classDef.type}:$key:$type")
+        }
         val componentJava = overrideComponentJava
             ?: resolveComponent(classDef.type)?.let { smaliToJava(it) }
 

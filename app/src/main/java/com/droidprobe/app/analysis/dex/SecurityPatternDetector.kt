@@ -66,6 +66,8 @@ class SecurityPatternDetector(
         var hasWebSettings = false
         var hasParcelableSource = false
         var hasPathSource = false
+        var hasPendingIntent = false
+        var hasSslProceed = false
         for (instr in instructions) {
             val ref = (instr as? ReferenceInstruction)?.reference as? MethodReference ?: continue
             val dc = ref.definingClass
@@ -80,12 +82,19 @@ class SecurityPatternDetector(
                 (mn == "getLastPathSegment" || mn == "getPath")
             ) {
                 hasPathSource = true
+            } else if (dc == "Landroid/app/PendingIntent;" && mn in PENDING_INTENT_FACTORY_METHODS) {
+                hasPendingIntent = true
+            } else if (dc == "Landroid/webkit/SslErrorHandler;" && mn == "proceed") {
+                hasSslProceed = true
             }
         }
-        if (!hasWebSettings && !hasParcelableSource && !hasPathSource) return
+        if (!hasWebSettings && !hasParcelableSource && !hasPathSource && !hasPendingIntent && !hasSslProceed) return
 
-        val cfg = ctx?.cfg ?: MethodCFG(instructions, tryBlocks)
+        val cfg by lazy(LazyThreadSafetyMode.NONE) { ctx?.cfg ?: MethodCFG(instructions, tryBlocks) }
         val cfgInts by lazy(LazyThreadSafetyMode.NONE) { ctx?.cfgInts ?: cfg.computeIntRegisters() }
+        val pendingIntentAnalysis by lazy(LazyThreadSafetyMode.NONE) {
+            analyzeLocalIntentExplicitness(instructions, cfg)
+        }
 
         for ((index, instr) in instructions.withIndex()) {
             if (instr !is ReferenceInstruction) continue
@@ -122,6 +131,31 @@ class SecurityPatternDetector(
                             )
                         )
                     }
+                }
+
+                // WebView SslErrorHandler.proceed() (TLS MITM vulnerability)
+                defClass == "Landroid/webkit/SslErrorHandler;" && calleeName == "proceed" -> {
+                    results.add(
+                        DetectedPattern(
+                            category = "SSL_ERROR_PROCEED",
+                            detail = "SslErrorHandler.proceed() ignores TLS certificate errors",
+                            sourceClass = classType,
+                            sourceMethod = methodName
+                        )
+                    )
+                }
+
+                // Mutable / unflagged PendingIntent wrapping a provably implicit locally-constructed Intent
+                defClass == "Landroid/app/PendingIntent;" && calleeName in PENDING_INTENT_FACTORY_METHODS -> {
+                    checkPendingIntentMutability(
+                        instr = instr,
+                        ref = ref,
+                        index = index,
+                        cfgInts = cfgInts,
+                        intentAnalysis = pendingIntentAnalysis,
+                        classType = classType,
+                        methodName = methodName
+                    )
                 }
 
                 // Intent redirection: CFG forward taint from getParcelableExtra -> launch sink
@@ -466,6 +500,151 @@ class SecurityPatternDetector(
         }
     }
 
+    private data class LocalIntentExplicitness(
+        val regObjectsAt: Array<Map<Int, Set<Int>>?>,
+        val localIntentAllocIds: Set<Int>,
+        val explicitIntentIds: Set<Int>
+    )
+
+    /**
+     * Track locally-allocated `Intent` objects (`new-instance Landroid/content/Intent;`) via CFG
+     * object IDs and determine which ones are made explicit (`Intent(ctx, Cls)`, `setClass`,
+     * `setClassName`, `setComponent`, `setPackage`, or `Intent(explicitIntent)` copy).
+     */
+    private fun analyzeLocalIntentExplicitness(
+        instructions: List<Instruction>,
+        cfg: MethodCFG
+    ): LocalIntentExplicitness {
+        val localIntentIds = mutableSetOf<Int>()
+        for ((i, instr) in instructions.withIndex()) {
+            if (instr.opcode == Opcode.NEW_INSTANCE && instr is ReferenceInstruction &&
+                (instr.reference as? TypeReference)?.type == "Landroid/content/Intent;"
+            ) {
+                localIntentIds.add(i)
+            }
+        }
+        if (localIntentIds.isEmpty()) {
+            return LocalIntentExplicitness(arrayOfNulls(instructions.size), emptySet(), emptySet())
+        }
+
+        val regObjectsAt = cfg.computeObjectIds(
+            allocateUnknownCallResults = true
+        ) { _, prev, prevRef, pre ->
+            if (prevRef.definingClass == "Landroid/content/Intent;" &&
+                prevRef.returnType == "Landroid/content/Intent;"
+            ) {
+                DexUtils.getArgReg(prev, 0)?.let { pre[it] }
+            } else null
+        }
+
+        val explicitIds = mutableSetOf<Int>()
+        val copyEdges = mutableMapOf<Int, MutableSet<Int>>() // srcId -> dstIds
+
+        for ((i, instr) in instructions.withIndex()) {
+            val pre = regObjectsAt[i] ?: continue
+            val ref = (instr as? ReferenceInstruction)?.reference as? MethodReference ?: continue
+            if (ref.definingClass != "Landroid/content/Intent;") continue
+            val intentIds = DexUtils.getArgReg(instr, 0)?.let { pre[it] } ?: continue
+
+            when (ref.name) {
+                "<init>" -> {
+                    val params = ref.parameterTypes.map { it.toString() }
+                    when {
+                        params.contains("Ljava/lang/Class;") -> explicitIds.addAll(intentIds)
+                        params == listOf("Landroid/content/Intent;") -> {
+                            val srcIds = DexUtils.getArgReg(instr, 1)?.let { pre[it] }
+                            if (!srcIds.isNullOrEmpty()) {
+                                for (src in srcIds) {
+                                    // If source Intent was not locally allocated (came from param/field/call),
+                                    // conservatively treat the copy as explicit to avoid false positives
+                                    if (src !in localIntentIds) {
+                                        explicitIds.addAll(intentIds)
+                                    } else {
+                                        copyEdges.getOrPut(src) { mutableSetOf() }.addAll(intentIds)
+                                    }
+                                }
+                            } else {
+                                explicitIds.addAll(intentIds)
+                            }
+                        }
+                    }
+                }
+                "setClass", "setClassName", "setComponent", "setPackage", "setSelector" -> {
+                    explicitIds.addAll(intentIds)
+                }
+            }
+        }
+
+        // Propagate explicitness across Intent(Intent) copy edges
+        if (copyEdges.isNotEmpty() && explicitIds.isNotEmpty()) {
+            val queue = ArrayDeque(explicitIds)
+            while (queue.isNotEmpty()) {
+                val cur = queue.removeFirst()
+                for (dst in copyEdges[cur].orEmpty()) {
+                    if (explicitIds.add(dst)) queue.add(dst)
+                }
+            }
+        }
+
+        return LocalIntentExplicitness(regObjectsAt, localIntentIds, explicitIds)
+    }
+
+    private fun checkPendingIntentMutability(
+        instr: Instruction,
+        ref: MethodReference,
+        index: Int,
+        cfgInts: Array<Map<Int, Int>?>,
+        intentAnalysis: LocalIntentExplicitness,
+        classType: String,
+        methodName: String
+    ) {
+        val intentParamIdx = ref.parameterTypes.indexOfFirst { it.toString() == "Landroid/content/Intent;" }
+        if (intentParamIdx < 0) return
+        val flagParamIdx = ref.parameterTypes.indexOfLast { it.toString() == "I" }
+        if (flagParamIdx < 0) return
+
+        val intentWord = DexUtils.paramIndexToWordPos(ref.parameterTypes, isStatic = true, paramIndex = intentParamIdx)
+        val flagWord = DexUtils.paramIndexToWordPos(ref.parameterTypes, isStatic = true, paramIndex = flagParamIdx)
+
+        val intentReg = DexUtils.getArgReg(instr, intentWord) ?: return
+        val flagReg = DexUtils.getArgReg(instr, flagWord) ?: return
+
+        val flags = cfgInts[index]?.get(flagReg) ?: return
+        val isExplicitlyMutable = (flags and FLAG_MUTABLE) != 0
+        val isImmutable = (flags and FLAG_IMMUTABLE) != 0
+        if (isImmutable && !isExplicitlyMutable) return
+
+        // Only flag when every object ID reaching the Intent argument is a locally-allocated
+        // implicit Intent (none marked explicit via setClass/setComponent/setPackage/Intent(ctx, Cls))
+        val objIds = intentAnalysis.regObjectsAt[index]?.get(intentReg) ?: return
+        if (objIds.isEmpty()) return
+        val allLocalImplicit = objIds.all { id ->
+            id in intentAnalysis.localIntentAllocIds && id !in intentAnalysis.explicitIntentIds
+        }
+        if (!allLocalImplicit) return
+
+        val hexFlags = "0x${flags.toString(16)}"
+        if (isExplicitlyMutable) {
+            results.add(
+                DetectedPattern(
+                    category = "MUTABLE_IMPLICIT_PENDING_INTENT",
+                    detail = "PendingIntent.${ref.name}() with FLAG_MUTABLE ($hexFlags) wraps an implicit Intent",
+                    sourceClass = classType,
+                    sourceMethod = methodName
+                )
+            )
+        } else {
+            results.add(
+                DetectedPattern(
+                    category = "UNFLAGGED_IMPLICIT_PENDING_INTENT",
+                    detail = "PendingIntent.${ref.name}() without FLAG_IMMUTABLE ($hexFlags) wraps an implicit Intent",
+                    sourceClass = classType,
+                    sourceMethod = methodName
+                )
+            )
+        }
+    }
+
     private fun isContentProviderClass(className: String): Boolean {
         var current: String? = className
         val visited = mutableSetOf<String>()
@@ -479,6 +658,13 @@ class SecurityPatternDetector(
     }
 
     companion object {
+        private const val FLAG_MUTABLE = 0x02000000
+        private const val FLAG_IMMUTABLE = 0x04000000
+
+        private val PENDING_INTENT_FACTORY_METHODS = setOf(
+            "getActivity", "getBroadcast", "getService", "getForegroundService"
+        )
+
         private val FILE_ACCESS_METHODS = setOf(
             "setAllowFileAccess",
             "setAllowFileAccessFromFileURLs",

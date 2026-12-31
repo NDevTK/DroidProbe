@@ -64,6 +64,12 @@ class SecurityAnalyzer {
         // 5. Internal permission escalation (unprotected exported component -> permission-guarded component)
         checkPermissionEscalation(manifest, dex, warnings)
 
+        // 6. Exported or unprotected custom-action dynamic BroadcastReceivers
+        checkDynamicReceivers(dex.dynamicReceivers, warnings)
+
+        // 7. WebView @JavascriptInterface bridges
+        checkWebViewBridges(dex.webViewBridges, exportedSmali, exportedBySmali, helperToExportedComponent, warnings)
+
         return warnings.sortedWith(compareBy({ it.severity.ordinal }, { it.category }))
     }
 
@@ -177,6 +183,57 @@ class SecurityAnalyzer {
                     }
                 }
 
+                "SSL_ERROR_PROCEED" -> {
+                    if (seen.add("SSL_ERROR_PROCEED:${pattern.sourceClass}:${pattern.sourceMethod}")) {
+                        warnings.add(
+                            SecurityWarning(
+                                severity = Severity.HIGH,
+                                category = "SSL_ERROR_PROCEED",
+                                title = "WebView ignores TLS certificate errors",
+                                description = "SslErrorHandler.proceed() bypasses HTTPS certificate validation, " +
+                                    "allowing active network attackers to intercept WebView traffic.",
+                                componentName = componentName,
+                                sourceClass = pattern.sourceClass,
+                                evidence = pattern.detail
+                            )
+                        )
+                    }
+                }
+
+                "MUTABLE_IMPLICIT_PENDING_INTENT" -> {
+                    if (seen.add("MUTABLE_IMPLICIT_PENDING_INTENT:${pattern.sourceClass}:${pattern.sourceMethod}")) {
+                        warnings.add(
+                            SecurityWarning(
+                                severity = Severity.HIGH,
+                                category = "MUTABLE_IMPLICIT_PENDING_INTENT",
+                                title = "Mutable PendingIntent with implicit Intent",
+                                description = "A PendingIntent created with FLAG_MUTABLE wraps an implicit Intent with no target component or package. " +
+                                    "A malicious app can intercept the broadcast/intent and mutate its destination or extras.",
+                                componentName = componentName,
+                                sourceClass = pattern.sourceClass,
+                                evidence = pattern.detail
+                            )
+                        )
+                    }
+                }
+
+                "UNFLAGGED_IMPLICIT_PENDING_INTENT" -> {
+                    if (seen.add("UNFLAGGED_IMPLICIT_PENDING_INTENT:${pattern.sourceClass}:${pattern.sourceMethod}")) {
+                        warnings.add(
+                            SecurityWarning(
+                                severity = Severity.MEDIUM,
+                                category = "MUTABLE_IMPLICIT_PENDING_INTENT",
+                                title = "PendingIntent without FLAG_IMMUTABLE wraps implicit Intent",
+                                description = "A PendingIntent omits FLAG_IMMUTABLE while wrapping an implicit Intent. " +
+                                    "On Android versions below API 31 (or targetSdk < 31), this defaults to mutable and can be hijacked.",
+                                componentName = componentName,
+                                sourceClass = pattern.sourceClass,
+                                evidence = pattern.detail
+                            )
+                        )
+                    }
+                }
+
                 "INTENT_REDIRECTION" -> {
                     if (seen.add("INTENT_REDIRECTION:${pattern.sourceClass}:${pattern.sourceMethod}")) {
                         val severity = if (isInExported) Severity.CRITICAL else Severity.HIGH
@@ -214,6 +271,86 @@ class SecurityAnalyzer {
             }
         }
     }
+
+    private fun checkDynamicReceivers(
+        dynamicReceivers: List<com.droidprobe.app.data.model.DynamicReceiverInfo>,
+        warnings: MutableList<SecurityWarning>
+    ) {
+        val seen = mutableSetOf<String>()
+        for (rec in dynamicReceivers) {
+            if (rec.isExported == false) continue
+            if (rec.permission != null) continue
+            val customActions = rec.actions.filter { !isSystemBroadcastAction(it) }
+            if (customActions.isEmpty()) continue
+
+            val key = "${rec.registeringClass}|${rec.receiverClass.orEmpty()}|${customActions.joinToString(",")}"
+            if (!seen.add(key)) continue
+
+            val regJava = rec.registeringClass.removePrefix("L").removeSuffix(";").replace('/', '.')
+            val severity = if (rec.isExported == true) Severity.HIGH else Severity.MEDIUM
+            val flagDesc = if (rec.isExported == true) "with RECEIVER_EXPORTED" else "without RECEIVER_NOT_EXPORTED"
+            warnings.add(
+                SecurityWarning(
+                    severity = severity,
+                    category = "EXPORTED_DYNAMIC_RECEIVER",
+                    title = "Unprotected dynamic BroadcastReceiver",
+                    description = "${regJava.substringAfterLast('.')} dynamically registers a receiver $flagDesc " +
+                        "and no permission guard for custom action(s): ${customActions.joinToString()}. " +
+                        "Any app can send forged broadcasts to trigger it while active.",
+                    componentName = regJava,
+                    sourceClass = rec.registeringClass,
+                    evidence = customActions.joinToString()
+                )
+            )
+        }
+    }
+
+    private fun checkWebViewBridges(
+        bridges: List<com.droidprobe.app.data.model.WebViewBridgeInfo>,
+        exportedSmali: Set<String>,
+        exportedBySmali: Map<String, String>,
+        helperToExportedComponent: Map<String, String>,
+        warnings: MutableList<SecurityWarning>
+    ) {
+        val seen = mutableSetOf<String>()
+        for (bridge in bridges) {
+            if (bridge.exposedMethods.isEmpty() && bridge.jsObjectName == null) continue
+            val dedup = "${bridge.hostClass}|${bridge.jsObjectName.orEmpty()}|${bridge.bridgeClass}"
+            if (!seen.add(dedup)) continue
+
+            val componentName = resolveExportedComponent(
+                bridge.hostClass, exportedBySmali, helperToExportedComponent
+            )
+            val isInExported = bridge.hostClass in exportedSmali || componentName != null
+            val severity = if (isInExported) Severity.HIGH else Severity.MEDIUM
+            val jsLabel = bridge.jsObjectName?.let { "window.$it" } ?: bridge.bridgeClass.substringAfterLast('/').removeSuffix(";")
+            val methodsStr = if (bridge.exposedMethods.isNotEmpty()) {
+                bridge.exposedMethods.joinToString(", ")
+            } else {
+                "(methods in ${bridge.bridgeClass})"
+            }
+            warnings.add(
+                SecurityWarning(
+                    severity = severity,
+                    category = "WEBVIEW_JS_BRIDGE",
+                    title = "WebView JavaScript bridge ($jsLabel)",
+                    description = "Exposes native Java/Kotlin methods to WebView JavaScript via @JavascriptInterface. " +
+                        "If untrusted or attacker-controlled web content loads in this WebView, it can invoke these native methods." +
+                        if (isInExported) " Reachable from exported component." else "",
+                    componentName = componentName,
+                    sourceClass = bridge.hostClass,
+                    evidence = "$jsLabel → $methodsStr"
+                )
+            )
+        }
+    }
+
+    private fun isSystemBroadcastAction(action: String): Boolean =
+        action.startsWith("android.") ||
+            action.startsWith("com.android.") ||
+            action.startsWith("androidx.") ||
+            action.startsWith("com.google.android.c2dm.") ||
+            action.startsWith("com.google.android.gms.")
 
     private fun checkBroadFileProvider(
         paths: List<FileProviderInfo>,

@@ -16,16 +16,18 @@ import com.android.tools.smali.dexlib2.iface.reference.TypeReference
 import com.android.tools.smali.dexlib2.iface.value.ArrayEncodedValue
 import com.android.tools.smali.dexlib2.iface.value.StringEncodedValue
 import com.droidprobe.app.data.model.ApiEndpoint
+import com.droidprobe.app.data.model.SensitiveString
 
 private val PRINTF_SPECIFIER_REGEX = Regex("""%(?:\d+\$)?(?:[-+# 0,(]*\d*(?:\.\d+)?)?[sdflLx]""")
 
 /**
  * Extracts API endpoints from DEX bytecode using multiple strategies:
- * 1. Retrofit annotations (@GET, @POST, @HTTP, @Url, etc.) — including R8-obfuscated annotations & builders
+ * 1. Retrofit annotations (@GET, @POST, @HTTP, @Url, etc.) — including R8-obfuscated annotations,
+ *    builders, 1-hop baseUrl getters, call-site @Url path resolution, and credential-param key extraction
  * 2. OkHttp Request.Builder (url, method/post/put/delete/patch, headers) & HttpUrl.Builder (incl. R8-obfuscated)
- * 3. java.net.URL + HttpURLConnection (setRequestMethod, setRequestProperty/addRequestProperty)
+ * 3. java.net.URL + HttpURLConnection (setRequestMethod, setRequestProperty/addRequestProperty, String.format/StringBuilder URLs)
  * 4. StringBuilder concatenation & Uri.Builder chains
- * 5. String.format() calls & field URL templates
+ * 5. String.format() calls (with CFG Object[] arg substitution) & field URL templates
  * 6. Literal URL strings (fallback via StringConstantCollector)
  */
 class UrlExtractor(
@@ -45,7 +47,7 @@ class UrlExtractor(
         val queryParamValues: Map<String, Set<String>> = emptyMap()
     )
 
-    private data class HttpUrlBuilderState(
+    internal data class HttpUrlBuilderState(
         val schemes: Set<String> = emptySet(),
         val hosts: Set<String> = emptySet(),
         val ports: Set<Int> = emptySet(),
@@ -59,6 +61,31 @@ class UrlExtractor(
     private data class RetrofitFactoryWrapper(
         val urlWordOffset: Int,
         val classWordOffset: Int
+    )
+
+    private data class RetrofitMethodMeta(
+        val interfaceClass: String,
+        val methodName: String,
+        val httpMethod: String?,
+        val declaredPath: String,
+        val isDynamicUrl: Boolean,
+        val urlParamWordOffset: Int?,
+        val credentialParams: List<Pair<Int, String>>, // (wordOffset, header/query param name)
+        val endpointTemplate: ApiEndpoint
+    )
+
+    private data class DynamicUrlDiscovery(
+        val fullUrl: String,
+        val baseUrl: String,
+        val path: String,
+        val queryParams: Set<String> = emptySet(),
+        val queryParamExamples: Map<String, Set<String>> = emptyMap()
+    )
+
+    private data class SinkKeyEntry(
+        val value: String,
+        val sourceClass: String,
+        val associatedUrls: MutableSet<String> = linkedSetOf()
     )
 
     // Pre-indexed superclass/interface -> direct subclasses/implementors (avoids O(|classIndex|) scans)
@@ -75,8 +102,22 @@ class UrlExtractor(
 
     // Retrofit base URLs discovered in Pass 1.5 (builder class → baseUrl)
     private val retrofitBaseUrls = mutableMapOf<String, String>()
-    // Retrofit interface → baseUrl mapping (from create() / factory wrapper analysis)
-    private val retrofitInterfaceBaseUrls = mutableMapOf<String, String>()
+    // Retrofit interface → baseUrls mapping (from create() / factory wrapper / 1-hop getter analysis)
+    private val retrofitInterfaceBaseUrls = mutableMapOf<String, MutableSet<String>>()
+
+    // Pass 1.5 Retrofit interface method metadata keyed by "Liface;->name(params)"
+    private val retrofitMethodMeta = mutableMapOf<String, RetrofitMethodMeta>()
+    // Retrofit interface method signature -> resolved full URL(s) for flow analysis
+    private val retrofitMethodUrls = mutableMapOf<String, MutableSet<String>>()
+    // Call-site resolved paths/URLs for @Url Retrofit methods
+    private val dynamicUrlDiscoveries = mutableMapOf<String, MutableList<DynamicUrlDiscovery>>()
+
+    // Sink-discovered public API keys (from credential-named HTTP headers/query params/Retrofit args)
+    private val sinkDiscoveredKeys = linkedMapOf<String, SinkKeyEntry>()
+
+    // Caches for 1-2 hop String getter & instance field initializer resolution
+    private val stringGetterReturnCache = mutableMapOf<String, List<String>>()
+    private val instanceStringFieldCache = mutableMapOf<String, List<String>>()
 
     // All discovered endpoints, keyed by httpMethod|fullUrl|sourceClass for dedup
     private val endpoints = mutableMapOf<String, ApiEndpoint>()
@@ -144,6 +185,15 @@ class UrlExtractor(
 
     fun getDiscoveredOkHttpHeaderMethods(): Set<String> = okhttpHeaderMethods.toSet()
     fun getDiscoveredOkHttpUrlMethods(): Set<String> = okhttpUrlMethods.toSet()
+    fun getRetrofitMethodUrls(): Map<String, Set<String>> = retrofitMethodUrls.mapValues { it.value.toSet() }
+    fun getSinkDiscoveredKeys(): List<SensitiveString> = sinkDiscoveredKeys.values.map { entry ->
+        SensitiveString(
+            value = entry.value,
+            category = "API Key",
+            sourceClass = entry.sourceClass,
+            associatedUrls = entry.associatedUrls.sorted()
+        )
+    }
 
     /**
      * Pass 1.4: Structurally fingerprint R8-obfuscated Retrofit 2 annotations/builders/factories
@@ -869,12 +919,12 @@ class UrlExtractor(
                 if (key in retrofitBaseUrlMethods && ref.parameterTypes.size == 1) {
                     val recvReg = DexUtils.getArgReg(instr, 0)
                     val argReg = DexUtils.getArgReg(instr, 1)
-                    val url = argReg?.let { stringRegs[i]?.get(it) }
-                    if (url != null) {
+                    val urls = argReg?.let { resolveHttpUrlsAt(instructions, cfg, stringRegs, i, it) }.orEmpty()
+                    for (url in urls) {
                         retrofitBaseUrls[className] = url
                         val recvIds = recvReg?.let { pre[it] }
                         if (!recvIds.isNullOrEmpty()) {
-                            for (id in recvIds) urlsByObject.getOrPut(id) { mutableSetOf() }.add(url)
+                            for (id in recvIds) urlsByObject.getOrPut(id) { linkedSetOf() }.add(url)
                         }
                         DexDebugLog.log("[UrlExtractor] Retrofit baseUrl in $className: $url")
                     }
@@ -896,11 +946,12 @@ class UrlExtractor(
                     val objUrls = recvReg?.let { r ->
                         regObjectsAt[i]?.get(r)?.flatMap { id -> urlsByObject[id].orEmpty() }
                     }.orEmpty().distinct()
-                    val resolvedUrl = objUrls.firstOrNull()
-                        ?: if (urlsByObject.isEmpty()) null else singleMethodBaseUrl
-                    if (resolvedUrl != null) {
-                        retrofitInterfaceBaseUrls[targetType] = resolvedUrl
-                        DexDebugLog.log("[UrlExtractor] Retrofit interface $targetType → $resolvedUrl")
+                    val resolvedUrls = objUrls.ifEmpty {
+                        if (urlsByObject.isEmpty()) emptyList() else listOfNotNull(singleMethodBaseUrl)
+                    }
+                    if (resolvedUrls.isNotEmpty()) {
+                        retrofitInterfaceBaseUrls.getOrPut(targetType) { linkedSetOf() }.addAll(resolvedUrls)
+                        DexDebugLog.log("[UrlExtractor] Retrofit interface $targetType → $resolvedUrls")
                     }
                     continue
                 }
@@ -909,12 +960,12 @@ class UrlExtractor(
                 if (wrapper != null) {
                     val urlReg = DexUtils.getArgReg(instr, wrapper.urlWordOffset)
                     val clsReg = DexUtils.getArgReg(instr, wrapper.classWordOffset)
-                    val url = urlReg?.let { stringRegs[i]?.get(it) }
+                    val urls = urlReg?.let { resolveHttpUrlsAt(instructions, cfg, stringRegs, i, it) }.orEmpty()
                     val targetType = clsReg?.let { classRegs[i]?.get(it) }
-                    if (url != null && targetType != null) {
-                        retrofitBaseUrls[className] = url
-                        retrofitInterfaceBaseUrls[targetType] = url
-                        DexDebugLog.log("[UrlExtractor] Retrofit wrapper interface $targetType → $url")
+                    if (urls.isNotEmpty() && targetType != null) {
+                        retrofitBaseUrls[className] = urls.first()
+                        retrofitInterfaceBaseUrls.getOrPut(targetType) { linkedSetOf() }.addAll(urls)
+                        DexDebugLog.log("[UrlExtractor] Retrofit wrapper interface $targetType → $urls")
                     }
                 }
             }
@@ -922,7 +973,18 @@ class UrlExtractor(
     }
 
     /**
-     * Pass 2: Process a class for API endpoints.
+     * Pass 1.5b: Pre-scan all Retrofit interface methods (after `preScanRetrofitBuilders`) so
+     * `@Url` parameter positions, credential-named `@Header`/`@Query`/`@Field` parameter positions,
+     * and resolved endpoint URLs are available before Pass 2 processes any caller class.
+     */
+    fun preScanRetrofitInterfaces(classDef: DexBackedClassDef) {
+        if (!fingerprinted) fingerprintHttpLibraries()
+        processRetrofitAnnotations(classDef, classDef.type)
+    }
+
+    /**
+     * Pass 2: Process a class for API endpoints, Retrofit call-site `@Url` paths, and
+     * sink-driven vendor API key discovery.
      */
     fun process(
         classDef: DexBackedClassDef,
@@ -931,10 +993,12 @@ class UrlExtractor(
         if (!fingerprinted) fingerprintHttpLibraries()
         val className = classDef.type
 
-        // Strategy 1: Retrofit annotations on interface methods
-        processRetrofitAnnotations(classDef, className)
+        // Strategy 1: Ensure Retrofit annotations are processed even if caller skipped preScanRetrofitInterfaces
+        if (classDef.methods.any { m -> m.annotations.any { it.type in retrofitAnnotations } }) {
+            processRetrofitAnnotations(classDef, className)
+        }
 
-        // Strategies 2-5: OkHttp, HttpURLConnection, StringBuilder, String.format, Uri.Builder
+        // Strategies 2-5: OkHttp, HttpURLConnection, StringBuilder, String.format, Uri.Builder, Retrofit call sites
         for (method in classDef.methods) {
             val impl = method.implementation ?: continue
             val ctx = methodContexts[MethodContext.keyFor(method)]
@@ -948,6 +1012,7 @@ class UrlExtractor(
             var hasStringBuilder = false
             var hasStringFormat = false
             var hasUriBuilder = false
+            var hasRetrofitCallSite = false
 
             for (instr in instructions) {
                 if (instr !is ReferenceInstruction) continue
@@ -966,10 +1031,17 @@ class UrlExtractor(
                     cls == "Ljava/lang/String;" && ref.name == "format" -> hasStringFormat = true
                     cls == "Landroid/net/Uri\$Builder;" -> hasUriBuilder = true
                 }
+                if (!hasRetrofitCallSite && retrofitMethodMeta.isNotEmpty()) {
+                    val mSig = methodSignatureKey(cls, ref.name, ref.parameterTypes)
+                    val meta = retrofitMethodMeta[mSig]
+                    if (meta != null && (meta.urlParamWordOffset != null || meta.credentialParams.isNotEmpty())) {
+                        hasRetrofitCallSite = true
+                    }
+                }
             }
 
             if (!hasOkHttp && !hasHttpUrlBuilder && !hasUrlConn &&
-                !hasStringBuilder && !hasStringFormat && !hasUriBuilder
+                !hasStringBuilder && !hasStringFormat && !hasUriBuilder && !hasRetrofitCallSite
             ) {
                 continue
             }
@@ -978,12 +1050,27 @@ class UrlExtractor(
             val stringRegs = ctx?.cfgStrings ?: cfg.computeStringRegisters()
             val cfgInts by lazy(LazyThreadSafetyMode.NONE) { ctx?.cfgInts ?: cfg.computeIntRegisters() }
 
+            val sbTemplates = if (hasStringBuilder) {
+                processStringBuilderConcat(instructions, cfg.successors, stringRegs, className, collectTemplates = hasHttpUrlBuilder || hasUrlConn || hasRetrofitCallSite)
+            } else {
+                emptyMap()
+            }
+            val formattedUrls = if (hasStringFormat) {
+                processStringFormatUrls(instructions, cfg, stringRegs, cfgInts, className)
+            } else {
+                emptyMap()
+            }
+            val builtHttpUrls = if (hasHttpUrlBuilder) {
+                processOkHttpUrlBuilder(instructions, cfg.successors, stringRegs, cfgInts, className, sbTemplates)
+            } else {
+                emptyMap()
+            }
             if (hasOkHttp) processOkHttpCalls(instructions, cfg, stringRegs, className)
-            if (hasHttpUrlBuilder) processOkHttpUrlBuilder(instructions, cfg.successors, stringRegs, cfgInts, className)
-            if (hasUrlConn) processHttpUrlConnectionCalls(instructions, cfg, stringRegs, className)
-            if (hasStringBuilder) processStringBuilderConcat(instructions, cfg.successors, stringRegs, className)
-            if (hasStringFormat) processStringFormatUrls(instructions, stringRegs, className)
+            if (hasUrlConn) processHttpUrlConnectionCalls(instructions, cfg, stringRegs, className, formattedUrls, sbTemplates)
             if (hasUriBuilder) processUriBuilderCalls(instructions, cfg.successors, stringRegs, className)
+            if (hasRetrofitCallSite) {
+                processRetrofitCallSites(instructions, cfg, stringRegs, builtHttpUrls, sbTemplates, className)
+            }
         }
 
         // Strategy 5b: Scan class/instance fields for URL format templates
@@ -997,6 +1084,8 @@ class UrlExtractor(
     private fun processRetrofitAnnotations(classDef: DexBackedClassDef, className: String) {
         for (method in classDef.methods) {
             if (method.annotations.isEmpty()) continue
+            val mSig = methodSignatureKey(className, method.name, method.parameterTypes)
+            if (mSig in retrofitMethodMeta) continue
 
             var hasHttpAnnotation = false
             var path: String? = null
@@ -1035,6 +1124,8 @@ class UrlExtractor(
             val headerExamples = mutableMapOf<String, MutableList<String>>()
             var hasBody = false
             var hasUrlParam = false
+            var urlParamWordOffset: Int? = null
+            val credentialParams = mutableListOf<Pair<Int, String>>()
 
             // Scan method-level @Headers annotation
             for (annotation in method.annotations) {
@@ -1061,13 +1152,15 @@ class UrlExtractor(
                 }
             }
 
-            // Scan parameter annotations
+            // Scan parameter annotations (tracking register word offsets for call-site analysis)
+            var wordOff = 1 // interface methods are always non-static (`this` at word 0)
             for (param in method.parameters) {
                 for (annotation in param.annotations) {
                     val kind = retrofitParamAnnotations[annotation.type] ?: continue
                     when (kind) {
                         "url" -> {
                             hasUrlParam = true
+                            urlParamWordOffset = wordOff
                             continue
                         }
                         "body", "fieldmap", "partmap" -> {
@@ -1087,31 +1180,61 @@ class UrlExtractor(
                         ?: continue
 
                     when (kind) {
-                        "query" -> queryParams.add(paramName)
+                        "query" -> {
+                            queryParams.add(paramName)
+                            if (isCredentialParamName(paramName)) credentialParams.add(wordOff to paramName)
+                        }
                         "field", "part" -> {
                             queryParams.add(paramName)
                             hasBody = true
+                            if (isCredentialParamName(paramName)) credentialParams.add(wordOff to paramName)
                         }
                         "path" -> pathParams.add(paramName)
-                        "header" -> headerParams.add(paramName)
+                        "header" -> {
+                            headerParams.add(paramName)
+                            if (isCredentialParamName(paramName)) credentialParams.add(wordOff to paramName)
+                        }
                     }
                 }
+                val pType = param.type
+                wordOff += if (pType == "J" || pType == "D") 2 else 1
             }
 
             val resolvedPath = path ?: ""
             val isDynamicUrl = hasUrlParam && resolvedPath.isEmpty()
-            val baseUrl = findRetrofitBaseUrl(className, isDynamicUrl)
-            val fullUrl = when {
-                baseUrl != null -> combineBaseAndPath(baseUrl, resolvedPath)
-                resolvedPath.isNotEmpty() -> resolvedPath
-                isDynamicUrl -> ""
-                else -> continue
-            }
+            val baseUrls = findRetrofitBaseUrls(className, isDynamicUrl)
+            val resolvedHeaderExamples = headerExamples.mapValues { it.value.distinct() }
+                .filterValues { it.isNotEmpty() }
 
-            addEndpoint(
-                ApiEndpoint(
-                    fullUrl = fullUrl,
-                    baseUrl = baseUrl ?: "",
+            val emittedUrls = linkedSetOf<String>()
+            var templateEndpoint: ApiEndpoint? = null
+
+            if (baseUrls.isNotEmpty()) {
+                for (baseUrl in baseUrls) {
+                    val fullUrl = combineBaseAndPath(baseUrl, resolvedPath)
+                    val ep = ApiEndpoint(
+                        fullUrl = fullUrl,
+                        baseUrl = baseUrl,
+                        path = resolvedPath,
+                        httpMethod = resolvedMethod,
+                        sourceClass = className,
+                        sourceType = "retrofit",
+                        methodName = method.name,
+                        isDynamicUrl = isDynamicUrl,
+                        queryParams = queryParams.distinct(),
+                        pathParams = pathParams.distinct(),
+                        headerParams = headerParams.distinct(),
+                        hasBody = hasBody,
+                        headerParamExamples = resolvedHeaderExamples
+                    )
+                    if (templateEndpoint == null) templateEndpoint = ep
+                    addEndpoint(ep)
+                    if (fullUrl.isNotEmpty()) emittedUrls.add(fullUrl)
+                }
+            } else if (resolvedPath.isNotEmpty() || isDynamicUrl) {
+                val ep = ApiEndpoint(
+                    fullUrl = resolvedPath,
+                    baseUrl = "",
                     path = resolvedPath,
                     httpMethod = resolvedMethod,
                     sourceClass = className,
@@ -1122,11 +1245,179 @@ class UrlExtractor(
                     pathParams = pathParams.distinct(),
                     headerParams = headerParams.distinct(),
                     hasBody = hasBody,
-                    headerParamExamples = headerExamples.mapValues { it.value.distinct() }
-                        .filterValues { it.isNotEmpty() }
+                    headerParamExamples = resolvedHeaderExamples
                 )
-            )
+                templateEndpoint = ep
+                addEndpoint(ep)
+            } else {
+                continue
+            }
+
+            if (emittedUrls.isNotEmpty()) {
+                retrofitMethodUrls.getOrPut(mSig) { linkedSetOf() }.addAll(emittedUrls)
+            }
+
+            // Record sink-discovered API keys from static method-level @Headers annotations
+            for ((hName, hVals) in resolvedHeaderExamples) {
+                if (!isCredentialParamName(hName)) continue
+                for (hVal in hVals) {
+                    if (isLikelyApiKeyValue(hVal, hName)) {
+                        recordSinkKey(hVal, className, emittedUrls)
+                    }
+                }
+            }
+
+            if (templateEndpoint != null) {
+                retrofitMethodMeta[mSig] = RetrofitMethodMeta(
+                    interfaceClass = className,
+                    methodName = method.name,
+                    httpMethod = resolvedMethod,
+                    declaredPath = resolvedPath,
+                    isDynamicUrl = isDynamicUrl,
+                    urlParamWordOffset = urlParamWordOffset,
+                    credentialParams = credentialParams,
+                    endpointTemplate = templateEndpoint
+                )
+            }
         }
+    }
+
+    /**
+     * Pass 2 call-site analysis for Retrofit interface invocations:
+     * 1. Resolves `@Url` arguments (literal URLs, `HttpUrl.Builder` relative/absolute paths, or `StringBuilder` templates)
+     * 2. Extracts embedded public API keys passed into credential-named `@Header`/`@Query`/`@Field` arguments
+     */
+    private fun processRetrofitCallSites(
+        instructions: List<Instruction>,
+        cfg: MethodCFG,
+        stringRegs: Array<Map<Int, String>?>,
+        builtHttpUrls: Map<Int, List<HttpUrlBuilderState>>,
+        sbTemplates: Map<Int, String>,
+        callerClass: String
+    ) {
+        for ((i, instr) in instructions.withIndex()) {
+            if (instr !is ReferenceInstruction) continue
+            val ref = instr.reference as? MethodReference ?: continue
+            val mSig = methodSignatureKey(ref.definingClass, ref.name, ref.parameterTypes)
+            val meta = retrofitMethodMeta[mSig] ?: continue
+
+            val callResolvedUrls = linkedSetOf<String>()
+            retrofitMethodUrls[mSig]?.let { callResolvedUrls.addAll(it) }
+
+            // 1. Resolve @Url argument (concrete URL or relative HttpUrl.Builder / StringBuilder path)
+            val urlOff = meta.urlParamWordOffset
+            if (urlOff != null) {
+                val urlReg = DexUtils.getArgReg(instr, urlOff)
+                if (urlReg != null) {
+                    val discoveries = resolveDynamicUrlArg(instructions, cfg, stringRegs, builtHttpUrls, sbTemplates, i, urlReg)
+                    if (discoveries.isNotEmpty()) {
+                        dynamicUrlDiscoveries.getOrPut(mSig) { mutableListOf() }.addAll(discoveries)
+                        for (d in discoveries) {
+                            if (d.fullUrl.startsWith("http://") || d.fullUrl.startsWith("https://")) {
+                                callResolvedUrls.add(d.fullUrl)
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 2. Extract embedded vendor API keys flowing into credential-named Retrofit parameters
+            for ((paramWordOff, paramName) in meta.credentialParams) {
+                val argReg = DexUtils.getArgReg(instr, paramWordOff) ?: continue
+                val keyCandidates = resolveCredentialValuesAt(instructions, cfg, stringRegs, i, argReg)
+                for (cand in keyCandidates) {
+                    if (isLikelyApiKeyValue(cand, paramName)) {
+                        recordSinkKey(cand, callerClass, callResolvedUrls)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun resolveDynamicUrlArg(
+        instructions: List<Instruction>,
+        cfg: MethodCFG,
+        stringRegs: Array<Map<Int, String>?>,
+        builtHttpUrls: Map<Int, List<HttpUrlBuilderState>>,
+        sbTemplates: Map<Int, String>,
+        callIdx: Int,
+        urlReg: Int
+    ): List<DynamicUrlDiscovery> {
+        val discoveries = mutableListOf<DynamicUrlDiscovery>()
+        val directStr = stringRegs[callIdx]?.get(urlReg)
+        if (!directStr.isNullOrBlank()) {
+            buildDiscoveryFromString(directStr)?.let { discoveries.add(it) }
+            if (discoveries.isNotEmpty()) return discoveries
+        }
+
+        for (defIdx in cfg.findReachingDefs(callIdx, urlReg)) {
+            val def = instructions[defIdx]
+            when {
+                (def.opcode == Opcode.CONST_STRING || def.opcode == Opcode.CONST_STRING_JUMBO) &&
+                    def is ReferenceInstruction -> {
+                    val s = (def.reference as? StringReference)?.string
+                    if (!s.isNullOrBlank()) buildDiscoveryFromString(s)?.let { discoveries.add(it) }
+                }
+                def.opcode == Opcode.MOVE_RESULT_OBJECT && defIdx > 0 -> {
+                    val prodIdx = defIdx - 1
+                    val states = builtHttpUrls[prodIdx]
+                    if (!states.isNullOrEmpty()) {
+                        for (st in states) {
+                            val path = if (st.pathSegments.isNotEmpty()) {
+                                st.pathSegments.joinToString("/")
+                            } else ""
+                            val hosts = st.hosts.filter { it.isNotEmpty() }
+                            if (hosts.isNotEmpty()) {
+                                val schemes = st.schemes.ifEmpty { setOf("https") }
+                                val ports = st.ports
+                                    .map { p -> if (p > 0 && p != 80 && p != 443) ":$p" else "" }
+                                    .ifEmpty { listOf("") }
+                                    .distinct()
+                                for (scheme in schemes) for (host in hosts) for (port in ports) {
+                                    val base = "$scheme://$host$port"
+                                    val fullPath = if (path.isNotEmpty()) "/$path" else ""
+                                    discoveries.add(
+                                        DynamicUrlDiscovery(
+                                            fullUrl = "$base$fullPath",
+                                            baseUrl = base,
+                                            path = fullPath,
+                                            queryParams = st.queryParams,
+                                            queryParamExamples = st.queryParamValues
+                                        )
+                                    )
+                                }
+                            } else if (path.isNotEmpty() || st.queryParams.isNotEmpty()) {
+                                discoveries.add(
+                                    DynamicUrlDiscovery(
+                                        fullUrl = path,
+                                        baseUrl = "",
+                                        path = path,
+                                        queryParams = st.queryParams,
+                                        queryParamExamples = st.queryParamValues
+                                    )
+                                )
+                            }
+                        }
+                    } else {
+                        sbTemplates[prodIdx]?.let { tmpl ->
+                            buildDiscoveryFromString(tmpl)?.let { discoveries.add(it) }
+                        }
+                    }
+                }
+            }
+        }
+        return discoveries
+    }
+
+    private fun buildDiscoveryFromString(raw: String): DynamicUrlDiscovery? {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty() || trimmed.contains(' ')) return null
+        return if (isValidUrl(trimmed)) {
+            val parsed = parseUrl(trimmed)
+            DynamicUrlDiscovery(fullUrl = trimmed, baseUrl = parsed.first, path = parsed.second)
+        } else if (trimmed.contains('/') && !trimmed.contains('\n') && trimmed.length <= 200) {
+            DynamicUrlDiscovery(fullUrl = trimmed, baseUrl = "", path = trimmed)
+        } else null
     }
 
     /**
@@ -1265,12 +1556,20 @@ class UrlExtractor(
                     val recvIds = DexUtils.getArgReg(instr, 0)?.let { pre[it] } ?: continue
                     val headerName = DexUtils.getArgReg(instr, 1)?.let { stringRegs[i]?.get(it) }
                     if (!headerName.isNullOrEmpty()) {
-                        val headerValue = DexUtils.getArgReg(instr, 2)?.let { stringRegs[i]?.get(it) }
+                        val valReg = DexUtils.getArgReg(instr, 2)
+                        val headerValue = valReg?.let { stringRegs[i]?.get(it) }
+                        val candidates = if (isCredentialParamName(headerName) && valReg != null) {
+                            resolveCredentialValuesAt(instructions, cfg, stringRegs, i, valReg)
+                        } else {
+                            listOfNotNull(headerValue)
+                        }
                         for (id in recvIds) {
                             val info = builderInfos.getOrPut(id) { OkHttpBuilderInfo() }
                             info.headers.add(headerName)
-                            if (headerValue != null && headerValue.length < 200) {
-                                info.headerExamples.getOrPut(headerName) { linkedSetOf() }.add(headerValue)
+                            for (v in candidates) {
+                                if (v.length < 200) {
+                                    info.headerExamples.getOrPut(headerName) { linkedSetOf() }.add(v)
+                                }
                             }
                         }
                     }
@@ -1303,6 +1602,15 @@ class UrlExtractor(
         for (info in builderInfos.values) {
             if (info.urls.isEmpty()) continue
             val headerEx = info.headerExamples.mapValues { it.value.toList() }.filterValues { it.isNotEmpty() }
+            // Record sink-discovered API keys bound to this builder's exact URLs
+            for ((hName, hVals) in headerEx) {
+                if (!isCredentialParamName(hName)) continue
+                for (hVal in hVals) {
+                    if (isLikelyApiKeyValue(hVal, hName)) {
+                        recordSinkKey(hVal, className, info.urls)
+                    }
+                }
+            }
             for (url in info.urls) {
                 val parsed = parseUrl(url)
                 addEndpoint(
@@ -1341,18 +1649,25 @@ class UrlExtractor(
     /**
      * Strategy 2b: CFG-based OkHttp `HttpUrl.Builder` tracker
      * (`scheme`, `host`, `port`, `addPathSegment`/`addPathSegments`/`addEncodedPathSegment`, `addQueryParameter`, `build`).
+     *
+     * Returns a map of `build() instruction index -> converged builder states` (including relative
+     * builders constructed from `HttpUrl.newBuilder()`) for Retrofit `@Url` call-site resolution.
      */
     internal fun processOkHttpUrlBuilder(
         instructions: List<Instruction>,
         successors: Array<IntArray>,
         stringRegs: Array<Map<Int, String>?>,
         cfgInts: Array<Map<Int, Int>?>,
-        className: String
-    ) {
+        className: String,
+        sbTemplates: Map<Int, String> = emptyMap()
+    ): Map<Int, List<HttpUrlBuilderState>> {
         val n = instructions.size
         // Instruction index -> (register -> (allocId -> immutable HttpUrlBuilderState))
         val stateAt = arrayOfNulls<MutableMap<Int, MutableMap<Int, HttpUrlBuilderState>>>(n)
         stateAt[0] = mutableMapOf()
+        // Track registers holding StringBuilder.toString() templates for addPathSegment(sb.toString())
+        val sbTemplateRegAt = arrayOfNulls<MutableMap<Int, String>>(n)
+        if (sbTemplates.isNotEmpty()) sbTemplateRegAt[0] = mutableMapOf()
 
         fun commonNonPlaceholderPrefix(a: List<String>, b: List<String>): List<String> {
             val aCore = if (a.lastOrNull() == "{segment}") a.dropLast(1) else a
@@ -1419,10 +1734,12 @@ class UrlExtractor(
             val i = worklist.removeFirst()
             inWorklist[i] = false
             val pre = stateAt[i] ?: continue
+            val preSb = sbTemplateRegAt[i]
             val instr = instructions[i]
             val op = instr.opcode
             val post = mutableMapOf<Int, MutableMap<Int, HttpUrlBuilderState>>()
             for ((r, map) in pre) post[r] = map.toMutableMap()
+            val postSb = preSb?.toMutableMap()
 
             fun updateAllocIds(ids: Set<Int>, transform: (HttpUrlBuilderState) -> HttpUrlBuilderState) {
                 for ((_, regMap) in post) {
@@ -1438,9 +1755,14 @@ class UrlExtractor(
                     val src = pre[instr.registerB]
                     if (!src.isNullOrEmpty()) post[instr.registerA] = src.toMutableMap()
                     else post.remove(instr.registerA)
+                    if (postSb != null) {
+                        val srcT = preSb[instr.registerB]
+                        if (srcT != null) postSb[instr.registerA] = srcT else postSb.remove(instr.registerA)
+                    }
                 }
                 op == Opcode.MOVE_RESULT_OBJECT && instr is OneRegisterInstruction -> {
                     var propagated: Map<Int, HttpUrlBuilderState>? = null
+                    postSb?.remove(instr.registerA)
                     if (i > 0) {
                         val prev = instructions[i - 1]
                         val prevRef = (prev as? ReferenceInstruction)?.reference as? MethodReference
@@ -1456,6 +1778,7 @@ class UrlExtractor(
                                 }
                             }
                         }
+                        sbTemplates[i - 1]?.let { tmpl -> postSb?.set(instr.registerA, tmpl) }
                     }
                     if (!propagated.isNullOrEmpty()) post[instr.registerA] = propagated.toMutableMap()
                     else post.remove(instr.registerA)
@@ -1481,15 +1804,18 @@ class UrlExtractor(
                                             updateAllocIds(targetIds) { it.copy(ports = setOf(v)) }
                                         }
                                         "addPathSegment", "addEncodedPathSegment", "addPathSegments", "addEncodedPathSegments" -> {
-                                            val seg = DexUtils.getArgReg(instr, 1)?.let { stringRegs[i]?.get(it) }
+                                            val argReg = DexUtils.getArgReg(instr, 1)
+                                            val seg = argReg?.let { stringRegs[i]?.get(it) ?: preSb?.get(it) }
                                             if (!seg.isNullOrEmpty()) {
                                                 val clean = seg.trim('/')
-                                                updateAllocIds(targetIds) { st ->
-                                                    if (st.pathConflicted || i in st.appliedPathSites) st
-                                                    else st.copy(
-                                                        pathSegments = st.pathSegments + clean,
-                                                        appliedPathSites = st.appliedPathSites + i
-                                                    )
+                                                if (clean.isNotEmpty()) {
+                                                    updateAllocIds(targetIds) { st ->
+                                                        if (st.pathConflicted || i in st.appliedPathSites) st
+                                                        else st.copy(
+                                                            pathSegments = st.pathSegments + clean,
+                                                            appliedPathSites = st.appliedPathSites + i
+                                                        )
+                                                    }
                                                 }
                                             }
                                         }
@@ -1513,22 +1839,23 @@ class UrlExtractor(
                 }
                 DexUtils.writesNewValue(op) && instr is OneRegisterInstruction -> {
                     post.remove(instr.registerA)
-                    if (op.setsWideRegister()) post.remove(instr.registerA + 1)
+                    postSb?.remove(instr.registerA)
+                    if (op.setsWideRegister()) {
+                        post.remove(instr.registerA + 1)
+                        postSb?.remove(instr.registerA + 1)
+                    }
                 }
             }
 
             for (s in successors[i]) {
+                var changed = false
                 val target = stateAt[s]
                 if (target == null) {
                     val copy = mutableMapOf<Int, MutableMap<Int, HttpUrlBuilderState>>()
                     for ((r, map) in post) if (map.isNotEmpty()) copy[r] = map.toMutableMap()
                     stateAt[s] = copy
-                    if (!inWorklist[s]) {
-                        worklist.add(s)
-                        inWorklist[s] = true
-                    }
+                    changed = true
                 } else {
-                    var changed = false
                     for ((r, map) in post) {
                         if (map.isEmpty()) continue
                         val existing = target.getOrPut(r) { mutableMapOf() }
@@ -1546,21 +1873,40 @@ class UrlExtractor(
                             }
                         }
                     }
-                    if (changed && !inWorklist[s]) {
-                        worklist.add(s)
-                        inWorklist[s] = true
+                }
+                if (postSb != null) {
+                    val targetSb = sbTemplateRegAt[s]
+                    if (targetSb == null) {
+                        sbTemplateRegAt[s] = postSb.toMutableMap()
+                        changed = true
+                    } else {
+                        val toRemove = mutableListOf<Int>()
+                        for ((r, tmpl) in targetSb) {
+                            if (postSb[r] != tmpl) {
+                                toRemove.add(r)
+                                changed = true
+                            }
+                        }
+                        for (r in toRemove) targetSb.remove(r)
                     }
+                }
+                if (changed && !inWorklist[s]) {
+                    worklist.add(s)
+                    inWorklist[s] = true
                 }
             }
         }
 
         // Emit at every HttpUrl.Builder.build() call site from converged CFG states
+        val builtAt = mutableMapOf<Int, List<HttpUrlBuilderState>>()
         for ((i, instr) in instructions.withIndex()) {
             if (instr !is ReferenceInstruction) continue
             val ref = instr.reference as? MethodReference ?: continue
             if (ref.definingClass != "Lokhttp3/HttpUrl\$Builder;" || ref.name != "build") continue
             val thisReg = DexUtils.getArgReg(instr, 0) ?: continue
-            val states = stateAt[i]?.get(thisReg)?.values ?: continue
+            val states = stateAt[i]?.get(thisReg)?.values?.toList() ?: continue
+            if (states.isNotEmpty()) builtAt[i] = states
+
             for (state in states) {
                 val hosts = state.hosts.filter { it.isNotEmpty() }
                 if (hosts.isEmpty()) continue
@@ -1573,13 +1919,16 @@ class UrlExtractor(
                 val queryParams = state.queryParams.toList()
                 val queryParamExamples = state.queryParamValues.mapValues { it.value.toList() }
                     .filterValues { it.isNotEmpty() }
+                val builtUrls = linkedSetOf<String>()
                 for (scheme in schemes) {
                     for (host in hosts) {
                         for (portPart in portParts) {
                             val baseUrl = "$scheme://$host$portPart"
+                            val fullUrl = "$baseUrl$path"
+                            builtUrls.add(fullUrl)
                             addEndpoint(
                                 ApiEndpoint(
-                                    fullUrl = "$baseUrl$path",
+                                    fullUrl = fullUrl,
                                     baseUrl = baseUrl,
                                     path = path,
                                     httpMethod = null,
@@ -1592,8 +1941,17 @@ class UrlExtractor(
                         }
                     }
                 }
+                for ((qName, qVals) in queryParamExamples) {
+                    if (!isCredentialParamName(qName)) continue
+                    for (qVal in qVals) {
+                        if (isLikelyApiKeyValue(qVal, qName)) {
+                            recordSinkKey(qVal, className, builtUrls)
+                        }
+                    }
+                }
             }
         }
+        return builtAt
     }
 
     /**
@@ -1604,7 +1962,9 @@ class UrlExtractor(
         instructions: List<Instruction>,
         cfg: MethodCFG,
         stringRegs: Array<Map<Int, String>?>,
-        className: String
+        className: String,
+        formattedUrls: Map<Int, String> = emptyMap(),
+        sbTemplates: Map<Int, String> = emptyMap()
     ) {
         data class UrlConnInfo(
             val urls: MutableSet<String> = linkedSetOf(),
@@ -1649,8 +2009,19 @@ class UrlExtractor(
                 ref.definingClass == "Ljava/net/URL;" && ref.name == "<init>" &&
                     ref.parameterTypes.size == 1 && ref.parameterTypes[0].toString() == "Ljava/lang/String;" -> {
                     val recvIds = DexUtils.getArgReg(instr, 0)?.let { pre[it] } ?: continue
-                    val url = DexUtils.getArgReg(instr, 1)?.let { stringRegs[i]?.get(it) }
-                    if (url != null && isValidUrl(url)) {
+                    val argReg = DexUtils.getArgReg(instr, 1) ?: continue
+                    val urls = linkedSetOf<String>()
+                    stringRegs[i]?.get(argReg)?.takeIf { isValidUrl(it) }?.let { urls.add(it) }
+                    if (urls.isEmpty() && (formattedUrls.isNotEmpty() || sbTemplates.isNotEmpty())) {
+                        for (defIdx in cfg.findReachingDefs(i, argReg)) {
+                            val d = instructions[defIdx]
+                            if (d.opcode == Opcode.MOVE_RESULT_OBJECT && defIdx > 0) {
+                                formattedUrls[defIdx - 1]?.let { urls.add(it) }
+                                sbTemplates[defIdx - 1]?.takeIf { isValidUrl(it.replace("{param}", "x")) }?.let { urls.add(it) }
+                            }
+                        }
+                    }
+                    for (url in urls) {
                         for (id in recvIds) {
                             connInfos.getOrPut(id) { UrlConnInfo() }.urls.add(url)
                         }
@@ -1675,12 +2046,20 @@ class UrlExtractor(
                     val recvIds = DexUtils.getArgReg(instr, 0)?.let { pre[it] } ?: continue
                     val k = DexUtils.getArgReg(instr, 1)?.let { stringRegs[i]?.get(it) }
                     if (!k.isNullOrEmpty()) {
-                        val v = DexUtils.getArgReg(instr, 2)?.let { stringRegs[i]?.get(it) }
+                        val valReg = DexUtils.getArgReg(instr, 2)
+                        val v = valReg?.let { stringRegs[i]?.get(it) }
+                        val candidates = if (isCredentialParamName(k) && valReg != null) {
+                            resolveCredentialValuesAt(instructions, cfg, stringRegs, i, valReg)
+                        } else {
+                            listOfNotNull(v)
+                        }
                         for (id in recvIds) {
                             val info = connInfos.getOrPut(id) { UrlConnInfo() }
                             info.headers.add(k)
-                            if (v != null && v.length < 200) {
-                                info.headerExamples.getOrPut(k) { linkedSetOf() }.add(v)
+                            for (cand in candidates) {
+                                if (cand.length < 200) {
+                                    info.headerExamples.getOrPut(k) { linkedSetOf() }.add(cand)
+                                }
                             }
                         }
                     }
@@ -1691,6 +2070,14 @@ class UrlExtractor(
         for (info in connInfos.values) {
             if (info.urls.isEmpty()) continue
             val headerEx = info.headerExamples.mapValues { it.value.toList() }.filterValues { it.isNotEmpty() }
+            for ((hName, hVals) in headerEx) {
+                if (!isCredentialParamName(hName)) continue
+                for (hVal in hVals) {
+                    if (isLikelyApiKeyValue(hVal, hName)) {
+                        recordSinkKey(hVal, className, info.urls)
+                    }
+                }
+            }
             for (url in info.urls) {
                 val parsed = parseUrl(url)
                 addEndpoint(
@@ -1711,25 +2098,30 @@ class UrlExtractor(
     }
 
     /**
-     * Strategy 3: CFG-based StringBuilder tracker for concatenated URLs.
+     * Strategy 3: CFG-based StringBuilder tracker for concatenated URLs and path templates.
      * Tracks `new-instance` → `<init>` → `append()` (including fluent `move-result-object` aliases) → `toString()`.
+     * When [collectTemplates] is true, also returns `toString() instruction index -> template` (substituting
+     * dynamic components with `{param}`) for downstream `HttpUrl.Builder` / `URL` / Retrofit `@Url` callers.
      */
     private fun processStringBuilderConcat(
         instructions: List<Instruction>,
         successors: Array<IntArray>,
         stringRegs: Array<Map<Int, String>?>,
-        className: String
-    ) {
-        // Fast pre-check: a StringBuilder can only build an http(s) URL if some string constant contains "http"
-        var hasHttpConst = false
-        for (instr in instructions) {
-            val s = ((instr as? ReferenceInstruction)?.reference as? StringReference)?.string ?: continue
-            if (s.contains("http", ignoreCase = true)) {
-                hasHttpConst = true
-                break
+        className: String,
+        collectTemplates: Boolean = false
+    ): Map<Int, String> {
+        // Fast pre-check: unless collecting path templates for an HTTP consumer, require "http" constant
+        if (!collectTemplates) {
+            var hasHttpConst = false
+            for (instr in instructions) {
+                val s = ((instr as? ReferenceInstruction)?.reference as? StringReference)?.string ?: continue
+                if (s.contains("http", ignoreCase = true)) {
+                    hasHttpConst = true
+                    break
+                }
             }
+            if (!hasHttpConst) return emptyMap()
         }
-        if (!hasHttpConst) return
 
         data class SbState(
             val parts: List<String> = emptyList(),
@@ -1883,6 +2275,7 @@ class UrlExtractor(
         }
 
         // Emit URLs at every StringBuilder.toString() call from converged CFG states
+        val templates = mutableMapOf<Int, String>()
         for ((i, instr) in instructions.withIndex()) {
             if (instr !is ReferenceInstruction) continue
             val ref = instr.reference as? MethodReference ?: continue
@@ -1890,23 +2283,36 @@ class UrlExtractor(
             val sbReg = DexUtils.getArgReg(instr, 0) ?: continue
             val states = stateAt[i]?.get(sbReg)?.values ?: continue
             for (st in states) {
-                if (st.parts.isEmpty() || st.parts.any { it == "\u0000" }) continue
-                val result = st.parts.joinToString("")
-                if (isValidUrl(result)) {
-                    val parsed = parseUrl(result)
-                    addEndpoint(
-                        ApiEndpoint(
-                            fullUrl = result,
-                            baseUrl = parsed.first,
-                            path = parsed.second,
-                            httpMethod = null,
-                            sourceClass = className,
-                            sourceType = "concatenation"
+                if (st.parts.isEmpty() || st.conflicted) continue
+                val hasDynamic = st.parts.any { it == "\u0000" }
+                if (!hasDynamic) {
+                    val result = st.parts.joinToString("")
+                    if (collectTemplates) templates.putIfAbsent(i, result)
+                    if (isValidUrl(result)) {
+                        val parsed = parseUrl(result)
+                        addEndpoint(
+                            ApiEndpoint(
+                                fullUrl = result,
+                                baseUrl = parsed.first,
+                                path = parsed.second,
+                                httpMethod = null,
+                                sourceClass = className,
+                                sourceType = "concatenation"
+                            )
                         )
-                    )
+                    }
+                } else if (collectTemplates) {
+                    val hasStatic = st.parts.any { it != "\u0000" && it.isNotEmpty() }
+                    if (hasStatic) {
+                        val rendered = st.parts.joinToString("") { if (it == "\u0000") "{param}" else it }
+                        if (rendered.contains('/') && !rendered.contains(' ')) {
+                            templates.putIfAbsent(i, rendered)
+                        }
+                    }
                 }
             }
         }
+        return templates
     }
 
     /**
@@ -2348,29 +2754,42 @@ class UrlExtractor(
     }
 
     /**
-     * Strategy 4: Detect String.format() calls where the format template is an http(s) URL.
+     * Strategy 4: Detect `String.format()` calls where the format template is an http(s) URL,
+     * substituting CFG-resolved constant `Object[]` arguments before replacing remaining dynamic
+     * specifiers with `PLACEHOLDER`. Returns `invokeIdx -> resolvedUrl` for `URL.<init>` consumers.
      */
     private fun processStringFormatUrls(
         instructions: List<Instruction>,
+        cfg: MethodCFG,
         stringRegs: Array<Map<Int, String>?>,
+        cfgInts: Array<Map<Int, Int>?>,
         className: String
-    ) {
+    ): Map<Int, String> {
+        val resolvedByInvoke = mutableMapOf<Int, String>()
         for ((i, instr) in instructions.withIndex()) {
             if (instr !is ReferenceInstruction) continue
             val ref = instr.reference as? MethodReference ?: continue
             if (ref.definingClass != "Ljava/lang/String;" || ref.name != "format") continue
 
-            val formatStringReg: Int? = when (ref.parameterTypes.size) {
-                2 -> DexUtils.getArgReg(instr, 0)
-                3 -> DexUtils.getArgReg(instr, 1)
-                else -> null
+            val (formatStringReg, argsArrayReg) = when (ref.parameterTypes.size) {
+                2 -> DexUtils.getArgReg(instr, 0) to DexUtils.getArgReg(instr, 1)
+                3 -> DexUtils.getArgReg(instr, 1) to DexUtils.getArgReg(instr, 2)
+                else -> null to null
             }
             if (formatStringReg == null) continue
 
             val formatStr = stringRegs[i]?.get(formatStringReg) ?: continue
             if (!formatStr.contains('%')) continue
-            parseUrlFormatTemplate(formatStr, className, "String.format")
+
+            val argValues = argsArrayReg?.let { reg ->
+                DexUtils.extractObjectArrayStrings(instructions, cfg, stringRegs, i, reg, cfgInts)
+            }
+            val resolvedUrl = parseUrlFormatTemplate(formatStr, className, "String.format", argValues)
+            if (resolvedUrl != null) {
+                resolvedByInvoke[i] = resolvedUrl
+            }
         }
+        return resolvedByInvoke
     }
 
     /**
@@ -2429,19 +2848,35 @@ class UrlExtractor(
         }
     }
 
-    private fun parseUrlFormatTemplate(formatStr: String, className: String, source: String) {
-        if (!formatStr.startsWith("http://") && !formatStr.startsWith("https://")) return
+    private fun parseUrlFormatTemplate(
+        formatStr: String,
+        className: String,
+        source: String,
+        argValues: List<String?>? = null
+    ): String? {
+        if (!formatStr.startsWith("http://") && !formatStr.startsWith("https://")) return null
 
-        // Replace Java format specifiers (%s, %1$s, %.2f, %d, etc.) without corrupting %2F/%3D URL encoding
-        val cleanUrl = formatStr.replace(PRINTF_SPECIFIER_REGEX, "PLACEHOLDER")
+        // Substitute positional format specifiers using CFG-resolved Object[] args where available
+        var seqIdx = 0
+        val cleanUrl = PRINTF_SPECIFIER_REGEX.replace(formatStr) { match ->
+            val raw = match.value
+            val argIdx = if (raw.contains('$')) {
+                val posNum = raw.substring(1, raw.indexOf('$')).toIntOrNull()
+                if (posNum != null && posNum >= 1) posNum - 1 else seqIdx++
+            } else {
+                seqIdx++
+            }
+            val resolvedArg = argValues?.getOrNull(argIdx)
+            if (!resolvedArg.isNullOrEmpty() && !resolvedArg.contains(' ')) resolvedArg else "PLACEHOLDER"
+        }
 
-        val uri = try { java.net.URI(cleanUrl) } catch (_: java.net.URISyntaxException) { return }
+        val uri = try { java.net.URI(cleanUrl) } catch (_: java.net.URISyntaxException) { return null }
         val host = uri.host
-        if (host.isNullOrEmpty()) return
+        if (host.isNullOrEmpty()) return null
         // Reject synthetic placeholder-only URLs (e.g., "https://%s/%s/%s")
         val path = uri.rawPath ?: ""
         if (host.contains("PLACEHOLDER") && (path.isEmpty() || path.replace("PLACEHOLDER", "").replace("/", "").isEmpty())) {
-            return
+            return null
         }
 
         val baseUrl = "${uri.scheme}://$host" +
@@ -2472,6 +2907,7 @@ class UrlExtractor(
                 queryParams = queryParams.distinct()
             )
         )
+        return fullUrl
     }
 
     /**
@@ -2496,7 +2932,55 @@ class UrlExtractor(
         }
     }
 
-    fun getResults(): List<ApiEndpoint> = endpoints.values.toList()
+    fun getResults(): List<ApiEndpoint> {
+        materializeDynamicUrlEndpoints()
+        return endpoints.values.toList()
+    }
+
+    /**
+     * Enrich Retrofit `@Url` endpoints with concrete paths/URLs discovered at call sites
+     * (e.g. `baseUrl.newBuilder().addPathSegments("auth/token").build()`), removing the bare
+     * empty-path placeholder once at least one concrete call-site target is resolved.
+     */
+    private fun materializeDynamicUrlEndpoints() {
+        if (dynamicUrlDiscoveries.isEmpty()) return
+        for ((mSig, rawDiscoveries) in dynamicUrlDiscoveries) {
+            val meta = retrofitMethodMeta[mSig] ?: continue
+            if (!meta.isDynamicUrl || rawDiscoveries.isEmpty()) continue
+            val template = meta.endpointTemplate
+            val distinctDiscoveries = rawDiscoveries.distinctBy { "${it.baseUrl}|${it.path}|${it.fullUrl}" }
+
+            // Remove the bare empty-path dynamic placeholder for this method
+            val bareKey = "${template.httpMethod ?: "?"}|dynamic|${template.methodName ?: ""}|${template.fullUrl}|${template.sourceClass}"
+            if (template.path.isEmpty() && template.baseUrl.isEmpty()) {
+                endpoints.remove(bareKey)
+            }
+
+            for (disc in distinctDiscoveries) {
+                val mergedQuery = (template.queryParams + disc.queryParams).distinct()
+                val mergedQueryEx = mergeExampleMaps(
+                    template.queryParamExamples,
+                    disc.queryParamExamples.mapValues { it.value.toList() }
+                )
+                val resolvedBase = disc.baseUrl.ifEmpty { template.baseUrl }
+                val resolvedPath = disc.path.ifEmpty { template.path }
+                val resolvedFull = when {
+                    resolvedBase.isNotEmpty() -> combineBaseAndPath(resolvedBase, resolvedPath)
+                    else -> resolvedPath
+                }
+                addEndpoint(
+                    template.copy(
+                        fullUrl = resolvedFull,
+                        baseUrl = resolvedBase,
+                        path = resolvedPath,
+                        isDynamicUrl = resolvedBase.isEmpty(),
+                        queryParams = mergedQuery,
+                        queryParamExamples = mergedQueryEx
+                    )
+                )
+            }
+        }
+    }
 
     // --- Helpers ---
 
@@ -2549,19 +3033,298 @@ class UrlExtractor(
         return result
     }
 
-    private fun findRetrofitBaseUrl(interfaceClass: String, isDynamicUrl: Boolean = false): String? {
-        retrofitInterfaceBaseUrls[interfaceClass]?.let { return it }
-        retrofitBaseUrls[interfaceClass]?.let { return it }
+    private fun findRetrofitBaseUrls(interfaceClass: String, isDynamicUrl: Boolean = false): List<String> {
+        retrofitInterfaceBaseUrls[interfaceClass]?.takeIf { it.isNotEmpty() }?.let { return it.toList() }
+        retrofitBaseUrls[interfaceClass]?.let { return listOf(it) }
         if (retrofitBaseUrls.size == 1) {
             val single = retrofitBaseUrls.values.first()
             val isLocalPlaceholder = single.startsWith("http://localhost") ||
                 single.startsWith("https://localhost") ||
                 single.startsWith("http://127.0.0.1")
             if (!isDynamicUrl || !isLocalPlaceholder) {
-                return single
+                return listOf(single)
             }
         }
-        return null
+        return emptyList()
+    }
+
+    /**
+     * Resolve one or more HTTP(S) base URLs feeding [reg] at [instrIdx] via CFG:
+     * 1. Direct `cfgStrings` constant
+     * 2. CFG `findReachingDefs` `const-string` (e.g. regional diamond branches)
+     * 3. Static `String` field initializers (`sget-object`)
+     * 4. 1-hop `String` getter return constants (e.g. `SharedPreferences.getString("instance") ?: "https://..."`)
+     */
+    private fun resolveHttpUrlsAt(
+        instructions: List<Instruction>,
+        cfg: MethodCFG,
+        stringRegs: Array<Map<Int, String>?>,
+        instrIdx: Int,
+        reg: Int
+    ): List<String> {
+        stringRegs[instrIdx]?.get(reg)?.takeIf { isValidUrl(it) }?.let { return listOf(it) }
+
+        val urls = linkedSetOf<String>()
+        for (s in resolveReachingStringValues(instructions, cfg, instrIdx, reg, depth = 0, visitedMethods = mutableSetOf())) {
+            if (isValidUrl(s)) urls.add(s)
+        }
+        return urls.toList()
+    }
+
+    /**
+     * Resolve constant candidate values flowing into a credential-named HTTP parameter/header
+     * via `cfgStrings`, CFG `findReachingDefs` (e.g. `SharedPreferences.getString("apikey", "<default>")`),
+     * static/instance String fields, and bounded `String` helper getters.
+     */
+    private fun resolveCredentialValuesAt(
+        instructions: List<Instruction>,
+        cfg: MethodCFG,
+        stringRegs: Array<Map<Int, String>?>,
+        instrIdx: Int,
+        reg: Int
+    ): List<String> {
+        val values = linkedSetOf<String>()
+        stringRegs[instrIdx]?.get(reg)?.takeIf { it.isNotEmpty() }?.let { values.add(it) }
+        values.addAll(resolveReachingStringValues(instructions, cfg, instrIdx, reg, depth = 0, visitedMethods = mutableSetOf()))
+        return values.toList()
+    }
+
+    private fun resolveReachingStringValues(
+        instructions: List<Instruction>,
+        cfg: MethodCFG,
+        instrIdx: Int,
+        reg: Int,
+        depth: Int,
+        visitedMethods: MutableSet<String>
+    ): List<String> {
+        val out = linkedSetOf<String>()
+        for (defIdx in cfg.findReachingDefs(instrIdx, reg)) {
+            val def = instructions[defIdx]
+            when {
+                (def.opcode == Opcode.CONST_STRING || def.opcode == Opcode.CONST_STRING_JUMBO) &&
+                    def is ReferenceInstruction -> {
+                    val s = (def.reference as? StringReference)?.string
+                    if (!s.isNullOrEmpty()) out.add(s)
+                }
+                def.opcode == Opcode.SGET_OBJECT && def is ReferenceInstruction -> {
+                    val fRef = def.reference as? FieldReference ?: continue
+                    resolveStaticStringField(fRef)?.takeIf { it.isNotEmpty() }?.let { out.add(it) }
+                }
+                def.opcode == Opcode.IGET_OBJECT && def is ReferenceInstruction -> {
+                    val fRef = def.reference as? FieldReference ?: continue
+                    out.addAll(resolveInstanceStringField(fRef))
+                }
+                def.opcode == Opcode.MOVE_RESULT_OBJECT && defIdx > 0 -> {
+                    val prev = instructions[defIdx - 1]
+                    val mRef = (prev as? ReferenceInstruction)?.reference as? MethodReference ?: continue
+                    if (mRef.returnType != "Ljava/lang/String;") continue
+
+                    // SharedPreferences.getString(key, defaultValue) -> extract defaultValue (arg word 2)
+                    if (mRef.definingClass == "Landroid/content/SharedPreferences;" &&
+                        mRef.name == "getString" &&
+                        mRef.parameterTypes.size == 2
+                    ) {
+                        val defReg = DexUtils.getArgReg(prev, 2)
+                        if (defReg != null) {
+                            for (d2 in cfg.findReachingDefs(defIdx - 1, defReg)) {
+                                val ins2 = instructions[d2]
+                                if ((ins2.opcode == Opcode.CONST_STRING || ins2.opcode == Opcode.CONST_STRING_JUMBO) &&
+                                    ins2 is ReferenceInstruction
+                                ) {
+                                    (ins2.reference as? StringReference)?.string?.takeIf { it.isNotEmpty() }?.let { out.add(it) }
+                                } else if (ins2.opcode == Opcode.SGET_OBJECT && ins2 is ReferenceInstruction) {
+                                    val fRef = ins2.reference as? FieldReference ?: continue
+                                    resolveStaticStringField(fRef)?.takeIf { it.isNotEmpty() }?.let { out.add(it) }
+                                } else if (ins2.opcode == Opcode.IGET_OBJECT && ins2 is ReferenceInstruction) {
+                                    val fRef = ins2.reference as? FieldReference ?: continue
+                                    out.addAll(resolveInstanceStringField(fRef))
+                                }
+                            }
+                        }
+                        continue
+                    }
+
+                    if (depth < 2 && !DexUtils.isFrameworkClass(mRef.definingClass)) {
+                        out.addAll(resolveStringGetterReturns(mRef, depth + 1, visitedMethods))
+                    }
+                }
+            }
+        }
+        return out.toList()
+    }
+
+    private fun resolveStaticStringField(fRef: FieldReference): String? {
+        if (fRef.type != "Ljava/lang/String;") return null
+        val cls = classIndex[fRef.definingClass] ?: return null
+        val field = cls.staticFields.firstOrNull { it.name == fRef.name } ?: return null
+        return (field.initialValue as? StringEncodedValue)?.value
+    }
+
+    /**
+     * Resolve constant String values written to an instance field via `iput-object` in `<init>`
+     * of the field's defining class (and direct subclasses if initialized there). Cached per field.
+     */
+    private fun resolveInstanceStringField(fRef: FieldReference): List<String> {
+        if (fRef.type != "Ljava/lang/String;" || DexUtils.isFrameworkClass(fRef.definingClass)) return emptyList()
+        val key = "${fRef.definingClass}->${fRef.name}"
+        instanceStringFieldCache[key]?.let { return it }
+
+        val owner = classIndex[fRef.definingClass]
+            ?: return emptyList<String>().also { instanceStringFieldCache[key] = it }
+        val classesToCheck = mutableListOf(owner)
+        subclassesBySuper[fRef.definingClass]?.take(24)?.let { classesToCheck.addAll(it) }
+
+        val values = linkedSetOf<String>()
+        for (cls in classesToCheck) {
+            for (method in cls.methods) {
+                if (method.name != "<init>") continue
+                val impl = method.implementation ?: continue
+                val instrs = impl.instructions.toList()
+                if (instrs.isEmpty() || instrs.size > 400) continue
+                val writesField = instrs.any { ins ->
+                    ins.opcode == Opcode.IPUT_OBJECT && ins is ReferenceInstruction &&
+                        (ins.reference as? FieldReference)?.let { "${it.definingClass}->${it.name}" == key } == true
+                }
+                if (!writesField) continue
+
+                val cfg = MethodCFG(instrs, impl.tryBlocks)
+                for ((i, ins) in instrs.withIndex()) {
+                    if (ins.opcode != Opcode.IPUT_OBJECT || ins !is TwoRegisterInstruction || ins !is ReferenceInstruction) {
+                        continue
+                    }
+                    val ref = ins.reference as? FieldReference ?: continue
+                    if ("${ref.definingClass}->${ref.name}" != key) continue
+                    for (defIdx in cfg.findReachingDefs(i, ins.registerA)) {
+                        val d = instrs[defIdx]
+                        when {
+                            (d.opcode == Opcode.CONST_STRING || d.opcode == Opcode.CONST_STRING_JUMBO) &&
+                                d is ReferenceInstruction -> {
+                                (d.reference as? StringReference)?.string?.takeIf { it.isNotEmpty() }?.let { values.add(it) }
+                            }
+                            d.opcode == Opcode.SGET_OBJECT && d is ReferenceInstruction -> {
+                                val sf = d.reference as? FieldReference ?: continue
+                                resolveStaticStringField(sf)?.takeIf { it.isNotEmpty() }?.let { values.add(it) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return values.toList().also { instanceStringFieldCache[key] = it }
+    }
+
+    /**
+     * Bounded (up to 2 hops) helper return constant resolver: finds constant Strings reaching
+     * any `RETURN_OBJECT` in [methodRef], handling `SharedPreferences.getString` defaults,
+     * static/instance String fields, nested String getters, and abstract method subclass overrides.
+     */
+    private fun resolveStringGetterReturns(
+        methodRef: MethodReference,
+        depth: Int = 1,
+        visitedMethods: MutableSet<String> = mutableSetOf()
+    ): List<String> {
+        val sig = methodSignatureKey(methodRef.definingClass, methodRef.name, methodRef.parameterTypes)
+        val cacheKey = "$depth|$sig"
+        stringGetterReturnCache[cacheKey]?.let { return it }
+        if (!visitedMethods.add(sig)) return emptyList()
+
+        val cls = classIndex[methodRef.definingClass]
+            ?: return emptyList<String>().also { stringGetterReturnCache[cacheKey] = it }
+        val method = cls.methods.firstOrNull { m ->
+            m.name == methodRef.name && m.returnType == methodRef.returnType &&
+                m.parameterTypes.size == methodRef.parameterTypes.size &&
+                m.parameterTypes.zip(methodRef.parameterTypes).all { (a, b) -> a.toString() == b.toString() }
+        }
+
+        val strings = linkedSetOf<String>()
+
+        // Abstract or interface method (no local impl) -> inspect direct subclass/implementor overrides
+        val impl = method?.implementation
+        if (impl == null) {
+            val subs = subclassesBySuper[cls.type].orEmpty().take(24)
+            for (sub in subs) {
+                val subMethod = sub.methods.firstOrNull { m ->
+                    m.name == methodRef.name && m.returnType == methodRef.returnType &&
+                        m.parameterTypes.size == methodRef.parameterTypes.size &&
+                        m.parameterTypes.zip(methodRef.parameterTypes).all { (a, b) -> a.toString() == b.toString() }
+                } ?: continue
+                strings.addAll(extractMethodReturnStrings(subMethod, depth, visitedMethods))
+            }
+            return strings.toList().also { stringGetterReturnCache[cacheKey] = it }
+        }
+
+        strings.addAll(extractMethodReturnStrings(method, depth, visitedMethods))
+        return strings.toList().also { stringGetterReturnCache[cacheKey] = it }
+    }
+
+    private fun extractMethodReturnStrings(
+        method: DexBackedMethod,
+        depth: Int,
+        visitedMethods: MutableSet<String>
+    ): List<String> {
+        val impl = method.implementation ?: return emptyList()
+        val instrs = impl.instructions.toList()
+        if (instrs.isEmpty() || instrs.size > 400) return emptyList()
+
+        val cfg = MethodCFG(instrs, impl.tryBlocks)
+        val strings = linkedSetOf<String>()
+        for ((i, ins) in instrs.withIndex()) {
+            if (ins.opcode != Opcode.RETURN_OBJECT || ins !is OneRegisterInstruction) continue
+            strings.addAll(resolveReachingStringValues(instrs, cfg, i, ins.registerA, depth, visitedMethods))
+        }
+        return strings.toList()
+    }
+
+    private fun recordSinkKey(value: String, sourceClass: String, urls: Collection<String>) {
+        val entry = sinkDiscoveredKeys.getOrPut(value) {
+            SinkKeyEntry(value = value, sourceClass = sourceClass)
+        }
+        for (url in urls) {
+            if (url.startsWith("http://") || url.startsWith("https://")) {
+                entry.associatedUrls.add(url)
+            }
+        }
+    }
+
+    internal fun isCredentialParamName(name: String): Boolean {
+        val norm = name.trim().lowercase()
+        return norm in CREDENTIAL_PARAM_NAMES
+    }
+
+    internal fun isLikelyApiKeyValue(rawValue: String, paramName: String): Boolean {
+        val trimmed = rawValue.trim()
+        if (trimmed.isEmpty() || trimmed.length > 2048) return false
+
+        // Strip standard HTTP auth scheme prefixes when checking the token body
+        val lower = trimmed.lowercase()
+        val tokenBody = when {
+            lower.startsWith("bearer ") -> trimmed.substring(7).trim()
+            lower.startsWith("basic ") -> trimmed.substring(6).trim()
+            lower.startsWith("token ") -> trimmed.substring(6).trim()
+            lower.startsWith("apikey ") -> trimmed.substring(7).trim()
+            lower.startsWith("api-key ") -> trimmed.substring(8).trim()
+            else -> trimmed
+        }
+
+        val minLen = if (paramName.equals("key", ignoreCase = true)) 16 else 8
+        if (tokenBody.length < minLen) return false
+        if (tokenBody.any { it.isWhitespace() }) return false
+        if (tokenBody.startsWith("http://", ignoreCase = true) ||
+            tokenBody.startsWith("https://", ignoreCase = true)
+        ) return false
+        if (tokenBody.contains('%') || tokenBody.contains('{') || tokenBody.contains('}')) return false
+
+        val bodyLower = tokenBody.lowercase()
+        if (bodyLower in NON_KEY_LITERALS) return false
+        if (bodyLower.contains("placeholder") || bodyLower.contains("example") || bodyLower.contains("your_")) return false
+
+        // Require at least one digit (filters out plain English header values / identifiers)
+        // and at least 4 distinct characters (filters out dummy "00000000" / "xxxxxxxx")
+        val hasDigit = tokenBody.any { it.isDigit() }
+        if (!hasDigit) return false
+        if (tokenBody.toSet().size < 4) return false
+
+        return true
     }
 
     private fun combineBaseAndPath(baseUrl: String, path: String): String {
@@ -2596,4 +3359,26 @@ class UrlExtractor(
 
     private fun methodSignatureKey(cls: String, name: String, paramTypes: List<CharSequence>): String =
         "$cls->$name(${paramTypes.joinToString("")})"
+
+    companion object {
+        private val CREDENTIAL_PARAM_NAMES = setOf(
+            "authorization",
+            "apikey", "api_key", "api-key", "x-api-key", "x_api_key",
+            "api_token", "api-token", "apitoken", "x-api-token",
+            "appkey", "app_key", "app-key", "appid", "app_id", "app-id",
+            "access_token", "access-token", "x-access-token",
+            "auth_token", "auth-token", "x-auth-token",
+            "token", "x-token",
+            "ocp-apim-subscription-key", "subscription-key", "subscription_key",
+            "x-goog-api-key", "x-rapidapi-key",
+            "client_secret", "x-client-secret",
+            "key"
+        )
+
+        private val NON_KEY_LITERALS = setOf(
+            "none", "null", "undefined", "default", "anonymous", "unknown", "empty",
+            "application/json", "text/plain", "no-cache", "keep-alive", "gzip", "utf-8",
+            "bearer", "basic", "token", "apikey"
+        )
+    }
 }

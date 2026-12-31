@@ -268,6 +268,246 @@ object DexUtils {
     }
 
     /**
+     * Extract positional string elements from a `[Ljava/lang/Object;` or `[Ljava/lang/String;`
+     * array feeding [arrayReg] at [targetIdx] (e.g. `String.format(fmt, args)`).
+     * Dynamic/non-constant elements are represented as `null` at their exact slot index.
+     */
+    fun extractObjectArrayStrings(
+        instructions: List<Instruction>,
+        cfg: MethodCFG,
+        cfgStrings: Array<Map<Int, String>?>,
+        targetIdx: Int,
+        arrayReg: Int,
+        cfgInts: Array<Map<Int, Int>?>? = null
+    ): List<String?>? {
+        val defs = cfg.findReachingDefs(targetIdx, arrayReg)
+        var lazyInts: Array<Map<Int, Int>?>? = cfgInts
+
+        for (defIdx in defs) {
+            val def = instructions[defIdx]
+
+            if (def.opcode == Opcode.MOVE_RESULT_OBJECT && defIdx > 0) {
+                val producer = instructions[defIdx - 1]
+                if ((producer.opcode == Opcode.FILLED_NEW_ARRAY || producer.opcode == Opcode.FILLED_NEW_ARRAY_RANGE) &&
+                    producer is ReferenceInstruction
+                ) {
+                    val arrType = (producer.reference as? TypeReference)?.type
+                    if (arrType == "[Ljava/lang/Object;" || arrType == "[Ljava/lang/String;") {
+                        val state = cfgStrings[defIdx - 1]
+                        val count = getArgCount(producer)
+                        return List(count) { k ->
+                            val r = getArgReg(producer, k)
+                            if (r != null) state?.get(r) else null
+                        }
+                    }
+                }
+                continue
+            }
+
+            if (def.opcode == Opcode.NEW_ARRAY && def is ReferenceInstruction &&
+                def is TwoRegisterInstruction
+            ) {
+                val arrType = (def.reference as? TypeReference)?.type
+                if (arrType != "[Ljava/lang/Object;" && arrType != "[Ljava/lang/String;") continue
+
+                val ints = lazyInts ?: cfg.computeIntRegisters().also { lazyInts = it }
+                val declaredSize = ints[defIdx]?.get(def.registerB) ?: continue
+                if (declaredSize !in 0..64) continue
+
+                val arrReg = def.registerA
+                val visited = HashSet<Long>()
+                val queue = ArrayDeque<Long>()
+                fun pack(idx: Int, reg: Int): Long = (idx.toLong() shl 32) or (reg.toLong() and 0xFFFFFFFFL)
+                for (s in cfg.successors[defIdx]) {
+                    if (s != targetIdx) {
+                        val st = pack(s, arrReg)
+                        if (visited.add(st)) queue.add(st)
+                    }
+                }
+
+                val slotValues = arrayOfNulls<String?>(declaredSize)
+                val slotConflict = BooleanArray(declaredSize)
+                val slotAssigned = BooleanArray(declaredSize)
+
+                while (queue.isNotEmpty()) {
+                    val st = queue.removeFirst()
+                    val cur = (st ushr 32).toInt()
+                    val reg = st.toInt()
+                    val ins = instructions[cur]
+
+                    if (isMoveObject(ins.opcode) && ins is TwoRegisterInstruction) {
+                        when {
+                            ins.registerB == reg -> {
+                                for (s in cfg.successors[cur]) {
+                                    if (s == targetIdx) continue
+                                    val a = pack(s, ins.registerA)
+                                    if (visited.add(a)) queue.add(a)
+                                    if (ins.registerA != reg) {
+                                        val b = pack(s, reg)
+                                        if (visited.add(b)) queue.add(b)
+                                    }
+                                }
+                            }
+                            ins.registerA == reg -> { /* overwritten */ }
+                            else -> {
+                                for (s in cfg.successors[cur]) {
+                                    if (s == targetIdx) continue
+                                    val next = pack(s, reg)
+                                    if (visited.add(next)) queue.add(next)
+                                }
+                            }
+                        }
+                        continue
+                    }
+
+                    if (ins.opcode == Opcode.APUT_OBJECT && ins is Instruction23x && ins.registerB == reg) {
+                        val slot = ints[cur]?.get(ins.registerC)
+                        if (slot != null && slot in 0 until declaredSize) {
+                            val strVal = cfgStrings[cur]?.get(ins.registerA)
+                            if (!slotAssigned[slot]) {
+                                slotAssigned[slot] = true
+                                slotValues[slot] = strVal
+                            } else if (slotValues[slot] != strVal) {
+                                slotConflict[slot] = true
+                                slotValues[slot] = null
+                            }
+                        }
+                    } else if (overwritesRegister(ins, reg)) {
+                        continue
+                    }
+
+                    for (s in cfg.successors[cur]) {
+                        if (s == targetIdx) continue
+                        val next = pack(s, reg)
+                        if (visited.add(next)) queue.add(next)
+                    }
+                }
+
+                return List(declaredSize) { idx -> if (slotConflict[idx]) null else slotValues[idx] }
+            }
+        }
+
+        return null
+    }
+
+    /**
+     * Resolve the most specific non-abstract smali class type held by [reg] at [useIdx]
+     * via CFG reaching definitions (`new-instance`, `check-cast`, `iget-object`/`sget-object`,
+     * `move-result-object`, or incoming method parameter/receiver type).
+     */
+    fun resolveConcreteType(
+        instructions: List<Instruction>,
+        cfg: MethodCFG,
+        useIdx: Int,
+        reg: Int,
+        definingClass: String? = null,
+        method: com.android.tools.smali.dexlib2.dexbacked.DexBackedMethod? = null,
+        impl: com.android.tools.smali.dexlib2.iface.MethodImplementation? = null,
+        excludedBaseTypes: Set<String> = emptySet()
+    ): String? {
+        val candidates = linkedSetOf<String>()
+
+        // Walk backward through CFG reaching definitions; also inspect CHECK_CAST along the way
+        val defs = cfg.findReachingDefs(useIdx, reg)
+        for (defIdx in defs) {
+            val def = instructions[defIdx]
+            when {
+                def.opcode == Opcode.NEW_INSTANCE && def is ReferenceInstruction -> {
+                    val t = (def.reference as? TypeReference)?.type
+                    if (t != null && t !in excludedBaseTypes) return t
+                }
+                (def.opcode == Opcode.IGET_OBJECT || def.opcode == Opcode.SGET_OBJECT) &&
+                    def is ReferenceInstruction -> {
+                    val t = (def.reference as? FieldReference)?.type
+                    if (t != null && t.startsWith("L") && t !in excludedBaseTypes) candidates.add(t)
+                }
+                def.opcode == Opcode.MOVE_RESULT_OBJECT && defIdx > 0 -> {
+                    val prev = instructions[defIdx - 1]
+                    val mRef = (prev as? ReferenceInstruction)?.reference as? MethodReference
+                    val t = mRef?.returnType
+                    if (t != null && t.startsWith("L") && t !in excludedBaseTypes) candidates.add(t)
+                }
+            }
+        }
+
+        // Also check immediate CHECK_CAST narrowing on reg (CHECK_CAST isn't a writesNewValue kill)
+        val visited = HashSet<Long>()
+        val queue = ArrayDeque<Long>()
+        fun pack(idx: Int, r: Int): Long = (idx.toLong() shl 32) or (r.toLong() and 0xFFFFFFFFL)
+        for (p in cfg.predecessors[useIdx]) {
+            val st = pack(p, reg)
+            if (visited.add(st)) queue.add(st)
+        }
+        var visits = 0
+        while (queue.isNotEmpty() && visits < 256) {
+            val st = queue.removeFirst()
+            visits++
+            val idx = (st ushr 32).toInt()
+            val r = st.toInt()
+            val ins = instructions[idx]
+            if (ins.opcode == Opcode.CHECK_CAST && ins is OneRegisterInstruction &&
+                ins is ReferenceInstruction && ins.registerA == r
+            ) {
+                val t = (ins.reference as? TypeReference)?.type
+                if (t != null && t.startsWith("L") && t !in excludedBaseTypes) return t
+            }
+            if (isMoveObject(ins.opcode) && ins is TwoRegisterInstruction && ins.registerA == r) {
+                for (p in cfg.predecessors[idx]) {
+                    val next = pack(p, ins.registerB)
+                    if (visited.add(next)) queue.add(next)
+                }
+                continue
+            }
+            if (overwritesRegister(ins, r)) continue
+            for (p in cfg.predecessors[idx]) {
+                val next = pack(p, r)
+                if (visited.add(next)) queue.add(next)
+            }
+        }
+
+        if (candidates.isNotEmpty()) return candidates.first()
+
+        // Fall back to incoming method parameter / `this` type when reg reaches method entry unmodified
+        if (method != null && impl != null && definingClass != null) {
+            val isStatic = (method.accessFlags and 0x0008) != 0
+            var totalWords = if (isStatic) 0 else 1
+            for (pt in method.parameterTypes) {
+                val s = pt.toString()
+                totalWords += if (s == "J" || s == "D") 2 else 1
+            }
+            val firstParamReg = impl.registerCount - totalWords
+            if (firstParamReg >= 0) {
+                val paramTypeByReg = mutableMapOf<Int, String>()
+                var wordOff = 0
+                if (!isStatic) {
+                    paramTypeByReg[firstParamReg] = definingClass
+                    wordOff = 1
+                }
+                for (pt in method.parameterTypes) {
+                    val s = pt.toString()
+                    paramTypeByReg[firstParamReg + wordOff] = s
+                    wordOff += if (s == "J" || s == "D") 2 else 1
+                }
+                // Check if any reaching path arrived at entry with a param register
+                for (st in visited) {
+                    val idx = (st ushr 32).toInt()
+                    val r = st.toInt()
+                    if (idx == 0 && !overwritesRegister(instructions[0], r)) {
+                        val t = paramTypeByReg[r]
+                        if (t != null && t.startsWith("L") && t !in excludedBaseTypes) return t
+                    }
+                }
+                if (useIdx == 0) {
+                    val t = paramTypeByReg[reg]
+                    if (t != null && t.startsWith("L") && t !in excludedBaseTypes) return t
+                }
+            }
+        }
+
+        return null
+    }
+
+    /**
      * Collect all static `String[]` fields initialized in a class's `<clinit>` (e.g. `DEFAULT_PROJECTION`).
      */
     fun extractStaticStringArrayFields(
