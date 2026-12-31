@@ -1,11 +1,11 @@
 package com.droidprobe.app.ui.providers
 
 import android.net.Uri
+import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.droidprobe.app.data.model.ContentProviderCallInfo
-import com.droidprobe.app.data.model.ContentResolverQueryInfo
 import com.droidprobe.app.data.model.CrudOperationInfo
 import com.droidprobe.app.data.model.ProviderComponent
 import com.droidprobe.app.data.repository.AnalysisRepository
@@ -55,9 +55,25 @@ class ContentProviderViewModel(
         viewModelScope.launch {
             try {
                 val manifest = analysisRepository.analyzeManifest(packageName)
-                val dex = analysisRepository.getCachedDex(packageName)
+                val dex = analysisRepository.loadCachedDex(packageName)
 
-                val uris = mutableListOf<QueryableUri>()
+                val urisByUri = linkedMapOf<String, QueryableUri>()
+
+                fun addOrMergeUri(entry: QueryableUri) {
+                    val existing = urisByUri[entry.uri]
+                    if (existing == null) {
+                        urisByUri[entry.uri] = entry
+                    } else {
+                        urisByUri[entry.uri] = existing.copy(
+                            source = if (existing.source == "DEX" || entry.source != "DEX") existing.source else entry.source,
+                            sourceClass = existing.sourceClass ?: entry.sourceClass,
+                            matchCode = existing.matchCode ?: entry.matchCode,
+                            columns = (existing.columns + entry.columns).distinct(),
+                            suggestedSelections = (existing.suggestedSelections + entry.suggestedSelections).distinct(),
+                            suggestedSortOrders = (existing.suggestedSortOrders + entry.suggestedSortOrders).distinct()
+                        )
+                    }
+                }
 
                 // Build lookup maps for CRUD query metadata by source class (smali format)
                 val crudQueryOps = dex?.crudOperations?.filter { it.operation == "QUERY" } ?: emptyList()
@@ -75,34 +91,31 @@ class ContentProviderViewModel(
                     .groupBy { it.uri!!.removePrefix("content://").substringBefore('/') }
                     .mapValues { (_, qs) -> qs.mapNotNull { it.sortOrder }.distinct() }
 
-                dex?.contentProviderUris
-                    ?.filter { it.uriPattern.startsWith("content://") }
-                    ?.forEach { info ->
-                        val smaliClass = info.sourceClass
-                        val authority = info.authority
-                        val selections = (selectionsByClass[smaliClass] ?: emptyList()) +
-                            (authority?.let { callerSelByAuth[it] } ?: emptyList())
-                        val sorts = (sortsByClass[smaliClass] ?: emptyList()) +
-                            (authority?.let { callerSortByAuth[it] } ?: emptyList())
+                dex?.contentProviderUris?.forEach { info ->
+                    val smaliClass = info.sourceClass
+                    val authority = info.authority
+                    val selections = (selectionsByClass[smaliClass] ?: emptyList()) +
+                        (authority?.let { callerSelByAuth[it] } ?: emptyList())
+                    val sorts = (sortsByClass[smaliClass] ?: emptyList()) +
+                        (authority?.let { callerSortByAuth[it] } ?: emptyList())
 
-                        uris.add(
-                            QueryableUri(
-                                uri = info.uriPattern,
-                                source = "DEX",
-                                sourceClass = smaliClass
-                                    .removePrefix("L").removeSuffix(";").replace('/', '.'),
-                                matchCode = info.matchCode,
-                                columns = info.associatedColumns,
-                                suggestedSelections = selections.distinct(),
-                                suggestedSortOrders = sorts.distinct()
-                            )
+                    addOrMergeUri(
+                        QueryableUri(
+                            uri = info.uriPattern,
+                            source = "DEX",
+                            sourceClass = smaliClass
+                                .removePrefix("L").removeSuffix(";").replace('/', '.'),
+                            matchCode = info.matchCode,
+                            columns = info.associatedColumns,
+                            suggestedSelections = selections.distinct(),
+                            suggestedSortOrders = sorts.distinct()
                         )
-                    }
+                    )
+                }
 
-                val knownUris = uris.map { it.uri }.toSet()
                 dex?.rawContentUriStrings?.forEach { raw ->
-                    if (raw !in knownUris) {
-                        uris.add(
+                    if (raw !in urisByUri) {
+                        addOrMergeUri(
                             QueryableUri(
                                 uri = raw,
                                 source = "String constant",
@@ -114,31 +127,41 @@ class ContentProviderViewModel(
                     }
                 }
 
-                val dexAuthorities = uris.mapNotNull { Uri.parse(it.uri).authority }.toSet()
+                val dexAuthorities = urisByUri.keys.mapNotNull { Uri.parse(it).authority }.toSet()
                 manifest.providers.filter { it.isExported }.forEach { provider ->
-                    val auth = provider.authority ?: return@forEach
-                    if (auth !in dexAuthorities) {
-                        uris.add(
-                            QueryableUri(
-                                uri = "content://$auth/",
-                                source = "Manifest",
-                                sourceClass = provider.name,
-                                matchCode = null,
-                                columns = emptyList()
+                    val rawAuth = provider.authority ?: return@forEach
+                    for (auth in rawAuth.split(';').map { it.trim() }.filter { it.isNotEmpty() }) {
+                        if (auth !in dexAuthorities) {
+                            addOrMergeUri(
+                                QueryableUri(
+                                    uri = "content://$auth/",
+                                    source = "Manifest",
+                                    sourceClass = provider.name,
+                                    matchCode = null,
+                                    columns = emptyList()
+                                )
                             )
-                        )
+                        }
                     }
                 }
+
+                val dedupedCalls = (dex?.contentProviderCalls ?: emptyList())
+                    .distinctBy { Triple(it.authority, it.methodName, it.arg) }
+                val dedupedCrud = (dex?.crudOperations ?: emptyList())
+                    .distinctBy { it.sourceClass to it.operation }
 
                 _uiState.update {
                     it.copy(
                         providers = manifest.providers,
-                        queryableUris = uris,
-                        callMethods = dex?.contentProviderCalls ?: emptyList(),
-                        crudOperations = dex?.crudOperations ?: emptyList()
+                        queryableUris = urisByUri.values.toList(),
+                        callMethods = dedupedCalls,
+                        crudOperations = dedupedCrud
                     )
                 }
-            } catch (_: Exception) { }
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to load content provider analysis for $packageName", e)
+                _uiState.update { it.copy(error = e.message ?: "Failed to load analysis") }
+            }
         }
     }
 
@@ -211,5 +234,9 @@ class ContentProviderViewModel(
         override fun <T : ViewModel> create(modelClass: Class<T>): T {
             return ContentProviderViewModel(packageName, interactor, analysisRepository) as T
         }
+    }
+
+    companion object {
+        private const val TAG = "ContentProviderVM"
     }
 }

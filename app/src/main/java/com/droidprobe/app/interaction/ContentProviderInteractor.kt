@@ -2,6 +2,7 @@ package com.droidprobe.app.interaction
 
 import android.content.ContentResolver
 import android.content.ContentValues
+import android.database.Cursor
 import android.net.Uri
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -37,10 +38,13 @@ class ContentProviderInteractor(private val contentResolver: ContentResolver) {
                 val rows = mutableListOf<List<String?>>()
                 while (c.moveToNext() && rows.size < 500) {
                     rows.add(columns.indices.map { i ->
-                        try {
-                            c.getString(i)
-                        } catch (_: Exception) {
-                            "<blob>"
+                        when (c.getType(i)) {
+                            Cursor.FIELD_TYPE_NULL -> null
+                            Cursor.FIELD_TYPE_INTEGER -> c.getLong(i).toString()
+                            Cursor.FIELD_TYPE_FLOAT -> c.getDouble(i).toString()
+                            Cursor.FIELD_TYPE_STRING -> c.getString(i)
+                            Cursor.FIELD_TYPE_BLOB -> "<blob ${c.getBlob(i)?.size ?: 0}B>"
+                            else -> c.getString(i)
                         }
                     })
                 }

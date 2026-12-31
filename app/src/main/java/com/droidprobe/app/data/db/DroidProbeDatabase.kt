@@ -4,20 +4,10 @@ import androidx.room.Database
 import androidx.room.RoomDatabase
 import com.droidprobe.app.data.db.dao.AnalysisResultDao
 import com.droidprobe.app.data.db.entity.AnalysisResultEntity
-import com.droidprobe.app.data.db.entity.ComponentEntity
-import com.droidprobe.app.data.db.entity.ContentProviderUriEntity
-import com.droidprobe.app.data.db.entity.FileProviderPathEntity
-import com.droidprobe.app.data.db.entity.IntentInfoEntity
 
 @Database(
-    entities = [
-        AnalysisResultEntity::class,
-        ComponentEntity::class,
-        ContentProviderUriEntity::class,
-        IntentInfoEntity::class,
-        FileProviderPathEntity::class
-    ],
-    version = 3,
+    entities = [AnalysisResultEntity::class],
+    version = 4,
     exportSchema = false
 )
 abstract class DroidProbeDatabase : RoomDatabase() {

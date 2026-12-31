@@ -2,9 +2,11 @@ package com.droidprobe.app.ui.intents
 
 import android.content.Intent
 import android.net.Uri
+import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.droidprobe.app.data.model.DeepLinkInfo
 import com.droidprobe.app.data.model.ExportedComponent
 import com.droidprobe.app.data.model.IntentInfo
 import com.droidprobe.app.data.model.OrderedBroadcastInfo
@@ -71,8 +73,8 @@ class IntentBuilderViewModel(
     val uiState: StateFlow<IntentBuilderUiState> = _uiState.asStateFlow()
 
     // Cached indexes for lazy param combination building
-    private var cachedPatternsByClass = emptyMap<String, List<com.droidprobe.app.data.model.ContentProviderInfo>>()
-    private var cachedPatternsByAuthority = emptyMap<String, List<com.droidprobe.app.data.model.ContentProviderInfo>>()
+    private var cachedPatternsByClass = emptyMap<String, List<DeepLinkInfo>>()
+    private var cachedPatternsByAuthority = emptyMap<String, List<DeepLinkInfo>>()
     private var cachedSchemeByAuthority = emptyMap<String, String>()
     private var cachedProducerUrls = emptyList<String>()
 
@@ -84,14 +86,12 @@ class IntentBuilderViewModel(
         viewModelScope.launch {
             try {
                 val manifest = analysisRepository.analyzeManifest(packageName)
-                val dex = analysisRepository.getCachedDex(packageName)
+                val dex = analysisRepository.loadCachedDex(packageName)
                 val discoveredExtras = dex?.intentExtras ?: emptyList()
 
-                // Single pass: build scheme lookup + pattern indexes directly from contentProviderUris
-                // (avoids creating a separate 20k-element deepLinkPatterns list)
                 val schemeByAuthority = mutableMapOf<String, String>()
-                val patternsByClass = mutableMapOf<String, MutableList<com.droidprobe.app.data.model.ContentProviderInfo>>()
-                val patternsByAuthority = mutableMapOf<String, MutableList<com.droidprobe.app.data.model.ContentProviderInfo>>()
+                val patternsByClass = mutableMapOf<String, MutableList<DeepLinkInfo>>()
+                val patternsByAuthority = mutableMapOf<String, MutableList<DeepLinkInfo>>()
                 dex?.deepLinkUriStrings?.forEach { uriStr ->
                     val schemeEnd = uriStr.indexOf("://")
                     if (schemeEnd > 0) {
@@ -100,23 +100,16 @@ class IntentBuilderViewModel(
                         if (authority.isNotEmpty()) schemeByAuthority[authority] = scheme
                     }
                 }
-                dex?.contentProviderUris?.forEach { p ->
-                    val uri = p.uriPattern
-                    val schemeEnd = uri.indexOf("://")
-                    if (schemeEnd > 0) {
-                        val scheme = uri.substring(0, schemeEnd)
-                        val authority = uri.substring(schemeEnd + 3).substringBefore('/')
-                        if (scheme == "content") return@forEach
-                        if (authority.isNotEmpty()) schemeByAuthority[authority] = scheme
-                        patternsByClass.getOrPut(p.sourceClass) { mutableListOf() }.add(p)
-                        patternsByAuthority.getOrPut(authority) { mutableListOf() }.add(p)
-                    } else {
-                        if (uri.startsWith("content://")) return@forEach
-                        patternsByClass.getOrPut(p.sourceClass) { mutableListOf() }.add(p)
-                        val auth = uri.substringBefore('/')
-                        if (auth.isNotEmpty()) {
-                            patternsByAuthority.getOrPut(auth) { mutableListOf() }.add(p)
-                        }
+                dex?.deepLinks?.forEach { link ->
+                    val uri = link.uriPattern
+                    val host = link.host
+                        ?: uri.substringAfter("://", uri).substringBefore('/')
+                    if (!link.scheme.isNullOrEmpty() && host.isNotEmpty()) {
+                        schemeByAuthority[host] = link.scheme
+                    }
+                    patternsByClass.getOrPut(link.sourceClass) { mutableListOf() }.add(link)
+                    if (host.isNotEmpty()) {
+                        patternsByAuthority.getOrPut(host) { mutableListOf() }.add(link)
                     }
                 }
 
@@ -188,7 +181,7 @@ class IntentBuilderViewModel(
 
                         // Collect unique URIs only — params resolved lazily on URI selection
                         val seenPatterns = HashSet<String>()
-                        fun collectPattern(p: com.droidprobe.app.data.model.ContentProviderInfo) {
+                        fun collectPattern(p: DeepLinkInfo) {
                             if (!seenPatterns.add("${p.sourceClass}|${p.uriPattern}")) return
 
                             val fullUri: String
@@ -196,8 +189,9 @@ class IntentBuilderViewModel(
                             if (uri.contains("://")) {
                                 fullUri = uri
                             } else {
-                                val authority = uri.substringBefore('/')
-                                val scheme = schemeByAuthority[authority]
+                                val authority = p.host ?: uri.substringBefore('/')
+                                val scheme = p.scheme
+                                    ?: schemeByAuthority[authority]
                                     ?: compSchemeByAuthority[authority]
                                     ?: compFallbackScheme
                                 fullUri = if (scheme != null) "$scheme://$uri" else uri
@@ -292,7 +286,10 @@ class IntentBuilderViewModel(
                 addTargets(manifest.receivers, "Receiver")
 
                 _uiState.update { it.copy(targets = targets) }
-            } catch (_: Exception) { }
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to load intent builder components for $packageName", e)
+                _uiState.update { it.copy(error = e.message ?: "Failed to load components") }
+            }
         }
     }
 
@@ -353,7 +350,7 @@ class IntentBuilderViewModel(
             }
         }
 
-        fun mergeFromPattern(p: com.droidprobe.app.data.model.ContentProviderInfo) {
+        fun mergeFromPattern(p: DeepLinkInfo) {
             for (key in p.queryParameters) {
                 mergeParam(key, p.queryParameterValues[key] ?: emptyList(), p.queryParameterDefaults[key])
             }
@@ -363,7 +360,7 @@ class IntentBuilderViewModel(
         // (collectPattern resolves schemes using per-component maps we don't cache)
         val uriWithoutScheme = if (uri.contains("://")) uri.substringAfter("://") else uri
 
-        fun matchesUri(p: com.droidprobe.app.data.model.ContentProviderInfo): Boolean {
+        fun matchesUri(p: DeepLinkInfo): Boolean {
             val patternPath = if (p.uriPattern.contains("://")) p.uriPattern.substringAfter("://")
             else p.uriPattern
             // Compare base path only (strip query string from pattern)
@@ -517,5 +514,9 @@ class IntentBuilderViewModel(
         override fun <T : ViewModel> create(modelClass: Class<T>): T {
             return IntentBuilderViewModel(packageName, intentLauncher, analysisRepository) as T
         }
+    }
+
+    companion object {
+        private const val TAG = "IntentBuilderVM"
     }
 }

@@ -50,7 +50,6 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.droidprobe.app.DroidProbeApplication
 import com.droidprobe.app.data.model.ManifestAnalysis
 import com.droidprobe.app.data.model.SensitiveString
-import com.droidprobe.app.ui.apiexplorer.KEY_CATEGORIES
 import com.droidprobe.app.ui.components.SectionHeader
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -218,7 +217,7 @@ fun AnalysisScreen(
                         if (dex.securityWarnings.isNotEmpty()) {
                             val crossAppCategories = setOf(
                                 "CHAIN_INTENT_REDIRECT", "CROSS_APP_PROVIDER_ACCESS",
-                                "SHARED_SECRET", "PERMISSION_ESCALATION"
+                                "SHARED_SECRET"
                             )
                             val perAppWarnings = dex.securityWarnings.filter { it.category !in crossAppCategories }
                             val crossAppWarnings = dex.securityWarnings.filter { it.category in crossAppCategories }
@@ -280,98 +279,68 @@ fun AnalysisScreen(
                             }
                         }
 
-                        // Unified API Surfaces: endpoints grouped with associated keys
-                        if (dex.apiEndpoints.isNotEmpty() || dex.sensitiveStrings.isNotEmpty()) {
-                            val keySecrets = dex.sensitiveStrings.filter { it.category in KEY_CATEGORIES }
-                            val otherSecrets = dex.sensitiveStrings.filter { it.category !in KEY_CATEGORIES }
-
-                            val grouped = dex.apiEndpoints.groupBy { it.baseUrl.ifEmpty { "Unknown" } }
-                            val sortedGroups = grouped.entries.sortedWith(
-                                compareBy<Map.Entry<String, List<com.droidprobe.app.data.model.ApiEndpoint>>> {
-                                    classifyDomain(it.key)?.sortOrder ?: 0
-                                }.thenBy { it.key }
-                            )
-
-                            // Match keys to endpoint groups
-                            val matchedKeys = mutableMapOf<String, MutableList<SensitiveString>>()
-                            val unmatchedKeys = mutableListOf<SensitiveString>()
-                            for (secret in keySecrets) {
-                                val matchedHost = sortedGroups.map { it.key }.firstOrNull { host ->
-                                    val hostName = host.removePrefix("https://").removePrefix("http://")
-                                        .substringBefore('/').substringBefore(':').lowercase()
-                                    // Match by associated URLs
-                                    secret.associatedUrls.any { it.lowercase().contains(hostName) } ||
-                                    // Match by source class overlap with endpoint source classes
-                                    grouped[host]?.any { it.sourceClass == secret.sourceClass } == true ||
-                                    // Category heuristic: Google API Key → googleapis.com
-                                    (secret.category == "Google API Key" && hostName.endsWith("googleapis.com"))
-                                }
-                                if (matchedHost != null) {
-                                    matchedKeys.getOrPut(matchedHost) { mutableListOf() }.add(secret)
-                                } else {
-                                    unmatchedKeys.add(secret)
-                                }
-                            }
-
-                            val totalCount = dex.apiEndpoints.size + keySecrets.size
-                            SectionHeader(
-                                title = "API Surfaces",
-                                count = totalCount
-                            ) {
-                                Column(modifier = Modifier.padding(horizontal = 16.dp)) {
-                                    sortedGroups.forEach { (host, endpoints) ->
-                                        val isExplorable = isExplorableApi(host)
-                                        val associatedKeys = matchedKeys[host] ?: emptyList()
-                                        EndpointGroupHeader(
-                                            host = host,
-                                            count = endpoints.size,
-                                            onExplore = if (isExplorable || associatedKeys.isNotEmpty()) {
-                                                { onNavigateToApiExplorer(packageName, host) }
-                                            } else null
-                                        )
-                                        // Show associated keys inline
-                                        associatedKeys.forEach { secret ->
-                                            KeyRow(secret = secret, onExplore = {
-                                                onNavigateToApiExplorer(packageName, host)
-                                            })
-                                        }
-                                        endpoints.sortedBy { it.path }.forEach { endpoint ->
-                                            EndpointRow(endpoint)
-                                        }
-                                        Spacer(modifier = Modifier.height(8.dp))
-                                    }
-
-                                    // Unassociated keys
-                                    if (unmatchedKeys.isNotEmpty()) {
-                                        EndpointGroupHeader(
-                                            host = "Unassociated Keys",
-                                            count = unmatchedKeys.size,
-                                            onExplore = null
-                                        )
-                                        unmatchedKeys.forEach { secret ->
-                                            val explorableHosts = sortedGroups
-                                                .map { it.key }
-                                                .filter { isExplorableApi(it) }
-                                            KeyRow(
-                                                secret = secret,
-                                                onExplore = if (explorableHosts.isNotEmpty()) {
-                                                    { onNavigateToApiExplorer(packageName, explorableHosts.first()) }
+                        // Unified API Surfaces: pre-computed in AnalysisViewModel
+                        if (uiState.apiSurfaceGroups.isNotEmpty() || uiState.unmatchedKeys.isNotEmpty() || uiState.otherSecrets.isNotEmpty()) {
+                            val totalCount = uiState.apiSurfaceGroups.sumOf {
+                                it.endpoints.size + it.associatedKeys.size
+                            } + uiState.unmatchedKeys.size
+                            if (totalCount > 0) {
+                                val firstExplorableHost = uiState.apiSurfaceGroups
+                                    .firstOrNull { it.isExplorable }?.host
+                                SectionHeader(
+                                    title = "API Surfaces",
+                                    count = totalCount
+                                ) {
+                                    Column(modifier = Modifier.padding(horizontal = 16.dp)) {
+                                        uiState.apiSurfaceGroups.forEach { group ->
+                                            EndpointGroupHeader(
+                                                host = group.host,
+                                                count = group.endpoints.size,
+                                                classification = group.classification,
+                                                onExplore = if (group.isExplorable || group.associatedKeys.isNotEmpty()) {
+                                                    { onNavigateToApiExplorer(packageName, group.host) }
                                                 } else null
                                             )
+                                            group.associatedKeys.forEach { secret ->
+                                                KeyRow(secret = secret, onExplore = {
+                                                    onNavigateToApiExplorer(packageName, group.host)
+                                                })
+                                            }
+                                            group.endpoints.forEach { endpoint ->
+                                                EndpointRow(endpoint)
+                                            }
+                                            Spacer(modifier = Modifier.height(8.dp))
                                         }
-                                        Spacer(modifier = Modifier.height(8.dp))
+
+                                        if (uiState.unmatchedKeys.isNotEmpty()) {
+                                            EndpointGroupHeader(
+                                                host = "Unassociated Keys",
+                                                count = uiState.unmatchedKeys.size,
+                                                classification = null,
+                                                onExplore = null
+                                            )
+                                            uiState.unmatchedKeys.forEach { secret ->
+                                                KeyRow(
+                                                    secret = secret,
+                                                    onExplore = if (firstExplorableHost != null) {
+                                                        { onNavigateToApiExplorer(packageName, firstExplorableHost) }
+                                                    } else null
+                                                )
+                                            }
+                                            Spacer(modifier = Modifier.height(8.dp))
+                                        }
                                     }
                                 }
                             }
 
                             // Other secrets (non-key: Firebase URLs, DB URIs, private keys)
-                            if (otherSecrets.isNotEmpty()) {
+                            if (uiState.otherSecrets.isNotEmpty()) {
                                 SectionHeader(
                                     title = "Other Secrets",
-                                    count = otherSecrets.size
+                                    count = uiState.otherSecrets.size
                                 ) {
                                     Column(modifier = Modifier.padding(horizontal = 16.dp)) {
-                                        otherSecrets.forEach { secret ->
+                                        uiState.otherSecrets.forEach { secret ->
                                             SensitiveStringRow(secret)
                                         }
                                     }
@@ -587,38 +556,13 @@ private fun SensitiveStringRow(secret: SensitiveString) {
     }
 }
 
-private data class DomainClassification(
-    val label: String,
-    val sortOrder: Int // higher = less interesting, sorted last
-)
-
-private fun classifyDomain(baseUrl: String): DomainClassification? {
-    val lower = baseUrl.lowercase()
-    return when {
-        lower.contains("firebase") || lower.contains("crashlytics") ||
-            lower.contains("mixpanel") || lower.contains("amplitude") ||
-            lower.contains("analytics") || lower.contains("flurry") ||
-            lower.contains("appsflyer") -> DomainClassification("Analytics", 3)
-        lower.contains("doubleclick") || lower.contains("admob") ||
-            lower.contains("applovin") || lower.contains("mopub") ||
-            lower.contains("unity3d") || lower.contains("adcolony") ->
-            DomainClassification("Ads", 3)
-        lower.contains("cloudfront") || lower.contains("cloudflare") ||
-            lower.contains("akamai") || lower.contains("fastly") ||
-            lower.contains("cdn") -> DomainClassification("CDN", 2)
-        lower.contains("sentry") || lower.contains("bugsnag") ||
-            lower.contains("datadog") -> DomainClassification("Monitoring", 2)
-        else -> null
-    }
-}
-
 @Composable
 private fun EndpointGroupHeader(
     host: String,
     count: Int,
+    classification: DomainClassification?,
     onExplore: (() -> Unit)? = null
 ) {
-    val classification = classifyDomain(host)
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -677,28 +621,13 @@ private fun EndpointGroupHeader(
     }
 }
 
-private fun isExplorableApi(baseUrl: String): Boolean {
-    val host = baseUrl.removePrefix("https://").removePrefix("http://")
-        .substringBefore('/').substringBefore(':').lowercase()
-    // Skip known non-API hosts (CDNs, analytics, ad networks)
-    if (host.isEmpty()) return false
-    val skipPatterns = listOf(
-        "cloudfront.net", "cloudflare.com", "akamai", "fastly.net",
-        "firebaseinstallations", "firebaselogging", "crashlytics",
-        "doubleclick.net", "googlesyndication.com", "googleadservices.com",
-        "app-measurement.com", "google-analytics.com"
-    )
-    if (skipPatterns.any { host.contains(it) }) return false
-    return true
-}
-
 @Composable
 private fun EndpointRow(endpoint: com.droidprobe.app.data.model.ApiEndpoint) {
     val context = LocalContext.current
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable { copyToClipboard(context, "URL", endpoint.fullUrl) }
+            .clickable { copyToClipboard(context, "URL", endpoint.fullUrl.ifEmpty { endpoint.methodName.orEmpty() }) }
             .padding(start = 8.dp, top = 2.dp, bottom = 2.dp)
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -712,6 +641,20 @@ private fun EndpointRow(endpoint: com.droidprobe.app.data.model.ApiEndpoint) {
                         modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp),
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.primary
+                    )
+                }
+                Spacer(modifier = Modifier.width(4.dp))
+            }
+            if (endpoint.isDynamicUrl) {
+                Surface(
+                    color = MaterialTheme.colorScheme.tertiary.copy(alpha = 0.15f),
+                    shape = MaterialTheme.shapes.small
+                ) {
+                    Text(
+                        text = "@Url",
+                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.tertiary
                     )
                 }
                 Spacer(modifier = Modifier.width(4.dp))
@@ -745,7 +688,13 @@ private fun EndpointRow(endpoint: com.droidprobe.app.data.model.ApiEndpoint) {
                 Spacer(modifier = Modifier.width(4.dp))
             }
             Text(
-                text = endpoint.path.ifEmpty { endpoint.fullUrl },
+                text = endpoint.path.ifEmpty {
+                    if (endpoint.isDynamicUrl) {
+                        endpoint.methodName?.let { "$it()" } ?: "<dynamic @Url>"
+                    } else {
+                        endpoint.fullUrl
+                    }
+                },
                 style = MaterialTheme.typography.labelMedium,
                 color = MaterialTheme.colorScheme.onSurface,
                 maxLines = 2,
@@ -782,63 +731,6 @@ private fun EndpointRow(endpoint: com.droidprobe.app.data.model.ApiEndpoint) {
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.padding(start = 4.dp, top = 1.dp)
             )
-        }
-    }
-}
-
-@Composable
-private fun UrlRow(url: String) {
-    val context = LocalContext.current
-    val chipLabel: String
-    val chipColor: androidx.compose.ui.graphics.Color
-    when {
-        url.startsWith("https://") -> { chipLabel = "https"; chipColor = MaterialTheme.colorScheme.secondary }
-        url.startsWith("http://") -> { chipLabel = "http"; chipColor = MaterialTheme.colorScheme.secondary }
-        url.startsWith("file://") -> { chipLabel = "file"; chipColor = MaterialTheme.colorScheme.error }
-        else -> { chipLabel = "url"; chipColor = MaterialTheme.colorScheme.tertiary }
-    }
-
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clickable { copyToClipboard(context, "URL", url) }
-            .padding(vertical = 3.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Surface(
-            color = chipColor.copy(alpha = 0.15f),
-            shape = MaterialTheme.shapes.small
-        ) {
-            Text(
-                text = chipLabel,
-                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-                style = MaterialTheme.typography.labelSmall,
-                color = chipColor
-            )
-        }
-        Spacer(modifier = Modifier.width(8.dp))
-        Text(
-            text = url,
-            style = MaterialTheme.typography.labelMedium,
-            color = MaterialTheme.colorScheme.onSurface,
-            maxLines = 2,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f)
-        )
-        if (url.startsWith("http://") || url.startsWith("https://")) {
-            IconButton(
-                onClick = {
-                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
-                },
-                modifier = Modifier.size(32.dp)
-            ) {
-                Icon(
-                    Icons.AutoMirrored.Filled.OpenInNew,
-                    contentDescription = "Open in browser",
-                    modifier = Modifier.size(16.dp),
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
         }
     }
 }

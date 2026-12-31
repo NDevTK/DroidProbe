@@ -77,25 +77,10 @@ fun ApiExplorerScreen(
     viewModel: ApiExplorerViewModel = viewModel(
         factory = run {
             val app = LocalContext.current.applicationContext as DroidProbeApplication
-            val pm = app.packageManager
-            @Suppress("DEPRECATION")
-            val certSha1 = try {
-                val sig = if (android.os.Build.VERSION.SDK_INT >= 28) {
-                    pm.getPackageInfo(packageName, android.content.pm.PackageManager.GET_SIGNING_CERTIFICATES)
-                        .signingInfo?.apkContentsSigners?.firstOrNull()
-                } else {
-                    pm.getPackageInfo(packageName, android.content.pm.PackageManager.GET_SIGNATURES)
-                        .signatures?.firstOrNull()
-                }
-                sig?.let {
-                    val digest = java.security.MessageDigest.getInstance("SHA-1")
-                    digest.digest(it.toByteArray()).joinToString("") { b -> "%02x".format(b) }
-                }
-            } catch (_: Exception) { null }
             ApiExplorerViewModel.Factory(
                 packageName = packageName,
                 rootUrl = rootUrl,
-                certSha1 = certSha1,
+                packageScanner = app.appModule.packageScanner,
                 fetcher = app.appModule.apiSpecFetcher,
                 analysisRepository = app.appModule.analysisRepository
             )
@@ -237,7 +222,7 @@ fun ApiExplorerScreen(
                                 )
                             }
                             is FlatItem.Method -> {
-                                val isSelected = uiState.selectedMethod?.id == item.method.id
+                                val isSelected = uiState.selectedMethod == item.method
                                 MethodRow(
                                     method = item.method,
                                     depth = item.depth,
@@ -297,8 +282,8 @@ private fun flattenResources(
         val fullName = if (prefix.isEmpty()) name else "$prefix.$name"
         val totalMethods = countMethods(resource)
         items.add(FlatItem.ResourceHeader(name, depth, totalMethods, "res:$fullName"))
-        for ((_, method) in resource.methods.entries.sortedBy { it.key }) {
-            items.add(FlatItem.Method(method, depth + 1, "method:${method.id}"))
+        for ((methodKey, method) in resource.methods.entries.sortedBy { it.key }) {
+            items.add(FlatItem.Method(method, depth + 1, "method:$fullName:$methodKey:${method.id}"))
         }
         items.addAll(flattenResources(resource.resources, depth + 1, fullName))
     }
@@ -460,7 +445,7 @@ private fun AutoExecuteResultCard(
                 HttpMethodBadge(method.httpMethod)
                 Spacer(modifier = Modifier.width(6.dp))
                 Text(
-                    method.path,
+                    method.path.ifEmpty { method.id },
                     style = MaterialTheme.typography.bodySmall,
                     fontFamily = FontFamily.Monospace,
                     maxLines = 1,
@@ -584,7 +569,7 @@ private fun MethodRow(
         }
         Spacer(modifier = Modifier.width(8.dp))
         Text(
-            text = method.path,
+            text = method.path.ifEmpty { method.id },
             style = MaterialTheme.typography.bodySmall,
             fontFamily = FontFamily.Monospace,
             color = MaterialTheme.colorScheme.onSurface,
@@ -783,17 +768,14 @@ private fun ResponseViewer(result: com.droidprobe.app.data.model.ExecutionResult
         Spacer(modifier = Modifier.height(4.dp))
 
         val displayBody = try {
-            if (result.body.trimStart().startsWith("{") || result.body.trimStart().startsWith("[")) {
-                org.json.JSONObject(result.body).toString(2)
-            } else {
-                result.body
+            val trimmed = result.body.trimStart()
+            when {
+                trimmed.startsWith("{") -> org.json.JSONObject(result.body).toString(2)
+                trimmed.startsWith("[") -> org.json.JSONArray(result.body).toString(2)
+                else -> result.body
             }
-        } catch (_: Exception) {
-            try {
-                org.json.JSONArray(result.body).toString(2)
-            } catch (_: Exception) {
-                result.body
-            }
+        } catch (_: org.json.JSONException) {
+            result.body
         }
 
         SelectionContainer {

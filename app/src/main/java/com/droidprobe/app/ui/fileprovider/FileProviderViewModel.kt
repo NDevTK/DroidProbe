@@ -44,53 +44,98 @@ class FileProviderViewModel(
     }
 
     private fun loadDiscoveredPaths() {
-        val allInfos = analysisRepository.getCachedDex(packageName)?.fileProviderPaths ?: emptyList()
-        val seen = mutableSetOf<String>()
-        val paths = mutableListOf<ProbablePath>()
+        viewModelScope.launch {
+            val allInfos = analysisRepository.loadCachedDex(packageName)?.fileProviderPaths ?: emptyList()
+            val paths = buildProbablePaths(allInfos)
+            _uiState.update { it.copy(paths = paths) }
+        }
+    }
 
-        // Separate XML config roots from code-reference entries, grouped by authority
-        val byAuthority = allInfos.groupBy { it.authority }
+    companion object {
+        internal fun buildProbablePaths(allInfos: List<FileProviderInfo>): List<ProbablePath> {
+            val seen = mutableSetOf<String>()
+            val paths = mutableListOf<ProbablePath>()
 
-        for ((authority, infos) in byAuthority) {
-            val xmlRoots = infos.filter { it.pathType != "code-reference" }
-            val codeRefs = infos.filter { it.pathType == "code-reference" && it.filePath != null }
+            val byAuthority = allInfos.groupBy { it.authority }
 
-            // For each code-discovered file, create a ProbablePath per XML root
-            for (codeRef in codeRefs) {
-                val filePath = codeRef.filePath ?: continue
-                for (root in xmlRoots) {
-                    val uri = "content://$authority/${root.name}/$filePath"
-                    val key = "$authority:${root.name}:$filePath"
-                    if (!seen.add(key)) continue
-                    paths.add(
-                        ProbablePath(
-                            info = root.copy(filePath = filePath),
-                            uri = uri,
-                            key = key
+            for ((authority, infos) in byAuthority) {
+                val xmlRoots = infos.filter { it.pathType != "code-reference" }
+                val codeRefs = infos.filter { it.pathType == "code-reference" && it.filePath != null }
+                val matchedRootIds = mutableSetOf<String>()
+
+                for (codeRef in codeRefs) {
+                    val filePath = codeRef.filePath ?: continue
+                    val cleanFile = filePath.trimStart('/')
+
+                    if (xmlRoots.isEmpty()) {
+                        val uri = "content://$authority/$cleanFile"
+                        val key = "$authority:code:$cleanFile"
+                        if (seen.add(key)) {
+                            paths.add(ProbablePath(info = codeRef, uri = uri, key = key))
+                        }
+                        continue
+                    }
+
+                    // Filter XML roots by resolved storageRootHint (e.g. files-path vs cache-path)
+                    val typeMatched = if (codeRef.storageRootHint != null) {
+                        xmlRoots.filter {
+                            it.pathType == codeRef.storageRootHint || it.pathType == "root-path"
+                        }.ifEmpty { xmlRoots }
+                    } else {
+                        xmlRoots
+                    }
+
+                    // Match subdirectory prefix against each root's configured path attribute
+                    val exactSubdirMatches = mutableListOf<Pair<FileProviderInfo, String>>()
+                    val catchAllMatches = mutableListOf<Pair<FileProviderInfo, String>>()
+                    for (root in typeMatched) {
+                        val rootSubdir = root.path.trim('/').let { if (it == ".") "" else it }
+                        when {
+                            rootSubdir.isEmpty() -> catchAllMatches.add(root to cleanFile)
+                            cleanFile == rootSubdir -> exactSubdirMatches.add(root to "")
+                            cleanFile.startsWith("$rootSubdir/") -> {
+                                exactSubdirMatches.add(root to cleanFile.removePrefix("$rootSubdir/"))
+                            }
+                        }
+                    }
+
+                    val candidates = when {
+                        exactSubdirMatches.isNotEmpty() || catchAllMatches.isNotEmpty() -> {
+                            exactSubdirMatches + catchAllMatches
+                        }
+                        codeRef.storageRootHint == null -> typeMatched.map { it to cleanFile }
+                        else -> emptyList()
+                    }
+
+                    for ((root, relPath) in candidates) {
+                        matchedRootIds.add("${root.pathType}:${root.path}:${root.name}")
+                        val suffix = if (relPath.isEmpty()) "" else "/$relPath"
+                        val uri = "content://$authority/${root.name}$suffix"
+                        val key = "$authority:${root.name}:$relPath"
+                        if (!seen.add(key)) continue
+                        paths.add(
+                            ProbablePath(
+                                info = root.copy(filePath = relPath.ifEmpty { cleanFile }),
+                                uri = uri,
+                                key = key
+                            )
                         )
-                    )
+                    }
                 }
-                // If no XML roots found, still create an entry with just authority + filePath
-                if (xmlRoots.isEmpty()) {
-                    val uri = "content://$authority/$filePath"
-                    val key = "$authority:code:$filePath"
-                    if (!seen.add(key)) continue
-                    paths.add(ProbablePath(info = codeRef, uri = uri, key = key))
-                }
-            }
 
-            // XML roots with no matching code file paths — keep as root-only
-            if (codeRefs.isEmpty()) {
+                // Keep XML roots that had no matching code references as root-only probe targets
                 for (root in xmlRoots) {
+                    val rootId = "${root.pathType}:${root.path}:${root.name}"
+                    if (rootId in matchedRootIds) continue
                     val uri = "content://$authority/${root.name}/"
-                    val key = "$authority:${root.pathType}:${root.path}:${root.name}"
+                    val key = "$authority:$rootId"
                     if (!seen.add(key)) continue
                     paths.add(ProbablePath(info = root, uri = uri, key = key))
                 }
             }
-        }
 
-        _uiState.update { it.copy(paths = paths) }
+            return paths
+        }
     }
 
     fun probePath(path: ProbablePath) {

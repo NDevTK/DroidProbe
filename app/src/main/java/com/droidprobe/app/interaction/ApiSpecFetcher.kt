@@ -54,6 +54,9 @@ class ApiSpecFetcher {
 
         /** Known visibility labels that unlock hidden endpoints in Google discovery docs. */
         private val VISIBILITY_LABELS = listOf("PANTHEON")
+
+        private val DEFAULT_HTTPS_PORT_REGEX = Regex("^(https://[^/:]+):443(/|$)")
+        private val DEFAULT_HTTP_PORT_REGEX = Regex("^(http://[^/:]+):80(/|$)")
     }
 
     /**
@@ -73,10 +76,12 @@ class ApiSpecFetcher {
             val isGoogleApi = base.contains("googleapis.com") || base.contains("clients6.google.com")
             Log.d(TAG, "fetchSpec: base=$base isGoogle=$isGoogleApi apiKey=${if (apiKey.isNullOrBlank()) "none" else "present"}")
 
-            // Build auth headers for Google APIs
+            // Build auth headers
             val headers = mutableMapOf<String, String>()
             if (isGoogleApi && !apiKey.isNullOrBlank()) {
                 headers["X-Goog-Api-Key"] = apiKey
+            } else if (!isGoogleApi && !apiKey.isNullOrBlank()) {
+                headers["Authorization"] = "Bearer $apiKey"
             }
             if (isGoogleApi && !packageName.isNullOrBlank() && !certSha1.isNullOrBlank()) {
                 headers["X-Goog-Spatula"] = buildSpatulaHeader(packageName, certSha1)
@@ -85,15 +90,9 @@ class ApiSpecFetcher {
 
             var lastError: Exception? = null
 
-            // Strategy 1: Direct discovery with API key header
+            // Strategy 1: Direct discovery with auth headers
             for (path in SPEC_PATHS) {
-                val url = if (!isGoogleApi && !apiKey.isNullOrBlank()) {
-                    // Non-Google APIs: append key as query param (legacy behavior)
-                    base + path + (if ('?' in path) "&" else "?") +
-                        "key=${java.net.URLEncoder.encode(apiKey, "UTF-8")}"
-                } else {
-                    base + path
-                }
+                val url = base + path
                 try {
                     val body = httpGet(url, headers)
                     if (body == null) {
@@ -177,7 +176,7 @@ class ApiSpecFetcher {
         packageName: String? = null,
         certSha1: String? = null
     ): Result<DiscoveryDocument> = withContext(Dispatchers.IO) {
-        val host = try { URL(rootUrl).host } catch (_: Exception) { return@withContext Result.failure(Exception("Invalid URL")) }
+        val host = try { URL(rootUrl).host } catch (_: java.net.MalformedURLException) { return@withContext Result.failure(Exception("Invalid URL")) }
         if (!host.endsWith("googleapis.com")) {
             return@withContext Result.failure(Exception("Staging only available for googleapis.com"))
         }
@@ -211,8 +210,8 @@ class ApiSpecFetcher {
     private fun normalizeBaseUrl(rootUrl: String): String {
         var base = rootUrl.trimEnd('/')
         // Remove default ports that can confuse URL parsing when combined with $discovery paths
-        base = base.replace(Regex("^(https://[^/:]+):443(/|$)"), "$1$2")
-        base = base.replace(Regex("^(http://[^/:]+):80(/|$)"), "$1$2")
+        base = base.replace(DEFAULT_HTTPS_PORT_REGEX, "$1$2")
+        base = base.replace(DEFAULT_HTTP_PORT_REGEX, "$1$2")
         return base.trimEnd('/')
     }
 
@@ -261,7 +260,10 @@ class ApiSpecFetcher {
                 val body = try {
                     (if (statusCode in 200..299) conn.inputStream else conn.errorStream)
                         ?.bufferedReader()?.use { it.readText() } ?: ""
-                } catch (_: Exception) { "" }
+                } catch (e: Exception) {
+                    Log.d(TAG, "discoverScopes: failed to read response body for $url: ${e.message}")
+                    ""
+                }
 
                 // Parse Www-Authenticate header for scopes
                 val wwwAuth = conn.getHeaderField("Www-Authenticate") ?: conn.getHeaderField("www-authenticate") ?: ""
@@ -383,12 +385,92 @@ class ApiSpecFetcher {
             val body = try {
                 val stream = if (code in 200..299) conn.inputStream else conn.errorStream
                 stream?.bufferedReader()?.use { it.readText() } ?: ""
-            } catch (_: Exception) { "" }
+            } catch (e: Exception) {
+                Log.d(TAG, "probeWithPayload: failed to read response body for $url: ${e.message}")
+                ""
+            }
 
             return parseProtoJsonErrors(body)
         } finally {
             conn.disconnect()
         }
+    }
+
+    internal data class RequestSpec(
+        val url: String,
+        val headers: Map<String, String>
+    )
+
+    internal fun buildRequestSpec(
+        rootUrl: String,
+        servicePath: String,
+        method: DiscoveryMethod,
+        params: Map<String, String>,
+        apiKey: String?,
+        packageName: String? = null,
+        certSha1: String? = null
+    ): RequestSpec {
+        var path = method.path
+        val queryParams = linkedMapOf<String, String>()
+        val headerParams = linkedMapOf<String, String>()
+
+        for ((name, value) in params) {
+            if (value.isBlank()) continue
+            val param = method.parameters[name]
+            when (param?.location) {
+                "path" -> path = path.replace("{+$name}", value).replace("{$name}", value)
+                "header" -> headerParams[name] = value
+                else -> queryParams[name] = value
+            }
+        }
+
+        val isGoogleApi = rootUrl.contains("googleapis.com") || rootUrl.contains("clients6.google.com")
+        val declaresKeyQueryParam = method.parameters["key"]?.location == "query" ||
+            ("key" in method.parameters && method.parameters["key"]?.location != "header" && method.parameters["key"]?.location != "path")
+
+        // Only attach ?key= when targeting Google APIs (Maps/Places/Cloud accept it)
+        // or when the endpoint schema explicitly declares a `key` query parameter.
+        if (!apiKey.isNullOrBlank() && (isGoogleApi || declaresKeyQueryParam) && "key" !in queryParams) {
+            queryParams["key"] = apiKey
+        }
+
+        val normalizedRoot = normalizeBaseUrl(rootUrl)
+        val cleanService = servicePath.trim('/')
+        val cleanPath = path.trimStart('/')
+        val effectivePath = if (
+            cleanService.isNotEmpty() &&
+            (cleanPath == cleanService || cleanPath.startsWith("$cleanService/"))
+        ) {
+            cleanPath
+        } else if (cleanService.isNotEmpty()) {
+            if (cleanPath.isEmpty()) cleanService else "$cleanService/$cleanPath"
+        } else {
+            cleanPath
+        }
+        val fullPath = if (effectivePath.isEmpty()) {
+            normalizedRoot
+        } else {
+            "$normalizedRoot/$effectivePath"
+        }
+        val queryString = if (queryParams.isNotEmpty()) {
+            "?" + queryParams.entries.joinToString("&") { (k, v) ->
+                "${java.net.URLEncoder.encode(k, "UTF-8")}=${java.net.URLEncoder.encode(v, "UTF-8")}"
+            }
+        } else ""
+
+        val headers = linkedMapOf("Accept" to "application/json")
+        val hasExplicitAuthHeader = headerParams.keys.any { it.equals("Authorization", ignoreCase = true) }
+        if (isGoogleApi && !apiKey.isNullOrBlank()) {
+            headers["X-Goog-Api-Key"] = apiKey
+        } else if (!isGoogleApi && !apiKey.isNullOrBlank() && !declaresKeyQueryParam && !hasExplicitAuthHeader) {
+            headers["Authorization"] = "Bearer $apiKey"
+        }
+        if (isGoogleApi && !packageName.isNullOrBlank() && !certSha1.isNullOrBlank()) {
+            headers["X-Goog-Spatula"] = buildSpatulaHeader(packageName, certSha1)
+        }
+        headers.putAll(headerParams)
+
+        return RequestSpec(url = fullPath + queryString, headers = headers)
     }
 
     suspend fun executeMethod(
@@ -402,54 +484,28 @@ class ApiSpecFetcher {
         certSha1: String? = null
     ): Result<ExecutionResult> = withContext(Dispatchers.IO) {
         try {
-            var path = method.path
-            val queryParams = mutableMapOf<String, String>()
-
-            for ((name, value) in params) {
-                if (value.isBlank()) continue
-                val param = method.parameters[name]
-                if (param?.location == "path") {
-                    path = path.replace("{+$name}", value).replace("{$name}", value)
-                } else {
-                    queryParams[name] = value
-                }
-            }
-
-            val isGoogleApi = rootUrl.contains("googleapis.com") || rootUrl.contains("clients6.google.com")
-
-            // Always send key as query param — Maps/Places APIs require it there,
-            // and Cloud APIs accept it either way (X-Goog-Api-Key header is also sent below)
-            if (!apiKey.isNullOrBlank() && "key" !in queryParams) {
-                queryParams["key"] = apiKey
-            }
-
-            val base = normalizeBaseUrl(rootUrl) + "/" + servicePath.trimStart('/')
-            val fullPath = base.trimEnd('/') + "/" + path.trimStart('/')
-            val queryString = if (queryParams.isNotEmpty()) {
-                "?" + queryParams.entries.joinToString("&") { (k, v) ->
-                    "${java.net.URLEncoder.encode(k, "UTF-8")}=${java.net.URLEncoder.encode(v, "UTF-8")}"
-                }
-            } else ""
-
-            val url = fullPath + queryString
-            val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+            val spec = buildRequestSpec(
+                rootUrl = rootUrl,
+                servicePath = servicePath,
+                method = method,
+                params = params,
+                apiKey = apiKey,
+                packageName = packageName,
+                certSha1 = certSha1
+            )
+            val conn = (URL(spec.url).openConnection() as HttpURLConnection).apply {
                 requestMethod = method.httpMethod
                 connectTimeout = 15_000
                 readTimeout = 15_000
-                setRequestProperty("Accept", "application/json")
-
-                // Google API auth: use X-Goog-Api-Key header instead of query param
-                if (isGoogleApi && !apiKey.isNullOrBlank()) {
-                    setRequestProperty("X-Goog-Api-Key", apiKey)
-                }
-                // Also send Spatula if available
-                if (isGoogleApi && !packageName.isNullOrBlank() && !certSha1.isNullOrBlank()) {
-                    setRequestProperty("X-Goog-Spatula", buildSpatulaHeader(packageName, certSha1))
+                for ((headerName, headerValue) in spec.headers) {
+                    setRequestProperty(headerName, headerValue)
                 }
 
                 if (requestBody != null && method.httpMethod in listOf("POST", "PUT", "PATCH")) {
                     doOutput = true
-                    setRequestProperty("Content-Type", "application/json")
+                    if ("Content-Type" !in spec.headers) {
+                        setRequestProperty("Content-Type", "application/json")
+                    }
                 }
             }
 
@@ -464,7 +520,10 @@ class ApiSpecFetcher {
                 val body = try {
                     (if (statusCode in 200..299) conn.inputStream else conn.errorStream)
                         ?.bufferedReader()?.use { it.readText() } ?: ""
-                } catch (_: Exception) { "" }
+                } catch (e: Exception) {
+                    Log.d(TAG, "executeMethod: failed to read response body for ${spec.url}: ${e.message}")
+                    ""
+                }
 
                 val headers = mutableMapOf<String, String>()
                 var i = 0
@@ -735,7 +794,10 @@ class ApiSpecFetcher {
             if (code !in 200..299) {
                 val errorBody = try {
                     conn.errorStream?.bufferedReader()?.use { it.readText().take(200) }
-                } catch (_: Exception) { null }
+                } catch (e: Exception) {
+                    Log.d(TAG, "httpGet: failed to read error stream for $url: ${e.message}")
+                    null
+                }
                 Log.d(TAG, "httpGet: $url → HTTP $code${if (errorBody != null) " body=$errorBody" else ""}")
                 return null
             }
@@ -760,32 +822,43 @@ class ApiSpecFetcher {
     fun synthesizeFromEndpoints(baseUrl: String, endpoints: List<ApiEndpoint>): DiscoveryDocument? {
         if (endpoints.isEmpty()) return null
 
-        // Filter out useless literal endpoints with no real path or params
+        // Filter out useless literal endpoints with no real path, params, method, or @Url flag
         val useful = endpoints.filter { ep ->
             val hasPath = ep.path.trimStart('/').isNotEmpty()
             val hasParams = ep.queryParams.isNotEmpty() || ep.pathParams.isNotEmpty()
             val hasMethod = ep.httpMethod != null
-            hasPath || hasParams || hasMethod
+            hasPath || hasParams || hasMethod || ep.isDynamicUrl
         }
         if (useful.isEmpty()) return null
 
         val host = try {
             java.net.URI(baseUrl).host ?: baseUrl
-        } catch (_: Exception) { baseUrl }
+        } catch (_: java.net.URISyntaxException) { baseUrl }
 
-        // Compute servicePath as longest common path prefix by segments
-        val allPaths = useful.map { it.path.trimStart('/') }
-        val servicePath = computeCommonPrefix(allPaths)
+        // Compute common path prefix from static paths so dynamic @Url endpoints don't collapse it
+        val staticPaths = useful
+            .filter { !it.isDynamicUrl && it.path.trimStart('/').isNotEmpty() }
+            .map { it.path.trimStart('/') }
+        val commonPrefix = computeCommonPrefix(staticPaths)
 
-        // Group by first segment after servicePath
+        // Group by first segment after commonPrefix (or "dynamic" for @Url methods)
         val grouped = mutableMapOf<String, MutableMap<String, DiscoveryMethod>>()
         for (ep in useful) {
-            val relPath = ep.path.trimStart('/').removePrefix(servicePath.trimStart('/').trimEnd('/')).trimStart('/')
-            val tag = relPath.substringBefore('/').ifEmpty { "root" }
+            val tag = if (ep.isDynamicUrl) {
+                "dynamic"
+            } else {
+                val relPath = ep.path.trimStart('/')
+                    .removePrefix(commonPrefix.trimStart('/').trimEnd('/')).trimStart('/')
+                relPath.substringBefore('/').ifEmpty { "root" }
+            }
             val methods = grouped.getOrPut(tag) { mutableMapOf() }
 
             val httpMethod = ep.httpMethod ?: "GET"
-            val methodId = "$httpMethod ${ep.path}"
+            val methodId = if (ep.isDynamicUrl) {
+                "$httpMethod @Url ${ep.methodName ?: "url"}"
+            } else {
+                "$httpMethod ${ep.path}"
+            }
             if (methodId in methods) continue
 
             // Build parameters from Retrofit annotations + path placeholders
@@ -827,11 +900,17 @@ class ApiSpecFetcher {
 
             val sourceClass = ep.sourceClass
                 .removePrefix("L").removeSuffix(";").replace('/', '.')
+            val description = if (ep.isDynamicUrl) {
+                val fn = ep.methodName?.let { ".$it()" } ?: ""
+                "$sourceClass$fn (dynamic @Url)"
+            } else {
+                sourceClass
+            }
             methods[methodId] = DiscoveryMethod(
                 id = methodId,
                 httpMethod = httpMethod,
                 path = ep.path,
-                description = sourceClass,
+                description = description,
                 parameters = params,
                 parameterOrder = params.filter { it.value.location == "path" }.keys.toList(),
                 scopes = emptyList(),
@@ -848,7 +927,7 @@ class ApiSpecFetcher {
             title = "Endpoints from bytecode analysis",
             description = "${useful.size} endpoints extracted from DEX bytecode",
             rootUrl = baseUrl,
-            servicePath = servicePath,
+            servicePath = "/",
             resources = grouped.map { (tag, methods) ->
                 tag to DiscoveryResource(name = tag, methods = methods, resources = emptyMap())
             }.toMap()
@@ -865,7 +944,7 @@ class ApiSpecFetcher {
         fun collectSignatures(resources: Map<String, DiscoveryResource>) {
             for ((_, res) in resources) {
                 for ((_, method) in res.methods) {
-                    remoteSignatures.add("${method.httpMethod} ${method.path}")
+                    remoteSignatures.add("${method.httpMethod} ${method.path.ifEmpty { method.id }}")
                 }
                 collectSignatures(res.resources)
             }
@@ -889,7 +968,7 @@ class ApiSpecFetcher {
         // Add virtual methods that don't exist in remote
         for ((resName, virtualRes) in virtual.resources) {
             val newMethods = virtualRes.methods.filter { (_, m) ->
-                "${m.httpMethod} ${m.path}" !in remoteSignatures
+                "${m.httpMethod} ${m.path.ifEmpty { m.id }}" !in remoteSignatures
             }
             if (newMethods.isEmpty()) continue
 
@@ -1016,7 +1095,7 @@ class ApiSpecFetcher {
                 if (method.isNotBlank()) return method
             }
             null
-        } catch (_: Exception) { null }
+        } catch (_: org.json.JSONException) { null }
     }
 
     /** Parse service name from Google API error response body. */
@@ -1032,7 +1111,7 @@ class ApiSpecFetcher {
                 if (service.isNotBlank()) return service
             }
             null
-        } catch (_: Exception) { null }
+        } catch (_: org.json.JSONException) { null }
     }
 
     /**
@@ -1101,7 +1180,9 @@ class ApiSpecFetcher {
                     addFromDescription("", match.value)
                 }
             }
-        } catch (_: Exception) { }
+        } catch (_: org.json.JSONException) {
+            Log.d(TAG, "parseProtoJsonErrors: response body was not JSON")
+        }
         return fields
     }
 }

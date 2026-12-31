@@ -1,0 +1,539 @@
+package com.droidprobe.app.analysis.dex
+
+import com.android.tools.smali.dexlib2.Opcode
+import com.android.tools.smali.dexlib2.dexbacked.DexBackedClassDef
+import com.android.tools.smali.dexlib2.iface.instruction.Instruction
+import com.android.tools.smali.dexlib2.iface.instruction.NarrowLiteralInstruction
+import com.android.tools.smali.dexlib2.iface.instruction.OffsetInstruction
+import com.android.tools.smali.dexlib2.iface.instruction.OneRegisterInstruction
+import com.android.tools.smali.dexlib2.iface.instruction.ReferenceInstruction
+import com.android.tools.smali.dexlib2.iface.instruction.SwitchPayload
+import com.android.tools.smali.dexlib2.iface.instruction.TwoRegisterInstruction
+import com.android.tools.smali.dexlib2.iface.instruction.formats.Instruction23x
+import com.android.tools.smali.dexlib2.iface.instruction.formats.Instruction35c
+import com.android.tools.smali.dexlib2.iface.instruction.formats.Instruction3rc
+import com.android.tools.smali.dexlib2.iface.reference.FieldReference
+import com.android.tools.smali.dexlib2.iface.reference.MethodReference
+import com.android.tools.smali.dexlib2.iface.reference.TypeReference
+
+/**
+ * Shared Dalvik bytecode & CFG utilities used across DEX extractors.
+ */
+object DexUtils {
+
+    /**
+     * Extract register at 0-based argument word position from an invoke instruction
+     * (including `this` at index 0 for non-static calls). Handles both 35c and 3rc.
+     */
+    fun getArgReg(instr: Instruction, wordPos: Int): Int? = when (instr) {
+        is Instruction35c -> when (wordPos) {
+            0 -> if (instr.registerCount > 0) instr.registerC else null
+            1 -> if (instr.registerCount > 1) instr.registerD else null
+            2 -> if (instr.registerCount > 2) instr.registerE else null
+            3 -> if (instr.registerCount > 3) instr.registerF else null
+            4 -> if (instr.registerCount > 4) instr.registerG else null
+            else -> null
+        }
+        is Instruction3rc -> if (wordPos in 0 until instr.registerCount) {
+            instr.startRegister + wordPos
+        } else null
+        else -> null
+    }
+
+    /**
+     * True if [opcode] writes a new value to its destination register.
+     * Excludes [Opcode.CHECK_CAST], which narrows an object's type in place rather than replacing it.
+     */
+    fun writesNewValue(opcode: Opcode): Boolean =
+        opcode != Opcode.CHECK_CAST && (opcode.setsRegister() || opcode.setsWideRegister())
+
+    /** True if [instr] writes a new value to [reg] (accounting for wide register pairs A, A+1). */
+    fun overwritesRegister(instr: Instruction, reg: Int): Boolean {
+        val op = instr.opcode
+        if (!writesNewValue(op)) return false
+        if (instr !is OneRegisterInstruction) return false
+        return instr.registerA == reg || (op.setsWideRegister() && instr.registerA + 1 == reg)
+    }
+
+    fun isMoveObject(opcode: Opcode): Boolean =
+        opcode == Opcode.MOVE_OBJECT ||
+            opcode == Opcode.MOVE_OBJECT_FROM16 ||
+            opcode == Opcode.MOVE_OBJECT_16
+
+    fun isMoveInt(opcode: Opcode): Boolean =
+        opcode == Opcode.MOVE ||
+            opcode == Opcode.MOVE_FROM16 ||
+            opcode == Opcode.MOVE_16
+
+    /**
+     * Map an invoke argument word slot (0-based, including `this` for instance calls)
+     * to the explicit parameter index in `ref.parameterTypes`, accounting for wide (`J`/`D`) params.
+     */
+    fun wordPosToParamIndex(ref: MethodReference, isStatic: Boolean, wordPos: Int): Int? {
+        var cur = if (isStatic) 0 else 1
+        for ((idx, pType) in ref.parameterTypes.withIndex()) {
+            val width = if (pType.toString() == "J" || pType.toString() == "D") 2 else 1
+            if (wordPos == cur) return idx
+            if (wordPos < cur) return null
+            cur += width
+        }
+        return null
+    }
+
+    /**
+     * Compute the register word offset of explicit parameter [paramIndex] in an invoke call.
+     */
+    fun paramIndexToWordPos(paramTypes: List<CharSequence>, isStatic: Boolean, paramIndex: Int): Int {
+        var pos = if (isStatic) 0 else 1
+        for (i in 0 until paramIndex) {
+            val t = paramTypes[i].toString()
+            pos += if (t == "J" || t == "D") 2 else 1
+        }
+        return pos
+    }
+
+    /**
+     * Resolve a `Uri` register back to its string value along CFG reaching definitions
+     * (via `Uri.parse`, `Uri.withAppendedPath`, or a known static `CONTENT_URI` field map).
+     */
+    fun resolveUriString(
+        instructions: List<Instruction>,
+        cfg: MethodCFG,
+        cfgStrings: Array<Map<Int, String>?>,
+        fromIdx: Int,
+        reg: Int,
+        staticUriFields: Map<String, String> = emptyMap(),
+        depth: Int = 0
+    ): String? {
+        if (depth > 4) return null
+        val defs = cfg.findReachingDefs(fromIdx, reg)
+        for (defIdx in defs) {
+            val def = instructions[defIdx]
+            if (def.opcode == Opcode.SGET_OBJECT && def is ReferenceInstruction) {
+                val fieldRef = def.reference as? FieldReference ?: continue
+                staticUriFields["${fieldRef.definingClass}->${fieldRef.name}"]?.let { return it }
+            } else if (def.opcode == Opcode.MOVE_RESULT_OBJECT && defIdx > 0) {
+                val invoke = instructions[defIdx - 1]
+                val ref = (invoke as? ReferenceInstruction)?.reference as? MethodReference ?: continue
+                if (ref.definingClass == "Landroid/net/Uri;" && ref.name == "parse" && ref.parameterTypes.size == 1) {
+                    val argReg = getArgReg(invoke, 0) ?: continue
+                    cfgStrings[defIdx - 1]?.get(argReg)?.let { return it }
+                } else if (ref.definingClass == "Landroid/net/Uri;" &&
+                    ref.name == "withAppendedPath" && ref.parameterTypes.size == 2
+                ) {
+                    val baseReg = getArgReg(invoke, 0) ?: continue
+                    val segReg = getArgReg(invoke, 1) ?: continue
+                    val seg = cfgStrings[defIdx - 1]?.get(segReg) ?: continue
+                    val base = resolveUriString(instructions, cfg, cfgStrings, defIdx - 1, baseReg, staticUriFields, depth + 1)
+                        ?: continue
+                    return "${base.trimEnd('/')}/${seg.trimStart('/')}"
+                }
+            }
+        }
+        return null
+    }
+
+    /**
+     * Extract a `String[]` array literal feeding [arrayReg] at [targetIdx] using CFG reaching definitions.
+     * Supports `new-array` + `aput-object`, `filled-new-array(/range)`, `move-object` aliases,
+     * and static `String[]` field lookup via [staticStringArrays].
+     */
+    fun extractStringArray(
+        instructions: List<Instruction>,
+        cfg: MethodCFG,
+        cfgStrings: Array<Map<Int, String>?>,
+        targetIdx: Int,
+        arrayReg: Int,
+        staticStringArrays: Map<String, List<String>> = emptyMap()
+    ): List<String> {
+        val defs = cfg.findReachingDefs(targetIdx, arrayReg)
+        val collected = linkedSetOf<String>()
+
+        for (defIdx in defs) {
+            val def = instructions[defIdx]
+
+            if (def.opcode == Opcode.SGET_OBJECT && def is ReferenceInstruction) {
+                val fRef = def.reference as? FieldReference ?: continue
+                staticStringArrays["${fRef.definingClass}->${fRef.name}"]?.let { collected.addAll(it) }
+                continue
+            }
+
+            if (def.opcode == Opcode.MOVE_RESULT_OBJECT && defIdx > 0) {
+                val producer = instructions[defIdx - 1]
+                if ((producer.opcode == Opcode.FILLED_NEW_ARRAY || producer.opcode == Opcode.FILLED_NEW_ARRAY_RANGE) &&
+                    producer is ReferenceInstruction &&
+                    (producer.reference as? TypeReference)?.type == "[Ljava/lang/String;"
+                ) {
+                    val state = cfgStrings[defIdx - 1] ?: continue
+                    val count = when (producer) {
+                        is Instruction35c -> producer.registerCount
+                        is Instruction3rc -> producer.registerCount
+                        else -> 0
+                    }
+                    for (k in 0 until count) {
+                        val r = getArgReg(producer, k) ?: continue
+                        state[r]?.let { collected.add(it) }
+                    }
+                }
+                continue
+            }
+
+            if (def.opcode == Opcode.NEW_ARRAY && def is ReferenceInstruction &&
+                def is OneRegisterInstruction &&
+                (def.reference as? TypeReference)?.type == "[Ljava/lang/String;"
+            ) {
+                val arrReg = def.registerA
+                // Collect APUT_OBJECT writes to arrReg along CFG paths from defIdx to targetIdx
+                val visited = mutableSetOf<Int>()
+                val queue = ArrayDeque<Int>()
+                for (s in cfg.successors[defIdx]) {
+                    if (s != targetIdx && visited.add(s)) queue.add(s)
+                }
+                val aputIndices = mutableListOf<Int>()
+                while (queue.isNotEmpty()) {
+                    val cur = queue.removeFirst()
+                    val ins = instructions[cur]
+                    if (ins.opcode == Opcode.APUT_OBJECT && ins is Instruction23x && ins.registerB == arrReg) {
+                        aputIndices.add(cur)
+                    } else if (overwritesRegister(ins, arrReg)) {
+                        continue
+                    }
+                    for (s in cfg.successors[cur]) {
+                        if (s != targetIdx && visited.add(s)) queue.add(s)
+                    }
+                }
+                aputIndices.sort()
+                for (k in aputIndices) {
+                    val i23x = instructions[k] as Instruction23x
+                    cfgStrings[k]?.get(i23x.registerA)?.let { collected.add(it) }
+                }
+            }
+        }
+
+        return collected.toList()
+    }
+
+    /**
+     * Collect all static `String[]` fields initialized in a class's `<clinit>` (e.g. `DEFAULT_PROJECTION`).
+     */
+    fun extractStaticStringArrayFields(
+        classDef: DexBackedClassDef,
+        targetMap: MutableMap<String, List<String>>
+    ) {
+        val hasStringArrayField = classDef.staticFields.any { it.type == "[Ljava/lang/String;" }
+        if (!hasStringArrayField) return
+        val clinit = classDef.methods.find { it.name == "<clinit>" } ?: return
+        val impl = clinit.implementation ?: return
+        val instructions = impl.instructions.toList()
+        if (instructions.isEmpty()) return
+
+        val cfg = MethodCFG(instructions, impl.tryBlocks)
+        val cfgStrings = cfg.computeStringRegisters()
+
+        for ((i, instr) in instructions.withIndex()) {
+            if (instr.opcode != Opcode.SPUT_OBJECT) continue
+            if (instr !is OneRegisterInstruction || instr !is ReferenceInstruction) continue
+            val fieldRef = instr.reference as? FieldReference ?: continue
+            if (fieldRef.type != "[Ljava/lang/String;") continue
+
+            val items = extractStringArray(instructions, cfg, cfgStrings, i, instr.registerA)
+            if (items.isNotEmpty()) {
+                targetMap["${fieldRef.definingClass}->${fieldRef.name}"] = items
+            }
+        }
+    }
+
+    /**
+     * Resolve a register to a known string constant or static String field value via CFG.
+     * Falls back to CFG [MethodCFG.findReachingDefs] when [cfgStrings] has no direct constant,
+     * requiring all reaching `sget-object` defs to agree.
+     */
+    fun resolveStringOrStaticField(
+        instructions: List<Instruction>,
+        cfg: MethodCFG,
+        cfgStrings: Array<Map<Int, String>?>,
+        instrIdx: Int,
+        reg: Int,
+        fieldResolver: (FieldReference) -> String?
+    ): String? {
+        cfgStrings[instrIdx]?.get(reg)?.let { return it }
+        val defs = cfg.findReachingDefs(instrIdx, reg)
+        if (defs.isEmpty()) return null
+        var resolved: String? = null
+        for (defIdx in defs) {
+            val defInstr = instructions[defIdx]
+            if (defInstr.opcode != Opcode.SGET_OBJECT || defInstr !is ReferenceInstruction) return null
+            val fRef = defInstr.reference as? FieldReference ?: return null
+            if (fRef.type != "Ljava/lang/String;") return null
+            val value = fieldResolver(fRef) ?: return null
+            if (resolved == null) resolved = value
+            else if (resolved != value) return null
+        }
+        return resolved
+    }
+
+    // --- Shared CFG int switch / if-else branch isolator (UriMatcher.match & R8 $r8$classId) ---
+
+    data class UriMatcherDispatch(
+        /** Match code → set of instruction indices belonging exclusively to that case branch. */
+        val codeToBranchInstructions: Map<Int, Set<Int>>,
+        /** Instruction indices in the `default` / fallthrough branch when present. */
+        val defaultBranchInstructions: Set<Int> = emptySet()
+    ) {
+        fun matchCodesAt(instrIndex: Int): Set<Int> {
+            val result = mutableSetOf<Int>()
+            for ((code, indices) in codeToBranchInstructions) {
+                if (instrIndex in indices) result.add(code)
+            }
+            return result
+        }
+
+        fun branchFor(code: Int): Set<Int> =
+            codeToBranchInstructions[code] ?: defaultBranchInstructions
+    }
+
+    /**
+     * Detect `UriMatcher.match(uri)` switch / if-else chains in a method and compute the
+     * set of CFG-reachable instructions inside each match-code branch.
+     */
+    fun detectUriMatcherDispatch(
+        instructions: List<Instruction>,
+        cfg: MethodCFG,
+        cfgInts: Array<Map<Int, Int>?> = cfg.computeIntRegisters()
+    ): UriMatcherDispatch? {
+        var matchCallIdx = -1
+        for ((i, instr) in instructions.withIndex()) {
+            if (instr !is ReferenceInstruction) continue
+            val ref = instr.reference as? MethodReference ?: continue
+            if (ref.definingClass == "Landroid/content/UriMatcher;" && ref.name == "match") {
+                matchCallIdx = i
+                break
+            }
+        }
+        if (matchCallIdx < 0) return null
+
+        val matchReg = ForwardValueScanner.getMoveResultRegister(instructions, matchCallIdx) ?: return null
+        return resolveIntDispatchBranches(instructions, cfg, matchCallIdx + 2, matchReg, cfgInts)
+    }
+
+    /**
+     * Forward CFG int-register dispatch analyzer starting at ([startIdx], [initReg]).
+     * Tracks [initReg] through int moves and isolates exclusive CFG branch instruction sets
+     * for every `packed-switch`, `sparse-switch`, `if-eq`/`if-ne`, and `if-eqz`/`if-nez` case,
+     * plus the `default` fallthrough branch when present.
+     */
+    fun resolveIntDispatchBranches(
+        instructions: List<Instruction>,
+        cfg: MethodCFG,
+        startIdx: Int,
+        initReg: Int,
+        cfgInts: Array<Map<Int, Int>?> = cfg.computeIntRegisters()
+    ): UriMatcherDispatch? {
+        if (startIdx !in instructions.indices) return null
+
+        val caseStarts = mutableMapOf<Int, Int>() // int case key -> branch start index
+        val dispatchBranches = mutableSetOf<Int>() // all branch starts (including default) to stop sibling bleed
+        var defaultStart = -1
+
+        // Forward CFG propagation of registers holding the dispatched int value
+        val trackedAt = arrayOfNulls<MutableSet<Int>>(instructions.size)
+        trackedAt[startIdx] = mutableSetOf(initReg)
+        val worklist = ArrayDeque<Int>()
+        worklist.add(startIdx)
+        val inWorklist = BooleanArray(instructions.size)
+        inWorklist[startIdx] = true
+
+        while (worklist.isNotEmpty()) {
+            val i = worklist.removeFirst()
+            inWorklist[i] = false
+            val pre = trackedAt[i] ?: continue
+            if (pre.isEmpty()) continue
+
+            val instr = instructions[i]
+            val op = instr.opcode
+            val post = pre.toMutableSet()
+
+            // packed-switch / sparse-switch on a tracked dispatch register
+            if ((op == Opcode.PACKED_SWITCH || op == Opcode.SPARSE_SWITCH) &&
+                instr is OneRegisterInstruction && instr is OffsetInstruction &&
+                instr.registerA in pre
+            ) {
+                val payloadAddr = cfg.instructionAddress(i) + instr.codeOffset
+                val payloadIdx = cfg.instructionIndex(payloadAddr)
+                val payload = if (payloadIdx >= 0) instructions[payloadIdx] as? SwitchPayload else null
+                if (payload != null) {
+                    val switchAddr = cfg.instructionAddress(i)
+                    for (elem in payload.switchElements) {
+                        val targetIdx = cfg.instructionIndex(switchAddr + elem.offset)
+                        if (targetIdx >= 0) {
+                            caseStarts.putIfAbsent(elem.key, targetIdx)
+                            dispatchBranches.add(targetIdx)
+                        }
+                    }
+                    if (i + 1 < instructions.size && (i + 1) !in dispatchBranches) {
+                        defaultStart = i + 1
+                        dispatchBranches.add(i + 1)
+                    }
+                    continue
+                }
+            }
+
+            // if-eq / if-ne comparing a tracked dispatch register against an int constant
+            if ((op == Opcode.IF_EQ || op == Opcode.IF_NE) &&
+                instr is TwoRegisterInstruction && instr is OffsetInstruction
+            ) {
+                val regA = instr.registerA
+                val regB = instr.registerB
+                val constVal = when {
+                    regA in pre -> cfgInts[i]?.get(regB)
+                    regB in pre -> cfgInts[i]?.get(regA)
+                    else -> null
+                }
+                if (constVal != null) {
+                    val jumpTarget = cfg.instructionIndex(cfg.instructionAddress(i) + instr.codeOffset)
+                    val fallthrough = if (i + 1 < instructions.size) i + 1 else -1
+                    val branchStart = if (op == Opcode.IF_EQ) jumpTarget else fallthrough
+                    val elseBranch = if (op == Opcode.IF_EQ) fallthrough else jumpTarget
+                    if (branchStart >= 0 && constVal !in caseStarts) {
+                        caseStarts[constVal] = branchStart
+                        dispatchBranches.add(branchStart)
+                    }
+                    // Continue tracing dispatch register down the non-matching else-if chain
+                    if (elseBranch >= 0) {
+                        defaultStart = elseBranch
+                        val existing = trackedAt[elseBranch]
+                        if (existing == null) {
+                            trackedAt[elseBranch] = post.toMutableSet()
+                            worklist.add(elseBranch)
+                            inWorklist[elseBranch] = true
+                        } else if (existing.addAll(post) && !inWorklist[elseBranch]) {
+                            worklist.add(elseBranch)
+                            inWorklist[elseBranch] = true
+                        }
+                    }
+                    continue
+                }
+            }
+
+            // if-eqz / if-nez testing dispatchReg == 0
+            if ((op == Opcode.IF_EQZ || op == Opcode.IF_NEZ) &&
+                instr is OneRegisterInstruction && instr is OffsetInstruction &&
+                instr.registerA in pre
+            ) {
+                val jumpTarget = cfg.instructionIndex(cfg.instructionAddress(i) + instr.codeOffset)
+                val fallthrough = if (i + 1 < instructions.size) i + 1 else -1
+                val branchStart = if (op == Opcode.IF_EQZ) jumpTarget else fallthrough
+                val elseBranch = if (op == Opcode.IF_EQZ) fallthrough else jumpTarget
+                if (branchStart >= 0 && 0 !in caseStarts) {
+                    caseStarts[0] = branchStart
+                    dispatchBranches.add(branchStart)
+                }
+                if (elseBranch >= 0) {
+                    defaultStart = elseBranch
+                    val existing = trackedAt[elseBranch]
+                    if (existing == null) {
+                        trackedAt[elseBranch] = post.toMutableSet()
+                        worklist.add(elseBranch)
+                        inWorklist[elseBranch] = true
+                    } else if (existing.addAll(post) && !inWorklist[elseBranch]) {
+                        worklist.add(elseBranch)
+                        inWorklist[elseBranch] = true
+                    }
+                }
+                continue
+            }
+
+            if (isMoveInt(op) && instr is TwoRegisterInstruction) {
+                if (instr.registerB in pre) post.add(instr.registerA)
+                else post.remove(instr.registerA)
+            } else if (writesNewValue(op) && instr is OneRegisterInstruction) {
+                post.remove(instr.registerA)
+                if (op.setsWideRegister()) post.remove(instr.registerA + 1)
+            }
+
+            if (post.isEmpty()) continue
+            for (s in cfg.successors[i]) {
+                val existing = trackedAt[s]
+                if (existing == null) {
+                    trackedAt[s] = post.toMutableSet()
+                    worklist.add(s)
+                    inWorklist[s] = true
+                } else if (existing.addAll(post) && !inWorklist[s]) {
+                    worklist.add(s)
+                    inWorklist[s] = true
+                }
+            }
+        }
+
+        if (caseStarts.isEmpty()) return null
+
+        val distinctCaseTargets = caseStarts.values.toSet()
+        fun bfsBranch(start: Int, blocked: Set<Int>): Set<Int> {
+            val visited = mutableSetOf(start)
+            val queue = ArrayDeque<Int>()
+            queue.add(start)
+            while (queue.isNotEmpty()) {
+                val cur = queue.removeFirst()
+                for (next in cfg.successors[cur]) {
+                    if (next in blocked) continue
+                    if (visited.add(next)) queue.add(next)
+                }
+            }
+            return visited
+        }
+
+        // For each case key, BFS forward from its case start stopping at other case starts
+        val rawReachable = mutableMapOf<Int, Set<Int>>()
+        for ((code, bStart) in caseStarts) {
+            rawReachable[code] = bfsBranch(bStart, dispatchBranches - bStart)
+        }
+
+        // Remove post-switch convergence tail instructions reachable from ALL distinct case starts
+        val convergenceTail = if (distinctCaseTargets.size >= 2) {
+            rawReachable.values.reduce { acc, set -> acc.intersect(set) }
+        } else {
+            emptySet()
+        }
+        val exclusive = if (convergenceTail.isNotEmpty()) {
+            rawReachable.mapValues { (_, set) -> set - convergenceTail }
+        } else {
+            rawReachable
+        }
+
+        val defaultExclusive = if (defaultStart >= 0 && defaultStart !in distinctCaseTargets) {
+            bfsBranch(defaultStart, dispatchBranches - defaultStart) - convergenceTail
+        } else {
+            emptySet()
+        }
+
+        return UriMatcherDispatch(exclusive, defaultExclusive)
+    }
+
+    /** Canonical framework/library prefix check shared across DEX analyzers. */
+    fun isFrameworkClass(type: String): Boolean {
+        return type.startsWith("Landroid/") ||
+            type.startsWith("Landroidx/") ||
+            type.startsWith("Lkotlin/") ||
+            type.startsWith("Lkotlinx/") ||
+            type.startsWith("Ljava/") ||
+            type.startsWith("Ljavax/") ||
+            type.startsWith("Ldalvik/") ||
+            type.startsWith("Lsun/") ||
+            type.startsWith("Lorg/json/") ||
+            type.startsWith("Lorg/xmlpull/") ||
+            type.startsWith("Lorg/xml/") ||
+            type.startsWith("Lorg/w3c/") ||
+            type.startsWith("Lorg/apache/") ||
+            // Google support/framework libraries (NOT first-party app code)
+            type.startsWith("Lcom/google/android/material/") ||
+            type.startsWith("Lcom/google/android/gms/") ||
+            type.startsWith("Lcom/google/android/play/") ||
+            type.startsWith("Lcom/google/android/exoplayer") ||
+            type.startsWith("Lcom/google/android/datatransport/") ||
+            type.startsWith("Lcom/google/android/libraries/") ||
+            // HTTP client libraries (scan annotations/calls but skip internal classes)
+            type.startsWith("Lretrofit2/") ||
+            type.startsWith("Lokhttp3/") ||
+            type.startsWith("Lcom/squareup/okhttp/")
+    }
+}

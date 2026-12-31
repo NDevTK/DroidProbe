@@ -6,76 +6,79 @@ import com.android.tools.smali.dexlib2.iface.instruction.Instruction
 import com.android.tools.smali.dexlib2.iface.instruction.OneRegisterInstruction
 import com.android.tools.smali.dexlib2.iface.instruction.ReferenceInstruction
 import com.android.tools.smali.dexlib2.iface.instruction.TwoRegisterInstruction
-import com.android.tools.smali.dexlib2.iface.instruction.formats.Instruction35c
-import com.android.tools.smali.dexlib2.iface.instruction.formats.Instruction3rc
 import com.android.tools.smali.dexlib2.iface.reference.FieldReference
 import com.android.tools.smali.dexlib2.iface.reference.MethodReference
 import com.android.tools.smali.dexlib2.iface.reference.StringReference
 import com.android.tools.smali.dexlib2.iface.value.StringEncodedValue
 
 /**
- * Inter-procedural CFG-based dataflow analyzer for sensitive strings.
+ * CFG-based dataflow analyzer for sensitive strings.
  *
- * Instead of heuristically associating sensitive strings with URLs from the same class,
- * this analyzer tracks where each sensitive string value actually flows through bytecode:
- *
- * 1. Finds static fields initialized to sensitive values
- * 2. Scans all methods for loads of those values (sget-object or const-string)
- * 3. Runs forward taint analysis through the method's CFG to detect if the value
- *    reaches an HTTP sink (e.g., Request.Builder.addHeader value argument)
- * 4. When a flow to an HTTP sink is confirmed, associates the sensitive string
- *    with URLs used in the same method (from Request.Builder.url() etc.)
+ * Tracks where each sensitive string value flows through bytecode:
+ * 1. Finds static fields initialized to sensitive values (encoded initializers & `<clinit>`)
+ * 2. Scans non-framework methods for loads of those values (`sget-object` or `const-string`)
+ * 3. Runs forward CFG register taint (including `StringBuilder` / `String.concat` / `CHECK_CAST`)
+ *    into HTTP sinks (OkHttp `Request.Builder`, `HttpUrl.Builder`, `HttpURLConnection`)
+ * 4. Tracks logical HTTP builder / connection object identities across `move-object`,
+ *    `check-cast`, fluent returns, `URL.openConnection()`, and `HttpUrl.newBuilder()` so each
+ *    sensitive string is associated specifically with the sink receiver's URL(s) rather than
+ *    unrelated requests in the same method.
  */
 class SensitiveStringFlowAnalyzer(
-    private val classIndex: Map<String, DexBackedClassDef>
+    private val classIndex: Map<String, DexBackedClassDef>,
+    private val okhttpHeaderMethods: Set<String> = DEFAULT_OKHTTP_HEADER_METHODS,
+    private val okhttpUrlMethods: Set<String> = DEFAULT_OKHTTP_URL_METHODS
 ) {
-    // Field key ("Lclass;->name:type") → sensitive string value
     private val sensitiveFields = mutableMapOf<String, String>()
 
-    /**
-     * Analyze dataflow for each sensitive string value.
-     * Returns map: sensitive string value → set of associated endpoint URLs.
-     */
     fun analyze(sensitiveValues: Set<String>): Map<String, Set<String>> {
-        // Step 1: Find static fields initialized to sensitive values.
-        // Check both DEX static field initial values AND <clinit> bytecode
-        // (Kotlin objects initialize @JvmField vals in <clinit> via const-string → sput-object)
+        if (sensitiveValues.isEmpty()) return emptyMap()
+
+        // Step 1: Find static fields initialized to sensitive values
         for ((_, classDef) in classIndex) {
-            // Check encoded initial values
+            if (DexUtils.isFrameworkClass(classDef.type)) continue
+
             for (field in classDef.staticFields) {
                 val initValue = field.initialValue
                 if (initValue is StringEncodedValue && initValue.value in sensitiveValues) {
-                    val key = "${classDef.type}->${field.name}:${field.type}"
-                    sensitiveFields[key] = initValue.value
+                    sensitiveFields["${classDef.type}->${field.name}:${field.type}"] = initValue.value
                 }
             }
 
-            // Scan <clinit> for const-string → sput-object patterns
             for (method in classDef.methods) {
                 if (method.name != "<clinit>") continue
                 val impl = method.implementation ?: continue
                 val instrs = impl.instructions.toList()
+
+                var hasSput = false
+                var hasTargetStr = false
+                for (ins in instrs) {
+                    if (ins.opcode == Opcode.SPUT_OBJECT) hasSput = true
+                    val strRef = (ins as? ReferenceInstruction)?.reference as? StringReference
+                    if (strRef != null && strRef.string in sensitiveValues) hasTargetStr = true
+                    if (hasSput && hasTargetStr) break
+                }
+                if (!hasSput || !hasTargetStr) continue
+
                 val cfg = MethodCFG(instrs, impl.tryBlocks)
                 val stringRegs = cfg.computeStringRegisters()
                 for ((i, instr) in instrs.withIndex()) {
                     if (instr.opcode != Opcode.SPUT_OBJECT) continue
                     if (instr !is OneRegisterInstruction || instr !is ReferenceInstruction) continue
                     val fieldRef = instr.reference as? FieldReference ?: continue
-                    val reg = instr.registerA
-                    val value = stringRegs[i]?.get(reg) ?: continue
+                    val value = stringRegs[i]?.get(instr.registerA) ?: continue
                     if (value in sensitiveValues) {
-                        val key = "${fieldRef.definingClass}->${fieldRef.name}:${fieldRef.type}"
-                        sensitiveFields[key] = value
+                        sensitiveFields["${fieldRef.definingClass}->${fieldRef.name}:${fieldRef.type}"] = value
                     }
                 }
             }
         }
 
-        // Step 2: Scan all methods for sensitive string → HTTP sink dataflow
+        // Step 2: Scan all non-framework methods for sensitive string → HTTP sink dataflow
         val result = mutableMapOf<String, MutableSet<String>>()
 
         for ((_, classDef) in classIndex) {
-            if (isFrameworkClass(classDef.type)) continue
+            if (DexUtils.isFrameworkClass(classDef.type)) continue
             for (method in classDef.methods) {
                 val impl = method.implementation ?: continue
                 val instructions = impl.instructions.toList()
@@ -88,13 +91,12 @@ class SensitiveStringFlowAnalyzer(
         return result
     }
 
-    private fun analyzeMethod(
+    internal fun analyzeMethod(
         instructions: List<Instruction>,
         tryBlocks: Iterable<com.android.tools.smali.dexlib2.iface.TryBlock<out com.android.tools.smali.dexlib2.iface.ExceptionHandler>>?,
         sensitiveValues: Set<String>,
         result: MutableMap<String, MutableSet<String>>
     ) {
-        // Quick pre-check: method must contain both sensitive value loads AND HTTP sink calls
         var hasSensitive = false
         var hasHttpSink = false
         for (instr in instructions) {
@@ -102,24 +104,22 @@ class SensitiveStringFlowAnalyzer(
             val ref = instr.reference
             when {
                 ref is StringReference && ref.string in sensitiveValues -> hasSensitive = true
-                ref is FieldReference -> {
+                instr.opcode == Opcode.SGET_OBJECT && ref is FieldReference -> {
                     val key = "${ref.definingClass}->${ref.name}:${ref.type}"
                     if (key in sensitiveFields) hasSensitive = true
                 }
                 ref is MethodReference && isHttpSinkMethod(ref) -> hasHttpSink = true
             }
+            if (hasSensitive && hasHttpSink) break
         }
         if (!hasSensitive || !hasHttpSink) return
 
-        // Build CFG
         val cfg = MethodCFG(instructions, tryBlocks)
         val stringRegs = cfg.computeStringRegisters()
 
-        // Find all URLs used in HTTP requests in this method
-        val methodUrls = findMethodUrls(instructions, stringRegs)
-        if (methodUrls.isEmpty()) return
+        val urlBindings = traceHttpReceiverUrls(instructions, cfg, stringRegs)
+        if (urlBindings.allUrls.isEmpty()) return
 
-        // For each sensitive string entry point, run forward taint analysis
         for ((i, instr) in instructions.withIndex()) {
             if (instr !is ReferenceInstruction) continue
             val ref = instr.reference
@@ -128,13 +128,12 @@ class SensitiveStringFlowAnalyzer(
             val targetReg: Int
 
             when {
-                // const-string loading a sensitive value directly
-                ref is StringReference && ref.string in sensitiveValues -> {
+                (instr.opcode == Opcode.CONST_STRING || instr.opcode == Opcode.CONST_STRING_JUMBO) &&
+                    ref is StringReference && ref.string in sensitiveValues -> {
                     sensitiveValue = ref.string
                     targetReg = (instr as? OneRegisterInstruction)?.registerA ?: continue
                 }
-                // sget-object reading a field initialized to a sensitive value
-                ref is FieldReference -> {
+                instr.opcode == Opcode.SGET_OBJECT && ref is FieldReference -> {
                     val key = "${ref.definingClass}->${ref.name}:${ref.type}"
                     val value = sensitiveFields[key] ?: continue
                     sensitiveValue = value
@@ -143,43 +142,215 @@ class SensitiveStringFlowAnalyzer(
                 else -> continue
             }
 
-            // Forward taint analysis: does targetReg reach an HTTP sink?
-            if (taintReachesHttpSink(i, targetReg, instructions, cfg.successors)) {
-                result.getOrPut(sensitiveValue) { mutableSetOf() }.addAll(methodUrls)
+            val sinkHits = findTaintedHttpSinks(i, targetReg, instructions, cfg.successors)
+            if (sinkHits.isEmpty()) continue
+
+            val matchedUrls = mutableSetOf<String>()
+            for ((sinkIdx, receiverReg) in sinkHits) {
+                val objIds = urlBindings.regObjectsAt[sinkIdx]?.get(receiverReg)
+                if (!objIds.isNullOrEmpty()) {
+                    for (objId in objIds) {
+                        urlBindings.urlsByObject[objId]?.let { matchedUrls.addAll(it) }
+                    }
+                }
+            }
+
+            // If sink receiver came from outside the method (e.g., helper parameter) with no
+            // directly bound URL, only fall back to unclaimed URLs not bound to another sink.
+            if (matchedUrls.isEmpty() && urlBindings.unclaimedUrls.isNotEmpty()) {
+                matchedUrls.addAll(urlBindings.unclaimedUrls)
+            }
+
+            if (matchedUrls.isNotEmpty()) {
+                result.getOrPut(sensitiveValue) { mutableSetOf() }.addAll(matchedUrls)
             }
         }
     }
 
+    private data class ReceiverUrlBindings(
+        /** Instruction index -> (register -> set of logical HTTP object IDs). */
+        val regObjectsAt: Array<Map<Int, Set<Int>>?>,
+        /** Logical HTTP object ID -> URLs bound to that builder/connection/URL object. */
+        val urlsByObject: Map<Int, Set<String>>,
+        /** All valid HTTP(S) URLs constructed in this method. */
+        val allUrls: Set<String>,
+        /** URLs not bound to any specific tracked HTTP sink receiver. */
+        val unclaimedUrls: Set<String>
+    )
+
     /**
-     * Forward taint analysis using CFG BFS.
+     * Forward CFG propagation of logical HTTP object identities (`Request.Builder`, `HttpUrl`,
+     * `HttpUrl.Builder`, `URL`, `HttpURLConnection`) via [MethodCFG.computeObjectIds].
      *
-     * Tracks which registers hold the tainted (sensitive) value at each instruction.
-     * Uses "may" semantics (union at merges): if ANY path has the register tainted,
-     * it's considered tainted at the merge point. This is standard for security
-     * taint analysis — we want to detect if a sensitive value CAN reach a sink.
-     *
-     * Stops tracking a register when it's overwritten by a non-move instruction.
+     * Because `Request.Builder.url(...)` may occur either before or after `addHeader(...)` on the
+     * same logical builder object, every URL call attaches to the object's shared ID.
      */
-    private fun taintReachesHttpSink(
+    private fun traceHttpReceiverUrls(
+        instructions: List<Instruction>,
+        cfg: MethodCFG,
+        stringRegs: Array<Map<Int, String>?>
+    ): ReceiverUrlBindings {
+        val seedRegs = mutableSetOf<Int>()
+        for (instr in instructions) {
+            when {
+                DexUtils.isMoveObject(instr.opcode) && instr is TwoRegisterInstruction -> {
+                    seedRegs.add(instr.registerB)
+                }
+                instr is ReferenceInstruction && instr.reference is MethodReference -> {
+                    val ref = instr.reference as MethodReference
+                    val mKey = "${ref.definingClass}->${ref.name}"
+                    if (mKey in okhttpUrlMethods || mKey in okhttpHeaderMethods || isHttpSinkMethod(ref) ||
+                        ref.definingClass == "Lokhttp3/Request\$Builder;" ||
+                        ref.definingClass == "Lokhttp3/HttpUrl;" ||
+                        ref.definingClass == "Lokhttp3/HttpUrl\$Builder;" ||
+                        ref.definingClass == "Ljava/net/URL;"
+                    ) {
+                        DexUtils.getArgReg(instr, 0)?.let { seedRegs.add(it) }
+                        DexUtils.getArgReg(instr, 1)?.let { seedRegs.add(it) }
+                    }
+                }
+            }
+        }
+
+        val regObjectsAt = cfg.computeObjectIds(
+            initialSeedRegs = seedRegs,
+            allocateUnknownCallResults = true
+        ) { invokeIdx, prev, prevRef, pre ->
+            val mKey = "${prevRef.definingClass}->${prevRef.name}"
+            when {
+                // HttpUrl.parse/get(String) / HttpUrl$Companion.parse/get(String) -> invokeIdx ID
+                (prevRef.definingClass == "Lokhttp3/HttpUrl;" &&
+                    (prevRef.name == "parse" || prevRef.name == "get")) ||
+                    (prevRef.definingClass == "Lokhttp3/HttpUrl\$Companion;" &&
+                        (prevRef.name == "parse" || prevRef.name == "get")) -> {
+                    setOf(invokeIdx)
+                }
+                // URL.openConnection() / HttpUrl.newBuilder() / HttpUrl.Builder.build()
+                (prevRef.definingClass == "Ljava/net/URL;" && prevRef.name == "openConnection") ||
+                    (prevRef.definingClass == "Lokhttp3/HttpUrl;" && prevRef.name == "newBuilder") ||
+                    (prevRef.definingClass == "Lokhttp3/HttpUrl\$Builder;" && prevRef.name == "build") -> {
+                    DexUtils.getArgReg(prev, 0)?.let { pre[it] }
+                }
+                // Fluent builder methods returning same builder class
+                prevRef.returnType == prevRef.definingClass &&
+                    (prevRef.definingClass == "Lokhttp3/Request\$Builder;" ||
+                        prevRef.definingClass == "Lokhttp3/HttpUrl\$Builder;" ||
+                        mKey in okhttpUrlMethods ||
+                        mKey in okhttpHeaderMethods) -> {
+                    DexUtils.getArgReg(prev, 0)?.let { pre[it] }
+                }
+                else -> null
+            }
+        }
+
+        val urlsByObject = mutableMapOf<Int, MutableSet<String>>()
+        val allUrls = mutableSetOf<String>()
+        val claimedUrls = mutableSetOf<String>()
+
+        // Pass 1: Bind direct URL string sources (HttpUrl.parse/get, Request.Builder.url(String), URL.<init>)
+        for ((i, instr) in instructions.withIndex()) {
+            val pre = regObjectsAt[i] ?: continue
+            val ref = (instr as? ReferenceInstruction)?.reference as? MethodReference ?: continue
+            val mKey = "${ref.definingClass}->${ref.name}"
+            when {
+                (ref.definingClass == "Lokhttp3/HttpUrl;" && (ref.name == "parse" || ref.name == "get")) ||
+                    (ref.definingClass == "Lokhttp3/HttpUrl\$Companion;" &&
+                        (ref.name == "parse" || ref.name == "get")) -> {
+                    val isStatic = instr.opcode == Opcode.INVOKE_STATIC ||
+                        instr.opcode == Opcode.INVOKE_STATIC_RANGE
+                    val argReg = DexUtils.getArgReg(instr, if (isStatic) 0 else 1)
+                    val url = argReg?.let { stringRegs[i]?.get(it) }
+                    if (isHttpUrl(url)) {
+                        allUrls.add(url!!)
+                        urlsByObject.getOrPut(i) { mutableSetOf() }.add(url)
+                    }
+                }
+                mKey in okhttpUrlMethods &&
+                    ref.parameterTypes.firstOrNull()?.toString() == "Ljava/lang/String;" -> {
+                    val recvReg = DexUtils.getArgReg(instr, 0)
+                    val argReg = DexUtils.getArgReg(instr, 1)
+                    val url = argReg?.let { stringRegs[i]?.get(it) }
+                    if (isHttpUrl(url)) {
+                        allUrls.add(url!!)
+                        val recvIds = recvReg?.let { pre[it] }
+                        if (!recvIds.isNullOrEmpty()) {
+                            for (id in recvIds) urlsByObject.getOrPut(id) { mutableSetOf() }.add(url)
+                            claimedUrls.add(url)
+                        }
+                    }
+                }
+                ref.definingClass == "Ljava/net/URL;" && ref.name == "<init>" &&
+                    ref.parameterTypes.size == 1 && ref.parameterTypes[0].toString() == "Ljava/lang/String;" -> {
+                    val recvReg = DexUtils.getArgReg(instr, 0)
+                    val argReg = DexUtils.getArgReg(instr, 1)
+                    val url = argReg?.let { stringRegs[i]?.get(it) }
+                    if (isHttpUrl(url)) {
+                        allUrls.add(url!!)
+                        val recvIds = recvReg?.let { pre[it] }
+                        if (!recvIds.isNullOrEmpty()) {
+                            for (id in recvIds) urlsByObject.getOrPut(id) { mutableSetOf() }.add(url)
+                            claimedUrls.add(url)
+                        }
+                    }
+                }
+            }
+        }
+
+        // Pass 2: Link Request.Builder.url(HttpUrl|URL) from argument object IDs to builder IDs
+        for ((i, instr) in instructions.withIndex()) {
+            val pre = regObjectsAt[i] ?: continue
+            val ref = (instr as? ReferenceInstruction)?.reference as? MethodReference ?: continue
+            val mKey = "${ref.definingClass}->${ref.name}"
+            if (mKey in okhttpUrlMethods &&
+                ref.parameterTypes.size == 1 &&
+                ref.parameterTypes[0].toString() != "Ljava/lang/String;"
+            ) {
+                val recvIds = DexUtils.getArgReg(instr, 0)?.let { pre[it] } ?: continue
+                val argIds = DexUtils.getArgReg(instr, 1)?.let { pre[it] } ?: continue
+                for (argId in argIds) {
+                    val argUrls = urlsByObject[argId] ?: continue
+                    for (rId in recvIds) {
+                        urlsByObject.getOrPut(rId) { mutableSetOf() }.addAll(argUrls)
+                    }
+                    claimedUrls.addAll(argUrls)
+                }
+            }
+        }
+
+        claimedUrls.addAll(urlsByObject.values.flatten())
+
+        return ReceiverUrlBindings(
+            regObjectsAt = regObjectsAt,
+            urlsByObject = urlsByObject,
+            allUrls = allUrls,
+            unclaimedUrls = allUrls - claimedUrls
+        )
+    }
+
+    private fun isHttpUrl(url: String?): Boolean =
+        url != null && (url.startsWith("http://") || url.startsWith("https://")) && url.length > 10
+
+    /**
+     * Forward CFG register taint from a sensitive string load to all reached HTTP sink calls,
+     * returning `(sinkInstructionIndex, sinkReceiverRegister)` pairs.
+     */
+    private fun findTaintedHttpSinks(
         startIdx: Int,
         startReg: Int,
         instructions: List<Instruction>,
         successors: Array<IntArray>
-    ): Boolean {
+    ): List<Pair<Int, Int>> {
         val n = instructions.size
-
-        // taintedRegs[i] = set of registers tainted at instruction i (null = not visited)
         val taintedRegs = arrayOfNulls<MutableSet<Int>>(n)
-
-        // Initialize: startReg is tainted at the instruction that loads it
         taintedRegs[startIdx] = mutableSetOf(startReg)
 
         val worklist = ArrayDeque<Int>()
-        // Seed with successors of the start instruction
         for (s in successors[startIdx]) {
             taintedRegs[s] = mutableSetOf(startReg)
             worklist.add(s)
         }
+
+        val sinkHits = linkedSetOf<Pair<Int, Int>>()
 
         while (worklist.isNotEmpty()) {
             val idx = worklist.removeFirst()
@@ -188,40 +359,70 @@ class SensitiveStringFlowAnalyzer(
 
             val instr = instructions[idx]
 
-            // Check: does this instruction use a tainted register as an HTTP sink value?
-            if (isHttpSinkWithTaintedValue(instr, regs)) return true
-
-            // Compute post-state: which registers are still tainted after this instruction
-            val postRegs = regs.toMutableSet()
-
-            // Handle move-object: if source is tainted, destination becomes tainted too
-            if (isMoveObject(instr.opcode) && instr is TwoRegisterInstruction) {
-                if (instr.registerB in postRegs) {
-                    postRegs.add(instr.registerA)
-                } else {
-                    // Destination overwritten with non-tainted value
-                    postRegs.remove(instr.registerA)
-                }
-            } else if (instr.opcode.setsRegister() && instr is OneRegisterInstruction) {
-                // Any other write to a register removes taint
-                postRegs.remove(instr.registerA)
+            val sinkReceiver = getTaintedHttpSinkReceiver(instr, regs)
+            if (sinkReceiver != null) {
+                sinkHits.add(idx to sinkReceiver)
             }
 
-            // Also handle move-result-object after invoke: if the invoke returns the
-            // tainted value (e.g., method chaining), we can't know without IPA,
-            // so conservatively remove taint from the result register.
-            // (move-result is handled by setsRegister above)
+            val postRegs = regs.toMutableSet()
+
+            when {
+                DexUtils.isMoveObject(instr.opcode) && instr is TwoRegisterInstruction -> {
+                    if (instr.registerB in postRegs) postRegs.add(instr.registerA)
+                    else postRegs.remove(instr.registerA)
+                }
+                // Propagate taint through StringBuilder.<init>(tainted) / append(tainted)
+                instr is ReferenceInstruction && instr.reference is MethodReference -> {
+                    val mRef = instr.reference as MethodReference
+                    if (mRef.definingClass == "Ljava/lang/StringBuilder;" &&
+                        (mRef.name == "append" || mRef.name == "<init>")
+                    ) {
+                        val sbReg = DexUtils.getArgReg(instr, 0)
+                        val argReg = DexUtils.getArgReg(instr, 1)
+                        if (sbReg != null && argReg != null && argReg in postRegs) {
+                            postRegs.add(sbReg)
+                        }
+                    }
+                }
+                // Propagate taint through StringBuilder.append()/toString() & String.concat()/trim() return value
+                instr.opcode == Opcode.MOVE_RESULT_OBJECT && instr is OneRegisterInstruction -> {
+                    var propagated = false
+                    if (idx > 0) {
+                        val prev = instructions[idx - 1]
+                        val prevRef = (prev as? ReferenceInstruction)?.reference as? MethodReference
+                        if (prevRef != null) {
+                            val arg0 = DexUtils.getArgReg(prev, 0)
+                            val arg1 = DexUtils.getArgReg(prev, 1)
+                            if ((prevRef.definingClass == "Ljava/lang/StringBuilder;" &&
+                                    (prevRef.name == "append" || prevRef.name == "toString") &&
+                                    ((arg0 != null && arg0 in postRegs) || (arg1 != null && arg1 in postRegs))) ||
+                                (prevRef.definingClass == "Ljava/lang/String;" &&
+                                    (prevRef.name == "concat" || prevRef.name == "trim") &&
+                                    ((arg0 != null && arg0 in postRegs) || (arg1 != null && arg1 in postRegs)))
+                            ) {
+                                propagated = true
+                            }
+                        }
+                    }
+                    if (propagated) postRegs.add(instr.registerA)
+                    else postRegs.remove(instr.registerA)
+                }
+                DexUtils.writesNewValue(instr.opcode) && instr is OneRegisterInstruction -> {
+                    postRegs.remove(instr.registerA)
+                    if (instr.opcode.setsWideRegister()) {
+                        postRegs.remove(instr.registerA + 1)
+                    }
+                }
+            }
 
             if (postRegs.isEmpty()) continue
 
-            // Propagate to successors
             for (s in successors[idx]) {
                 val existing = taintedRegs[s]
                 if (existing == null) {
                     taintedRegs[s] = postRegs.toMutableSet()
                     worklist.add(s)
                 } else {
-                    // May-analysis: union — add any newly tainted registers
                     val before = existing.size
                     existing.addAll(postRegs)
                     if (existing.size > before) {
@@ -231,138 +432,71 @@ class SensitiveStringFlowAnalyzer(
             }
         }
 
-        return false
+        return sinkHits.toList()
     }
 
     /**
-     * Check if an instruction uses a tainted register as the VALUE argument
-     * of an HTTP sink method (not the name/key argument).
+     * If [instr] is an HTTP sink receiving a tainted value register, returns its receiver
+     * register (the `Request.Builder`, `HttpUrl.Builder`, or `HttpURLConnection` instance).
      */
-    private fun isHttpSinkWithTaintedValue(
+    private fun getTaintedHttpSinkReceiver(
         instr: Instruction,
         taintedRegs: Set<Int>
-    ): Boolean {
-        if (instr !is ReferenceInstruction) return false
-        val ref = instr.reference as? MethodReference ?: return false
+    ): Int? {
+        if (instr !is ReferenceInstruction) return null
+        val ref = instr.reference as? MethodReference ?: return null
+        val mKey = "${ref.definingClass}->${ref.name}"
 
-        // Request.Builder.addHeader(name, value) / .header(name, value)
-        // Instance method: args are [this, name, value] → value is arg index 2
-        if (ref.definingClass == "Lokhttp3/Request\$Builder;" &&
-            (ref.name == "addHeader" || ref.name == "header") &&
-            ref.parameterTypes.size == 2
-        ) {
-            val valueReg = getArgReg(instr, 2) ?: return false
-            return valueReg in taintedRegs
+        // OkHttp Request.Builder.addHeader/header (including R8-fingerprinted)
+        if (mKey in okhttpHeaderMethods && ref.parameterTypes.size == 2) {
+            val valueReg = DexUtils.getArgReg(instr, 2) ?: return null
+            return if (valueReg in taintedRegs) DexUtils.getArgReg(instr, 0) else null
         }
 
         // HttpUrl.Builder.addQueryParameter(name, value)
         if (ref.definingClass == "Lokhttp3/HttpUrl\$Builder;" &&
-            ref.name == "addQueryParameter" &&
+            (ref.name == "addQueryParameter" || ref.name == "addEncodedQueryParameter") &&
             ref.parameterTypes.size == 2
         ) {
-            val valueReg = getArgReg(instr, 2) ?: return false
-            return valueReg in taintedRegs
+            val valueReg = DexUtils.getArgReg(instr, 2) ?: return null
+            return if (valueReg in taintedRegs) DexUtils.getArgReg(instr, 0) else null
         }
 
-        return false
-    }
-
-    /** Find all HTTP endpoint URLs used in this method via Request.Builder.url() etc. */
-    private fun findMethodUrls(
-        instructions: List<Instruction>,
-        stringRegs: Array<Map<Int, String>?>
-    ): Set<String> {
-        val urls = mutableSetOf<String>()
-        for ((i, instr) in instructions.withIndex()) {
-            if (instr !is ReferenceInstruction) continue
-            val ref = instr.reference as? MethodReference ?: continue
-
-            val url: String? = when {
-                // Request.Builder.url(String)
-                ref.definingClass == "Lokhttp3/Request\$Builder;" &&
-                    ref.name == "url" &&
-                    ref.parameterTypes.firstOrNull()?.toString() == "Ljava/lang/String;" -> {
-                    val argReg = getArgReg(instr, 1) ?: continue
-                    stringRegs[i]?.get(argReg)
-                }
-                // HttpUrl.parse(String) — static
-                ref.definingClass == "Lokhttp3/HttpUrl;" &&
-                    ref.name == "parse" -> {
-                    val argReg = getArgReg(instr, 0) ?: continue
-                    stringRegs[i]?.get(argReg)
-                }
-                // HttpUrl.Companion.parse / get
-                ref.definingClass == "Lokhttp3/HttpUrl\$Companion;" &&
-                    (ref.name == "parse" || ref.name == "get") -> {
-                    val argReg = getArgReg(instr, 1) ?: continue
-                    stringRegs[i]?.get(argReg)
-                }
-                else -> null
-            }
-
-            if (url != null && (url.startsWith("http://") || url.startsWith("https://")) && url.length > 10) {
-                urls.add(url)
-            }
+        // URLConnection / HttpURLConnection.setRequestProperty / addRequestProperty
+        if ((ref.definingClass == "Ljava/net/URLConnection;" ||
+                ref.definingClass == "Ljava/net/HttpURLConnection;" ||
+                ref.definingClass == "Ljavax/net/ssl/HttpsURLConnection;") &&
+            (ref.name == "setRequestProperty" || ref.name == "addRequestProperty") &&
+            ref.parameterTypes.size == 2
+        ) {
+            val valueReg = DexUtils.getArgReg(instr, 2) ?: return null
+            return if (valueReg in taintedRegs) DexUtils.getArgReg(instr, 0) else null
         }
-        return urls
+
+        return null
     }
 
     private fun isHttpSinkMethod(ref: MethodReference): Boolean {
-        return when {
-            ref.definingClass == "Lokhttp3/Request\$Builder;" &&
-                (ref.name == "addHeader" || ref.name == "header") -> true
-            ref.definingClass == "Lokhttp3/HttpUrl\$Builder;" &&
-                ref.name == "addQueryParameter" -> true
-            else -> false
-        }
+        val mKey = "${ref.definingClass}->${ref.name}"
+        if (mKey in okhttpHeaderMethods) return true
+        if (ref.definingClass == "Lokhttp3/HttpUrl\$Builder;" &&
+            (ref.name == "addQueryParameter" || ref.name == "addEncodedQueryParameter")
+        ) return true
+        if ((ref.definingClass == "Ljava/net/URLConnection;" ||
+                ref.definingClass == "Ljava/net/HttpURLConnection;" ||
+                ref.definingClass == "Ljavax/net/ssl/HttpsURLConnection;") &&
+            (ref.name == "setRequestProperty" || ref.name == "addRequestProperty")
+        ) return true
+        return false
     }
 
-    private fun isMoveObject(opcode: Opcode): Boolean {
-        return opcode == Opcode.MOVE_OBJECT ||
-            opcode == Opcode.MOVE_OBJECT_FROM16 ||
-            opcode == Opcode.MOVE_OBJECT_16
-    }
-
-    /** Get the register for argument at position argIdx (0-based, including `this` for instance methods). */
-    private fun getArgReg(instr: Instruction, argIdx: Int): Int? {
-        return when (instr) {
-            is Instruction35c -> when (argIdx) {
-                0 -> if (instr.registerCount > 0) instr.registerC else null
-                1 -> if (instr.registerCount > 1) instr.registerD else null
-                2 -> if (instr.registerCount > 2) instr.registerE else null
-                3 -> if (instr.registerCount > 3) instr.registerF else null
-                4 -> if (instr.registerCount > 4) instr.registerG else null
-                else -> null
-            }
-            is Instruction3rc -> {
-                if (argIdx < instr.registerCount) instr.startRegister + argIdx else null
-            }
-            else -> null
-        }
-    }
-
-    private fun isFrameworkClass(type: String): Boolean {
-        return type.startsWith("Landroid/") ||
-            type.startsWith("Landroidx/") ||
-            type.startsWith("Lkotlin/") ||
-            type.startsWith("Lkotlinx/") ||
-            type.startsWith("Ljava/") ||
-            type.startsWith("Ljavax/") ||
-            type.startsWith("Ldalvik/") ||
-            type.startsWith("Lsun/") ||
-            type.startsWith("Lorg/json/") ||
-            type.startsWith("Lorg/xmlpull/") ||
-            type.startsWith("Lorg/xml/") ||
-            type.startsWith("Lorg/w3c/") ||
-            type.startsWith("Lorg/apache/") ||
-            type.startsWith("Lcom/google/android/material/") ||
-            type.startsWith("Lcom/google/android/gms/") ||
-            type.startsWith("Lcom/google/android/play/") ||
-            type.startsWith("Lcom/google/android/exoplayer") ||
-            type.startsWith("Lcom/google/android/datatransport/") ||
-            type.startsWith("Lcom/google/android/libraries/") ||
-            type.startsWith("Lretrofit2/") ||
-            type.startsWith("Lokhttp3/") ||
-            type.startsWith("Lcom/squareup/okhttp/")
+    companion object {
+        val DEFAULT_OKHTTP_HEADER_METHODS = setOf(
+            "Lokhttp3/Request\$Builder;->addHeader",
+            "Lokhttp3/Request\$Builder;->header"
+        )
+        val DEFAULT_OKHTTP_URL_METHODS = setOf(
+            "Lokhttp3/Request\$Builder;->url"
+        )
     }
 }

@@ -14,7 +14,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -130,7 +130,7 @@ fun ContentProviderScreen(
                 }
             }
 
-            items(uiState.queryableUris, key = { it.uri }) { queryable ->
+            itemsIndexed(uiState.queryableUris, key = { index, it -> "uri:$index:${it.uri}" }) { _, queryable ->
                 QueryableUriCard(
                     queryable = queryable,
                     isExpanded = uiState.expandedUri == queryable.uri,
@@ -149,7 +149,10 @@ fun ContentProviderScreen(
                         modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
                     )
                 }
-                items(uiState.callMethods, key = { "${it.authority}:${it.methodName}:${it.arg}" }) { call ->
+                itemsIndexed(
+                    uiState.callMethods,
+                    key = { index, it -> "call:$index:${it.authority}:${it.methodName}:${it.arg}" }
+                ) { _, call ->
                     Card(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -216,7 +219,10 @@ fun ContentProviderScreen(
                         modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
                     )
                 }
-                items(uiState.crudOperations, key = { "${it.sourceClass}:${it.operation}" }) { crud ->
+                itemsIndexed(
+                    uiState.crudOperations,
+                    key = { index, it -> "crud:$index:${it.sourceClass}:${it.operation}" }
+                ) { _, crud ->
                     val opColor = when (crud.operation) {
                         "INSERT" -> MaterialTheme.colorScheme.primary
                         "UPDATE" -> MaterialTheme.colorScheme.tertiary
@@ -321,7 +327,10 @@ fun ContentProviderScreen(
                         modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
                     )
                 }
-                items(exportedProviders, key = { it.name }) { provider ->
+                itemsIndexed(
+                    exportedProviders,
+                    key = { index, it -> "provider:$index:${it.name}" }
+                ) { _, provider ->
                     Card(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -517,7 +526,9 @@ private fun QueryableUriCard(
                     // Columns chip row
                     if (queryable.columns.isNotEmpty()) {
                         Row(
-                            modifier = Modifier.padding(top = 4.dp),
+                            modifier = Modifier
+                                .padding(top = 4.dp)
+                                .horizontalScroll(rememberScrollState()),
                             horizontalArrangement = Arrangement.spacedBy(4.dp)
                         ) {
                             queryable.columns.forEach { col ->

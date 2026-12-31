@@ -18,6 +18,8 @@ data class ApiEndpoint(
     val httpMethod: String? = null,
     val sourceClass: String,
     val sourceType: String,
+    val methodName: String? = null,
+    val isDynamicUrl: Boolean = false,
     val queryParams: List<String> = emptyList(),
     val pathParams: List<String> = emptyList(),
     val headerParams: List<String> = emptyList(),
@@ -30,6 +32,7 @@ data class ApiEndpoint(
 data class DexAnalysis(
     val packageName: String,
     val contentProviderUris: List<ContentProviderInfo>,
+    val deepLinks: List<DeepLinkInfo> = emptyList(),
     val intentExtras: List<IntentInfo>,
     val fileProviderPaths: List<FileProviderInfo>,
     val rawContentUriStrings: List<String>,

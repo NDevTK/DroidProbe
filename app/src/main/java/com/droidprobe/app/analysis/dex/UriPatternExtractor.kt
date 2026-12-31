@@ -12,38 +12,41 @@ import com.android.tools.smali.dexlib2.iface.instruction.OneRegisterInstruction
 import com.android.tools.smali.dexlib2.iface.instruction.ReferenceInstruction
 import com.android.tools.smali.dexlib2.iface.instruction.SwitchPayload
 import com.android.tools.smali.dexlib2.iface.instruction.TwoRegisterInstruction
-import com.android.tools.smali.dexlib2.iface.instruction.formats.Instruction35c
-import com.android.tools.smali.dexlib2.iface.instruction.formats.Instruction3rc
 import com.android.tools.smali.dexlib2.iface.reference.FieldReference
 import com.android.tools.smali.dexlib2.iface.reference.MethodReference
+import com.android.tools.smali.dexlib2.iface.value.StringEncodedValue
 import com.droidprobe.app.data.model.ContentProviderInfo
+import com.droidprobe.app.data.model.DeepLinkInfo
 import com.droidprobe.app.data.model.ManifestAnalysis
 
 /**
  * Extracts content provider URI patterns from DEX bytecode using multiple strategies:
- * 1. UriMatcher.addURI() calls — authority + path + match code
- * 2. Uri.parse("content://...") calls
- * 3. ContentUris.withAppendedId() calls
- * 4. Static fields named CONTENT_URI or *_URI
- * 5. Raw "content://" string constants as fallback
- * 6. getQueryParameterNames() + Map.get("key") — bulk param reader pattern
- * 7. Deep link URI from manual scheme/host/path validation
- * 8. Uri.Builder().scheme().authority().appendPath().build() chains
- *
- * Uses forward register tracking so that string/int constants loaded once and reused
- * across many calls (e.g. an authority loaded once for 50+ addURI calls) are resolved
- * correctly regardless of distance from the call site.
+ * 1. `UriMatcher.addURI()` calls — including app-defined helper wrappers (Pass 1.5)
+ * 2. `Uri.parse("content://...")` and `Uri.withAppendedPath()` calls
+ * 3. `ContentUris.withAppendedId()` calls (resolving `Uri.parse` & static `CONTENT_URI` fields)
+ * 4. Static fields named `CONTENT_URI` or `*_URI`
+ * 5. Raw `"content://"` string constants as fallback
+ * 6. `getQueryParameterNames()` + `Map.get("key")` — bulk param reader pattern
+ * 7. Deep link URI from manual `getScheme`/`getHost`/`getPath`/`getPathSegments` validation
+ * 8. `Uri.Builder().scheme().authority().appendPath().build()` chains
  */
 class UriPatternExtractor(
     private val manifestAnalysis: ManifestAnalysis,
-    private val classIndex: Map<String, DexBackedClassDef> = emptyMap()
+    private val classIndex: Map<String, DexBackedClassDef> = emptyMap(),
+    private val staticUriFields: MutableMap<String, String> = mutableMapOf()
 ) {
 
     private val results = mutableListOf<ContentProviderInfo>()
     private val seenUris = mutableSetOf<String>()
     // For safe wildcard dedup: normalized URI → match code. Only dedup # vs * when match codes match.
     private val seenNormalizedByMatchCode = mutableMapOf<String, Int>()
-    private val knownAuthorities = manifestAnalysis.providers.mapNotNull { it.authority }.toSet()
+    private val knownAuthorities: Set<String> = manifestAnalysis.providers
+        .flatMap { it.authority?.split(";")?.map { a -> a.trim() }?.filter { a -> a.isNotEmpty() }.orEmpty() }
+        .toSet()
+
+    // Static final String fields collected during Pass 1.5 (for resolving UriMatcher authority fields)
+    private val staticStringFields = mutableMapOf<String, String>()
+
     // Unscoped: params from methods without UriMatcher dispatch (helper methods)
     private val queryParamsByClass = mutableMapOf<String, MutableSet<String>>()
     private val queryParamValuesByClass = mutableMapOf<String, MutableMap<String, MutableSet<String>>>()
@@ -52,20 +55,23 @@ class UriPatternExtractor(
     private val queryParamsByMatchCode = mutableMapOf<String, MutableSet<String>>()
     private val queryParamValuesByMatchCode = mutableMapOf<String, MutableMap<String, MutableSet<String>>>()
     // Inter-procedural: classes instantiated under specific match codes in dispatch methods.
-    // Used to pull in class-level params from helper/handler classes (e.g. bwn for alarm/create).
     private val classesForMatchCode = mutableMapOf<String, MutableSet<String>>()
 
-    /**
-     * Inter-procedural: wrapper method summaries.
-     * Maps method signature → summary of which argument positions carry the
-     * query parameter key and (optionally) the default value.
-     */
     private data class WrapperSummary(
         val keyArgWordPos: Int,
         val defaultArgWordPos: Int? = null,
         val isBooleanWrapper: Boolean = false
     )
     private val wrapperSummaries = mutableMapOf<String, WrapperSummary>()
+
+    private data class UriMatcherWrapperSummary(
+        val authorityArgWordPos: Int?,
+        val hardcodedAuthority: String?,
+        val pathArgWordPos: Int,
+        val codeArgWordPos: Int?,
+        val hardcodedCode: Int?
+    )
+    private val uriMatcherWrappers = mutableMapOf<String, UriMatcherWrapperSummary>()
 
     // Default values for query parameters (param name → default value string)
     private val queryParamDefaultsByMatchCode = mutableMapOf<String, MutableMap<String, String>>()
@@ -74,8 +80,6 @@ class UriPatternExtractor(
     // Hosts validated via getHost() + equals("host") — used for host-based orphan matching
     private val validatedHostsByClass = mutableMapOf<String, MutableSet<String>>()
 
-    // Deep link param scoping: track class-level param call indices for gated BFS reachability
-    private val queryParamCallIndicesByClass = mutableMapOf<String, MutableMap<String, MutableSet<Int>>>()
     // Deep link URI → params that are gated-BFS-reachable from that URI's path component
     private val queryParamsByDeepLinkUri = mutableMapOf<String, MutableSet<String>>()
     private val queryParamValuesByDeepLinkUri = mutableMapOf<String, MutableMap<String, MutableSet<String>>>()
@@ -85,20 +89,153 @@ class UriPatternExtractor(
 
     /**
      * Strategy 6: Bulk param reader detection.
-     * Methods that call Uri.getQueryParameterNames() and then read individual params
-     * via Map.get("key") (after stream-collecting into a Map).
      */
     private data class BulkParamReaderInfo(
         val sourceClass: String,
-        val reconstructedUri: String?,         // scheme://host/path from URI validation
-        val sameMethodParams: MutableSet<String>,  // Map.get() keys found in same method
-        val associatedClasses: MutableSet<String>, // classes instantiated with the collected map
+        val reconstructedUri: String?,
+        val sameMethodParams: MutableSet<String>,
+        val associatedClasses: MutableSet<String>,
         val paramValues: MutableMap<String, MutableSet<String>> = mutableMapOf(),
-        val paramTypes: MutableMap<String, String> = mutableMapOf() // key → "int", "boolean", etc.
+        val paramTypes: MutableMap<String, String> = mutableMapOf()
     )
     private val bulkParamReaders = mutableListOf<BulkParamReaderInfo>()
-    // Classes that receive param maps via constructor (from bulk readers)
     private val paramMapReceiverClasses = mutableSetOf<String>()
+    // targetClass -> (methodKey -> set of 0-based explicit paramIndices receiving the query-param Map)
+    private val paramMapReceiverMethods = mutableMapOf<String, MutableMap<String, MutableSet<Int>>>()
+    // targetClass -> field keys ("Lcls;->name:type") storing a query-param Map
+    private val paramMapReceiverFields = mutableMapOf<String, MutableSet<String>>()
+
+    fun getStaticUriFields(): Map<String, String> = staticUriFields
+
+    /**
+     * Pass 1.5a: Pre-scan static `Uri` fields (`CONTENT_URI`, `*_URI`, etc.) and static `String`
+     * fields initialized in `<clinit>` or via encoded initializers.
+     */
+    fun preScanStaticUris(classDef: DexBackedClassDef) {
+        var hasStaticUriField = false
+        var hasStaticStringField = false
+        for (field in classDef.staticFields) {
+            when (field.type) {
+                "Landroid/net/Uri;" -> hasStaticUriField = true
+                "Ljava/lang/String;" -> {
+                    hasStaticStringField = true
+                    val init = field.initialValue as? StringEncodedValue
+                    if (init != null) {
+                        staticStringFields["${classDef.type}->${field.name}"] = init.value
+                    }
+                }
+            }
+        }
+        if (!hasStaticUriField && !hasStaticStringField) return
+
+        val clinit = classDef.methods.find { it.name == "<clinit>" } ?: return
+        val impl = clinit.implementation ?: return
+        val instructions = impl.instructions.toList()
+        if (instructions.isEmpty()) return
+
+        // Fast check: must have SPUT_OBJECT
+        if (instructions.none { it.opcode == Opcode.SPUT_OBJECT }) return
+
+        val cfg = MethodCFG(instructions, impl.tryBlocks)
+        val cfgStrings = cfg.computeStringRegisters()
+
+        for ((i, instr) in instructions.withIndex()) {
+            if (instr.opcode != Opcode.SPUT_OBJECT) continue
+            if (instr !is OneRegisterInstruction || instr !is ReferenceInstruction) continue
+            val fRef = instr.reference as? FieldReference ?: continue
+            val fieldKey = "${fRef.definingClass}->${fRef.name}"
+            when (fRef.type) {
+                "Ljava/lang/String;" -> {
+                    cfgStrings[i]?.get(instr.registerA)?.let { staticStringFields.putIfAbsent(fieldKey, it) }
+                }
+                "Landroid/net/Uri;" -> {
+                    DexUtils.resolveUriString(instructions, cfg, cfgStrings, i, instr.registerA, staticUriFields)
+                        ?.takeIf { it.contains("://") }
+                        ?.let { staticUriFields[fieldKey] = it }
+                }
+            }
+        }
+    }
+
+    /**
+     * Pass 1.5b: Detect app-defined wrapper methods around `UriMatcher.addURI(authority, path, code)`
+     * (e.g., `CardContentProvider.addUri(path, code)` that hardcodes the provider authority).
+     */
+    fun preScanForUriMatcherWrappers(classDef: DexBackedClassDef) {
+        for (method in classDef.methods) {
+            val impl = method.implementation ?: continue
+            val paramTypes = method.parameterTypes
+            if (paramTypes.none { it.toString() == "Ljava/lang/String;" }) continue
+
+            val instructions = impl.instructions.toList()
+            if (instructions.isEmpty()) continue
+
+            // Fast pre-check: must call UriMatcher.addURI
+            var hasAddUri = false
+            for (instr in instructions) {
+                val ref = (instr as? ReferenceInstruction)?.reference as? MethodReference ?: continue
+                if (isUriMatcherAddUri(ref)) {
+                    hasAddUri = true
+                    break
+                }
+            }
+            if (!hasAddUri) continue
+
+            val isStatic = (method.accessFlags and AccessFlags.STATIC.value) != 0
+            val initialParams = buildParamRegisterMap(isStatic, paramTypes, impl.registerCount)
+
+            val cfg = MethodCFG(instructions, impl.tryBlocks)
+            val cfgParams = cfg.computeParamRegisters(initialParams)
+            val cfgStrings = cfg.computeStringRegisters()
+            val cfgInts by lazy(LazyThreadSafetyMode.NONE) { cfg.computeIntRegisters() }
+
+            for ((i, instr) in instructions.withIndex()) {
+                if (instr !is ReferenceInstruction) continue
+                val ref = instr.reference as? MethodReference ?: continue
+                if (!isUriMatcherAddUri(ref)) continue
+
+                val paramsAt = cfgParams[i] ?: continue
+                val authReg = DexUtils.getArgReg(instr, 1) ?: continue
+                val pathReg = DexUtils.getArgReg(instr, 2) ?: continue
+                val codeReg = DexUtils.getArgReg(instr, 3)
+
+                val pathParamIdx = paramsAt[pathReg] ?: continue
+                val pathWordPos = DexUtils.paramIndexToWordPos(paramTypes, isStatic, pathParamIdx)
+
+                val authParamIdx = paramsAt[authReg]
+                val authWordPos = authParamIdx?.let { DexUtils.paramIndexToWordPos(paramTypes, isStatic, it) }
+                val hardcodedAuth = if (authWordPos == null) {
+                    DexUtils.resolveStringOrStaticField(instructions, cfg, cfgStrings, i, authReg, ::resolveStaticStringField)
+                } else null
+
+                val codeParamIdx = codeReg?.let { paramsAt[it] }
+                val codeWordPos = codeParamIdx?.let { DexUtils.paramIndexToWordPos(paramTypes, isStatic, it) }
+                val hardcodedCode = if (codeWordPos == null && codeReg != null) cfgInts[i]?.get(codeReg) else null
+
+                val sig = buildMethodSignature(method)
+                uriMatcherWrappers[sig] = UriMatcherWrapperSummary(
+                    authorityArgWordPos = authWordPos,
+                    hardcodedAuthority = hardcodedAuth,
+                    pathArgWordPos = pathWordPos,
+                    codeArgWordPos = codeWordPos,
+                    hardcodedCode = hardcodedCode
+                )
+                DexDebugLog.log("[UriMatcherWrapper] ${classDef.type}->${method.name}: " +
+                    "authPos=$authWordPos hardcodedAuth=$hardcodedAuth pathPos=$pathWordPos codePos=$codeWordPos")
+                break
+            }
+        }
+    }
+
+    private fun resolveStaticStringField(fRef: FieldReference): String? {
+        val key = "${fRef.definingClass}->${fRef.name}"
+        staticStringFields[key]?.let { return it }
+        val def = classIndex[fRef.definingClass] ?: return null
+        val field = def.staticFields.find { it.name == fRef.name && it.type == "Ljava/lang/String;" } ?: return null
+        val init = (field.initialValue as? StringEncodedValue)?.value ?: return null
+        staticStringFields[key] = init
+        return init
+    }
 
     /**
      * Pre-scan pass: detect methods that are wrappers around getQueryParameter /
@@ -108,58 +245,62 @@ class UriPatternExtractor(
     fun preScanForWrappers(classDef: DexBackedClassDef) {
         for (method in classDef.methods) {
             val impl = method.implementation ?: continue
-            val instructions = impl.instructions.toList()
-            if (instructions.isEmpty()) continue
-
-            // Check if this method has a Uri parameter
             val paramTypes = method.parameterTypes.toList()
             if (!paramTypes.contains("Landroid/net/Uri;")) continue
 
-            // Build parameter register → explicit parameter index mapping
-            val isStatic = (method.accessFlags and AccessFlags.STATIC.value) != 0
-            val paramRegToIndex = buildParamRegisterMap(isStatic, paramTypes, impl.registerCount)
+            val instructions = impl.instructions.toList()
+            if (instructions.isEmpty()) continue
 
-            // Scan for getQueryParameter/getBooleanQueryParameter calls
+            var hasQueryParamCall = false
             for (instr in instructions) {
-                if (instr !is ReferenceInstruction || instr !is Instruction35c) continue
-                val ref = instr.reference
-                if (ref !is MethodReference) continue
+                val ref = (instr as? ReferenceInstruction)?.reference as? MethodReference ?: continue
+                if (ref.definingClass == "Landroid/net/Uri;" &&
+                    (ref.name == "getQueryParameter" ||
+                        ref.name == "getQueryParameters" ||
+                        ref.name == "getBooleanQueryParameter")
+                ) {
+                    hasQueryParamCall = true
+                    break
+                }
+            }
+            if (!hasQueryParamCall) continue
+
+            val isStatic = (method.accessFlags and AccessFlags.STATIC.value) != 0
+            val initialParams = buildParamRegisterMap(isStatic, paramTypes, impl.registerCount)
+            val cfg = MethodCFG(instructions, impl.tryBlocks)
+            val cfgParams = cfg.computeParamRegisters(initialParams)
+
+            for ((i, instr) in instructions.withIndex()) {
+                if (instr !is ReferenceInstruction) continue
+                val ref = instr.reference as? MethodReference ?: continue
 
                 val isGQP = ref.definingClass == "Landroid/net/Uri;" &&
-                        (ref.name == "getQueryParameter" || ref.name == "getQueryParameters")
+                    (ref.name == "getQueryParameter" || ref.name == "getQueryParameters")
                 val isBQP = ref.definingClass == "Landroid/net/Uri;" &&
-                        ref.name == "getBooleanQueryParameter"
+                    ref.name == "getBooleanQueryParameter"
 
                 if (!isGQP && !isBQP) continue
 
-                // getQueryParameter: invoke-virtual {uri, key} → key is registerD
-                // getBooleanQueryParameter: invoke-virtual {uri, key, default} → key is registerD
-                val keyReg = instr.registerD
-                val paramIndex = paramRegToIndex[keyReg] ?: continue
+                val state = cfgParams[i] ?: continue
+                val keyReg = DexUtils.getArgReg(instr, 1) ?: continue
+                val paramIndex = state[keyReg] ?: continue
+                val argWord = DexUtils.paramIndexToWordPos(paramTypes, isStatic, paramIndex)
 
-                // Compute the argument word position in the invoke instruction at call sites.
-                val argWord = computeArgWordPosition(isStatic, paramTypes, paramIndex)
-
-                // Detect default value parameter position
                 var defaultArgWord: Int? = null
                 var isBooleanWrapper = false
 
                 if (isBQP) {
-                    // getBooleanQueryParameter: registerE is the default (boolean).
-                    // Check if it maps to a method parameter.
                     isBooleanWrapper = true
-                    val defaultParamIndex = paramRegToIndex[instr.registerE]
+                    val defReg = DexUtils.getArgReg(instr, 2)
+                    val defaultParamIndex = defReg?.let { state[it] }
                     if (defaultParamIndex != null) {
-                        defaultArgWord = computeArgWordPosition(isStatic, paramTypes, defaultParamIndex)
+                        defaultArgWord = DexUtils.paramIndexToWordPos(paramTypes, isStatic, defaultParamIndex)
                     }
                 } else {
-                    // getQueryParameter: look for a third parameter (not Uri, not key)
-                    // as a potential default value (common wrapper pattern).
                     val uriParamIndex = paramTypes.indexOfFirst { it.toString() == "Landroid/net/Uri;" }
                     val otherIndices = paramTypes.indices.filter { it != uriParamIndex && it != paramIndex }
                     if (otherIndices.size == 1) {
-                        val defIdx = otherIndices[0]
-                        defaultArgWord = computeArgWordPosition(isStatic, paramTypes, defIdx)
+                        defaultArgWord = DexUtils.paramIndexToWordPos(paramTypes, isStatic, otherIndices[0])
                     }
                 }
 
@@ -168,19 +309,19 @@ class UriPatternExtractor(
                 DexDebugLog.log("[WrapperSummary] ${classDef.type}->${method.name}: " +
                     "param[$paramIndex] is query key → argWord=$argWord, " +
                     "defaultArgWord=$defaultArgWord, boolean=$isBooleanWrapper")
-                break // one summary per method is enough
+                break
             }
         }
     }
 
     /**
-     * Pre-scan pass: detect methods that call Uri.getQueryParameterNames() and read
-     * individual params via Map.get("key") after collecting into a Map.
+     * Pre-scan pass: detect methods that call `Uri.getQueryParameterNames()` and collect
+     * query parameters into a `Map` before reading individual keys via `Map.get("key")`
+     * (either in the same method or in a downstream class/field receiving that exact `Map`).
      *
-     * For each such method:
-     * - Reconstructs the validated URI from getScheme/getHost/getPath comparisons
-     * - Extracts Map.get("key") string constants as query parameter names
-     * - Records classes instantiated in the same method as "param-map receivers"
+     * Uses CFG register taint from `getQueryParameterNames()` / `getQueryParameter()` combined
+     * with [MethodCFG.computeObjectIds] so unrelated `Map`s and unrelated class instantiations
+     * in the same method are ignored.
      *
      * Must be called for all classes BEFORE the main process() pass.
      */
@@ -205,9 +346,11 @@ class UriPatternExtractor(
             }
             if (!hasGetQueryParamNames) continue
 
-            // Build CFG and compute string registers for this method
+            // Build CFG, string registers, lazy int registers, and tracked query-param Map IDs
             val cfg = MethodCFG(instructions, impl.tryBlocks)
             val cfgStrings = cfg.computeStringRegisters()
+            val cfgInts by lazy(LazyThreadSafetyMode.NONE) { cfg.computeIntRegisters() }
+            val (regObjectsAt, paramMapIds) = findQueryParamMapIds(instructions, cfg)
 
             // Detect URI validation: getScheme/getHost/getPath → equals comparison
             var detectedScheme: String? = null
@@ -217,53 +360,72 @@ class UriPatternExtractor(
             val mapGetParamValues = mutableMapOf<String, MutableSet<String>>()
             val mapGetParamTypes = mutableMapOf<String, String>()
             val mapGetFieldMap = mutableMapOf<String, String>() // field ref → param key
-            val instantiatedClasses = mutableSetOf<String>()
+            val associatedClasses = mutableSetOf<String>()
 
             for ((i, instr) in instructions.withIndex()) {
                 if (instr !is ReferenceInstruction) continue
-                val ref = instr.reference
-                if (ref !is MethodReference) continue
-
                 val regStrings = cfgStrings[i] ?: emptyMap()
+                val preObjects = regObjectsAt[i]
 
-                // Detect Uri.getScheme/getHost/getPath followed by equals comparison
-                if (ref.definingClass == "Landroid/net/Uri;") {
-                    when (ref.name) {
-                        "getScheme" -> {
-                            val compared = findEqualsComparisonTarget(instructions, i, cfgStrings)
-                            if (compared != null) detectedScheme = compared
+                // Track field stores of the query-param Map so other methods on that class can read it
+                if ((instr.opcode == Opcode.IPUT_OBJECT || instr.opcode == Opcode.SPUT_OBJECT) &&
+                    instr is OneRegisterInstruction && paramMapIds.isNotEmpty()
+                ) {
+                    val fRef = instr.reference as? FieldReference
+                    val valIds = preObjects?.get(instr.registerA)
+                    if (fRef != null && valIds != null && valIds.any { it in paramMapIds }) {
+                        val targetClass = fRef.definingClass
+                        if (!DexUtils.isFrameworkClass(targetClass)) {
+                            val fieldKey = "${fRef.definingClass}->${fRef.name}:${fRef.type}"
+                            paramMapReceiverFields.getOrPut(targetClass) { mutableSetOf() }.add(fieldKey)
+                            associatedClasses.add(targetClass)
                         }
-                        "getHost" -> {
-                            val compared = findEqualsComparisonTarget(instructions, i, cfgStrings)
-                            if (compared != null) detectedHost = compared
-                        }
-                        "getPath" -> {
-                            val compared = findEqualsComparisonTarget(instructions, i, cfgStrings)
-                            if (compared != null) detectedPath = compared
+                    }
+                    continue
+                }
+
+                val ref = instr.reference as? MethodReference ?: continue
+
+                // Detect Uri.getScheme/getHost/getPath followed by equals comparison via CFG forward scan
+                if (ref.definingClass == "Landroid/net/Uri;" &&
+                    (ref.name == "getScheme" || ref.name == "getHost" || ref.name == "getPath")
+                ) {
+                    val resultReg = getMoveResultRegister(instructions, i)
+                    val compared = if (resultReg != null) {
+                        ForwardValueScanner.scanStringValues(
+                            instructions, i + 2, resultReg, cfgStrings, cfg.successors
+                        ).values.firstOrNull()
+                    } else null
+                    if (compared != null) {
+                        when (ref.name) {
+                            "getScheme" -> detectedScheme = compared
+                            "getHost" -> detectedHost = compared
+                            "getPath" -> detectedPath = compared
                         }
                     }
                 }
 
-                // Detect Map.get("stringConstant"): any .get(Object)Object call with string arg
-                if (ref.name == "get" &&
+                // Detect Map.get("stringConstant") strictly on tracked query-param Map objects
+                if (paramMapIds.isNotEmpty() &&
+                    ref.name == "get" &&
                     ref.parameterTypes.size == 1 &&
                     ref.parameterTypes[0].toString() == "Ljava/lang/Object;" &&
                     ref.returnType == "Ljava/lang/Object;"
                 ) {
-                    if (instr is Instruction35c) {
-                        val key = regStrings[instr.registerD]
+                    val recvIds = DexUtils.getArgReg(instr, 0)?.let { preObjects?.get(it) }
+                    if (recvIds != null && recvIds.any { it in paramMapIds }) {
+                        val keyReg = DexUtils.getArgReg(instr, 1)
+                        val key = keyReg?.let { regStrings[it] }
                         if (key != null && key.isNotBlank() && !key.contains("://") && key.length < 50) {
                             mapGetKeys.add(key)
-                            // Scan forward for type conversions and value comparisons
                             val resultReg = ForwardValueScanner.getMoveResultRegister(instructions, i)
                             if (resultReg != null) {
                                 val scan = ForwardValueScanner.scanStringValues(instructions, i + 2, resultReg, cfgStrings, cfg.successors)
                                 if (scan.detectedType != null) mapGetParamTypes[key] = scan.detectedType
                                 if (scan.values.isNotEmpty()) mapGetParamValues.getOrPut(key) { mutableSetOf() }.addAll(scan.values)
-                                // If parseInt detected, scan for int values locally + inter-procedurally (enum)
                                 if (scan.detectedType == "int" && scan.convertedResultReg != null && scan.convertedResultIndex != null) {
                                     val vals = mapGetParamValues.getOrPut(key) { mutableSetOf() }
-                                    vals.addAll(ForwardValueScanner.scanIntValues(instructions, scan.convertedResultIndex, scan.convertedResultReg, cfg.successors))
+                                    vals.addAll(ForwardValueScanner.scanIntValues(instructions, scan.convertedResultIndex, scan.convertedResultReg, cfg.successors, cfgInts))
                                     vals.addAll(ForwardValueScanner.resolveEnumValues(classIndex, instructions, scan.convertedResultIndex, scan.convertedResultReg, cfg.successors))
                                 }
                                 if (scan.storedToField != null) {
@@ -274,107 +436,239 @@ class UriPatternExtractor(
                     }
                 }
 
-                // Detect constructor calls: new SomeClass(...)
-                if (ref.name == "<init>" &&
-                    instr.opcode in listOf(Opcode.INVOKE_DIRECT, Opcode.INVOKE_DIRECT_RANGE)
+                // Record non-framework constructors/methods that explicitly receive the query-param Map
+                if (paramMapIds.isNotEmpty() &&
+                    !DexUtils.isFrameworkClass(ref.definingClass) &&
+                    ref.parameterTypes.isNotEmpty()
                 ) {
+                    val isStaticCall = instr.opcode == Opcode.INVOKE_STATIC ||
+                        instr.opcode == Opcode.INVOKE_STATIC_RANGE
                     val targetClass = ref.definingClass
-                    if (!targetClass.startsWith("Ljava/") &&
-                        !targetClass.startsWith("Landroid/") &&
-                        !targetClass.startsWith("Lkotlin/")
-                    ) {
-                        instantiatedClasses.add(targetClass)
+                    for (pIdx in ref.parameterTypes.indices) {
+                        val wordPos = DexUtils.paramIndexToWordPos(ref.parameterTypes, isStaticCall, pIdx)
+                        val argIds = DexUtils.getArgReg(instr, wordPos)?.let { preObjects?.get(it) } ?: continue
+                        if (argIds.any { it in paramMapIds }) {
+                            val methodKey = "${ref.name}(${ref.parameterTypes.joinToString("")})${ref.returnType}"
+                            paramMapReceiverMethods
+                                .getOrPut(targetClass) { mutableMapOf() }
+                                .getOrPut(methodKey) { mutableSetOf() }
+                                .add(pIdx)
+                            associatedClasses.add(targetClass)
+                        }
                     }
                 }
             }
 
-            // Field tracking: find iget-object reads of stored fields → forward-scan for values
             scanFieldReadsForValues(instructions, cfgStrings, mapGetFieldMap, mapGetParamValues, mapGetParamTypes, cfg.successors)
 
-            // Build reconstructed URI
             val reconstructedUri = if (detectedScheme != null && detectedHost != null) {
                 val path = detectedPath ?: ""
                 "$detectedScheme://$detectedHost$path"
             } else null
 
-            if (mapGetKeys.isEmpty() && instantiatedClasses.isEmpty()) continue
+            if (mapGetKeys.isEmpty() && associatedClasses.isEmpty()) continue
 
             val info = BulkParamReaderInfo(
                 sourceClass = classDef.type,
                 reconstructedUri = reconstructedUri,
                 sameMethodParams = mapGetKeys,
-                associatedClasses = instantiatedClasses,
+                associatedClasses = associatedClasses,
                 paramValues = mapGetParamValues,
                 paramTypes = mapGetParamTypes
             )
             bulkParamReaders.add(info)
-            paramMapReceiverClasses.addAll(instantiatedClasses)
+            paramMapReceiverClasses.addAll(associatedClasses)
 
             DexDebugLog.log("[BulkParamReader] ${classDef.type}::${method.name}: " +
                 "uri=$reconstructedUri params=$mapGetKeys " +
-                "associated=${instantiatedClasses.size} classes")
+                "associated=${associatedClasses.size} classes")
         }
     }
 
     /**
-     * After getScheme/getHost/getPath call at [callIndex], find the string constant
-     * it is compared against via equals/Objects.equals within the next few instructions.
+     * Identify logical object IDs of `Map` instances populated from `Uri.getQueryParameterNames()`
+     * or `Uri.getQueryParameter*()` using forward CFG register taint + [MethodCFG.computeObjectIds].
      */
-    private fun findEqualsComparisonTarget(
+    internal fun findQueryParamMapIds(
         instructions: List<Instruction>,
-        callIndex: Int,
-        cfgStrings: Array<Map<Int, String>?>
-    ): String? {
-        // The result of getScheme/getHost/getPath goes into move-result-object
-        val resultReg = getMoveResultRegister(instructions, callIndex) ?: return null
+        cfg: MethodCFG
+    ): Pair<Array<Map<Int, Set<Int>>?>, Set<Int>> {
+        val n = instructions.size
+        val seedRegs = mutableSetOf<Int>()
+        for (instr in instructions) {
+            if (DexUtils.isMoveObject(instr.opcode) && instr is TwoRegisterInstruction) {
+                seedRegs.add(instr.registerB)
+            } else if (instr is ReferenceInstruction && instr.reference is MethodReference) {
+                DexUtils.getArgReg(instr, 0)?.let { seedRegs.add(it) }
+            }
+        }
 
-        // Scan forward for an equals comparison (up to 10 instructions)
-        val limit = minOf(instructions.size, callIndex + 12)
-        for (i in callIndex + 2 until limit) {
+        val regObjectsAt = cfg.computeObjectIds(
+            initialSeedRegs = seedRegs,
+            allocateUnknownCallResults = true
+        ) { _, prev, prevRef, pre ->
+            if (isMapWrapperPassThrough(prevRef)) {
+                val isStatic = prev.opcode == Opcode.INVOKE_STATIC || prev.opcode == Opcode.INVOKE_STATIC_RANGE
+                DexUtils.getArgReg(prev, if (isStatic) 0 else 1)?.let { pre[it] }
+            } else null
+        }
+
+        // Forward CFG register taint from Uri.getQueryParameterNames / getQueryParameter(s)
+        val taintedAt = arrayOfNulls<MutableSet<Int>>(n)
+        val worklist = ArrayDeque<Int>(n)
+        val inWorklist = BooleanArray(n)
+        taintedAt[0] = mutableSetOf()
+        worklist.add(0)
+        inWorklist[0] = true
+
+        while (worklist.isNotEmpty()) {
+            val i = worklist.removeFirst()
+            inWorklist[i] = false
+            val pre = taintedAt[i] ?: continue
             val instr = instructions[i]
-            if (instr !is ReferenceInstruction || instr !is Instruction35c) continue
-            val ref = instr.reference
-            if (ref !is MethodReference) continue
+            val op = instr.opcode
+            val post = pre.toMutableSet()
 
-            val isInstanceEquals = (ref.name == "equals" || ref.name == "equalsIgnoreCase") &&
-                ref.parameterTypes.size == 1
-            // Objects.equals(Object, Object) — desugared as j$.util.Objects or java.util.Objects
-            val isStaticEquals = ref.name == "equals" &&
-                ref.parameterTypes.size == 2 &&
-                (ref.definingClass.endsWith("/Objects;") || ref.definingClass == "Ljava/util/Objects;")
-            // Kotlin == compiles to Intrinsics.areEqual(Object, Object)
-            val isKotlinEquals = ref.name == "areEqual" &&
-                ref.parameterTypes.size == 2 &&
-                ref.definingClass == "Lkotlin/jvm/internal/Intrinsics;"
-
-            if (!isInstanceEquals && !isStaticEquals && !isKotlinEquals) continue
-
-            val regStrings = cfgStrings[i] ?: continue
-
-            if (isStaticEquals || isKotlinEquals) {
-                // invoke-static {a, b}, Objects.equals/Intrinsics.areEqual(Object, Object)Z
-                // Both registerC and registerD are arguments
-                if (instr.registerC == resultReg) {
-                    val compared = regStrings[instr.registerD]
-                    if (compared != null) return compared
-                } else if (instr.registerD == resultReg) {
-                    val compared = regStrings[instr.registerC]
-                    if (compared != null) return compared
+            when {
+                DexUtils.isMoveObject(op) && instr is TwoRegisterInstruction -> {
+                    if (instr.registerB in pre) post.add(instr.registerA)
+                    else post.remove(instr.registerA)
                 }
-            } else {
-                // invoke-virtual {receiver, arg}, String.equals(Object)Z
-                // registerC is receiver, registerD is the argument
-                if (instr.registerC == resultReg) {
-                    val compared = regStrings[instr.registerD]
-                    if (compared != null) return compared
-                } else if (instr.registerD == resultReg) {
-                    val compared = regStrings[instr.registerC]
-                    if (compared != null) return compared
+                op == Opcode.MOVE_RESULT_OBJECT && instr is OneRegisterInstruction -> {
+                    var taintedResult = false
+                    if (i > 0) {
+                        val prev = instructions[i - 1]
+                        val prevRef = (prev as? ReferenceInstruction)?.reference as? MethodReference
+                        if (prevRef != null) {
+                            val isDirectUriQuerySource = prevRef.definingClass == "Landroid/net/Uri;" &&
+                                (prevRef.name == "getQueryParameterNames" ||
+                                    prevRef.name == "getQueryParameter" ||
+                                    prevRef.name == "getQueryParameters")
+                            val isCollectionTraversal = (prevRef.name == "iterator" && prevRef.parameterTypes.isEmpty()) ||
+                                (prevRef.name == "next" && prevRef.parameterTypes.isEmpty()) ||
+                                (prevRef.name == "toArray" && prevRef.parameterTypes.isEmpty()) ||
+                                (prevRef.definingClass == "Ljava/lang/String;" &&
+                                    prevRef.name in setOf("trim", "toLowerCase", "toUpperCase", "toString"))
+                            if (isDirectUriQuerySource) {
+                                taintedResult = true
+                            } else if (isCollectionTraversal) {
+                                val recv = DexUtils.getArgReg(prev, 0)
+                                if (recv != null && recv in pre) taintedResult = true
+                            }
+                        }
+                    }
+                    if (taintedResult) post.add(instr.registerA) else post.remove(instr.registerA)
+                }
+                op == Opcode.AGET_OBJECT && instr is com.android.tools.smali.dexlib2.iface.instruction.ThreeRegisterInstruction -> {
+                    if (instr.registerB in pre) post.add(instr.registerA) else post.remove(instr.registerA)
+                }
+                DexUtils.writesNewValue(op) && instr is OneRegisterInstruction -> {
+                    post.remove(instr.registerA)
+                    if (op.setsWideRegister()) post.remove(instr.registerA + 1)
+                }
+            }
+
+            for (s in cfg.successors[i]) {
+                val target = taintedAt[s]
+                if (target == null) {
+                    taintedAt[s] = post.toMutableSet()
+                    if (!inWorklist[s]) {
+                        worklist.add(s)
+                        inWorklist[s] = true
+                    }
+                } else if (target.addAll(post) && !inWorklist[s]) {
+                    worklist.add(s)
+                    inWorklist[s] = true
                 }
             }
         }
-        return null
+
+        val paramMapIds = mutableSetOf<Int>()
+        val mapCopyEdges = mutableMapOf<Int, MutableSet<Int>>() // srcMapId -> dstMapIds
+
+        for ((i, instr) in instructions.withIndex()) {
+            val preObjects = regObjectsAt[i] ?: continue
+            val preTainted = taintedAt[i].orEmpty()
+            val ref = (instr as? ReferenceInstruction)?.reference as? MethodReference ?: continue
+
+            when {
+                // Map.put(key, value) where either key or value is tainted from Uri query params
+                isMapClass(ref.definingClass) && ref.name == "put" && ref.parameterTypes.size == 2 -> {
+                    val keyReg = DexUtils.getArgReg(instr, 1)
+                    val valReg = DexUtils.getArgReg(instr, 2)
+                    if ((keyReg != null && keyReg in preTainted) || (valReg != null && valReg in preTainted)) {
+                        DexUtils.getArgReg(instr, 0)?.let { preObjects[it] }?.let { paramMapIds.addAll(it) }
+                    }
+                }
+                // Map.<init>(Map) / Map.putAll(Map) copy edge
+                isMapClass(ref.definingClass) &&
+                    (ref.name == "<init>" || ref.name == "putAll") &&
+                    ref.parameterTypes.size == 1 &&
+                    isMapClass(ref.parameterTypes[0].toString()) -> {
+                    val dstIds = DexUtils.getArgReg(instr, 0)?.let { preObjects[it] } ?: continue
+                    val srcIds = DexUtils.getArgReg(instr, 1)?.let { preObjects[it] } ?: continue
+                    for (srcId in srcIds) {
+                        mapCopyEdges.getOrPut(srcId) { mutableSetOf() }.addAll(dstIds)
+                    }
+                }
+                // Helper returning a Map when passed a tainted query-param value/set
+                isMapClass(ref.returnType) && i + 1 < n && instructions[i + 1].opcode == Opcode.MOVE_RESULT_OBJECT -> {
+                    val isStaticCall = instr.opcode == Opcode.INVOKE_STATIC ||
+                        instr.opcode == Opcode.INVOKE_STATIC_RANGE
+                    val argCount = (if (isStaticCall) 0 else 1) + ref.parameterTypes.size
+                    var hasTaintedArg = false
+                    for (pos in 0 until argCount) {
+                        val reg = DexUtils.getArgReg(instr, pos)
+                        if (reg != null && reg in preTainted) {
+                            hasTaintedArg = true
+                            break
+                        }
+                    }
+                    if (hasTaintedArg) {
+                        paramMapIds.add(i + 1)
+                    }
+                }
+            }
+        }
+
+        // Propagate param-map membership forward across Map(src) / dst.putAll(src)
+        propagateObjectIds(paramMapIds, mapCopyEdges)
+        return regObjectsAt to paramMapIds
     }
+
+    private fun propagateObjectIds(
+        ids: MutableSet<Int>,
+        edges: Map<Int, Set<Int>>
+    ) {
+        val queue = ArrayDeque(ids)
+        while (queue.isNotEmpty()) {
+            val id = queue.removeFirst()
+            for (next in edges[id].orEmpty()) {
+                if (ids.add(next)) queue.add(next)
+            }
+        }
+    }
+
+    private fun isMapClass(type: String): Boolean =
+        type == "Ljava/util/Map;" ||
+            type == "Ljava/util/HashMap;" ||
+            type == "Ljava/util/LinkedHashMap;" ||
+            type == "Ljava/util/TreeMap;" ||
+            type == "Ljava/util/Hashtable;" ||
+            type == "Ljava/util/AbstractMap;" ||
+            type == "Ljava/util/concurrent/ConcurrentHashMap;" ||
+            type == "Ljava/util/concurrent/ConcurrentMap;" ||
+            type == "Landroid/util/ArrayMap;" ||
+            type == "Landroidx/collection/ArrayMap;" ||
+            type == "Landroidx/collection/SimpleArrayMap;" ||
+            type == "Landroid/support/v4/util/ArrayMap;" ||
+            type == "Landroid/support/v4/util/SimpleArrayMap;"
+
+    private fun isMapWrapperPassThrough(ref: MethodReference): Boolean =
+        (ref.definingClass == "Ljava/util/Collections;" &&
+            (ref.name == "unmodifiableMap" || ref.name == "synchronizedMap")) ||
+            (ref.definingClass.startsWith("Lkotlin/collections/MapsKt") &&
+                (ref.name == "toMap" || ref.name == "toMutableMap"))
 
     /** Maps register number → explicit parameter index (0-based, not counting `this`). */
     private fun buildParamRegisterMap(
@@ -401,53 +695,58 @@ class UriPatternExtractor(
         return map
     }
 
-    /**
-     * Compute the argument word position in an invoke instruction for a given
-     * explicit parameter index. Accounts for `this` (virtual) and wide types.
-     */
-    private fun computeArgWordPosition(
-        isStatic: Boolean,
-        paramTypes: List<CharSequence>,
-        paramIndex: Int
-    ): Int {
-        var pos = if (isStatic) 0 else 1 // skip `this` for virtual
-        for (i in 0 until paramIndex) {
-            pos += if (paramTypes[i] == "J" || paramTypes[i] == "D") 2 else 1
-        }
-        return pos
-    }
-
-    /** Build a unique method signature string from a DexBackedMethod. */
     private fun buildMethodSignature(method: DexBackedMethod): String {
         val params = method.parameterTypes.joinToString("")
         return "${method.definingClass}->${method.name}($params)${method.returnType}"
     }
 
-    /** Build a unique method signature string from a MethodReference. */
     private fun buildMethodSignatureFromRef(ref: MethodReference): String {
         val params = ref.parameterTypes.joinToString("")
         return "${ref.definingClass}->${ref.name}($params)${ref.returnType}"
     }
 
-    fun process(classDef: DexBackedClassDef) {
-        checkStaticFields(classDef)
+    fun process(
+        classDef: DexBackedClassDef,
+        methodContexts: Map<String, MethodContext>
+    ) {
+        checkStaticFields(classDef, methodContexts)
         for (method in classDef.methods) {
             val impl = method.implementation ?: continue
-            val instructions = impl.instructions.toList()
-            scanMethod(classDef, method, impl, instructions)
+            val ctx = methodContexts[MethodContext.keyFor(method)]
+            val instructions = ctx?.instructions ?: impl.instructions.toList()
+            if (instructions.isEmpty()) continue
+            if (!hasRelevantUriCalls(instructions)) continue
+            scanMethod(classDef, method, impl, instructions, ctx)
         }
 
         // Cross-class Map.get() detection for param-map receiver classes
         if (classDef.type in paramMapReceiverClasses) {
-            scanForMapGetKeys(classDef)
+            scanForMapGetKeys(classDef, methodContexts)
         }
     }
 
-    /**
-     * For each field in [fieldParamMap], find iget-object reads in [instructions] and
-     * forward-scan from each read to detect comparison values.
-     * Values found are associated back to the original Map.get() param key.
-     */
+    private fun hasRelevantUriCalls(instructions: List<Instruction>): Boolean {
+        for (instr in instructions) {
+            if (instr.opcode == Opcode.NEW_INSTANCE && instr is ReferenceInstruction) {
+                if (instr.reference.toString() == "Landroid/net/Uri\$Builder;") return true
+            }
+            val ref = (instr as? ReferenceInstruction)?.reference as? MethodReference ?: continue
+            val cls = ref.definingClass
+            if (cls == "Landroid/content/UriMatcher;" ||
+                cls == "Landroid/net/Uri;" ||
+                cls == "Landroid/net/Uri\$Builder;" ||
+                cls == "Landroid/content/ContentUris;"
+            ) {
+                return true
+            }
+            if (wrapperSummaries.isNotEmpty() || uriMatcherWrappers.isNotEmpty()) {
+                val sig = buildMethodSignatureFromRef(ref)
+                if (sig in wrapperSummaries || sig in uriMatcherWrappers) return true
+            }
+        }
+        return false
+    }
+
     private fun scanFieldReadsForValues(
         instructions: List<Instruction>,
         cfgStrings: Array<Map<Int, String>?>,
@@ -478,40 +777,132 @@ class UriPatternExtractor(
         }
     }
 
-    /**
-     * Scan a param-map receiver class for Map.get("key") calls.
-     * These are classes instantiated by a bulk param reader method — the Map
-     * passed to their constructor holds collected URI query parameters.
-     */
-    private fun scanForMapGetKeys(classDef: DexBackedClassDef) {
+    private fun scanForMapGetKeys(
+        classDef: DexBackedClassDef,
+        methodContexts: Map<String, MethodContext>
+    ) {
         val keys = mutableSetOf<String>()
         val detectedParamValues = mutableMapOf<String, MutableSet<String>>()
         val detectedParamTypes = mutableMapOf<String, String>()
-        for (method in classDef.methods) {
-            val impl = method.implementation ?: continue
-            val instructions = impl.instructions.toList()
-            if (instructions.isEmpty()) continue
 
-            val cfg = MethodCFG(instructions, impl.tryBlocks)
-            val cfgStrings = cfg.computeStringRegisters()
+        val methodsByKey = classDef.methods.associateBy { MethodContext.keyFor(it) }
+        val pendingMethods = ArrayDeque<String>()
+        val methodParamIndices = mutableMapOf<String, MutableSet<Int>>()
+        for ((mKey, pIndices) in paramMapReceiverMethods[classDef.type].orEmpty()) {
+            methodParamIndices.getOrPut(mKey) { mutableSetOf() }.addAll(pIndices)
+            pendingMethods.add(mKey)
+        }
+        val trackedFields = paramMapReceiverFields.getOrPut(classDef.type) { mutableSetOf() }
 
-            // Track field stores: param key → field reference string
+        fun scanMethodForTrackedMaps(
+            method: DexBackedMethod,
+            seedParamIndices: Set<Int>,
+            allowedFields: Set<String>
+        ) {
+            val impl = method.implementation ?: return
+            val ctx = methodContexts[MethodContext.keyFor(method)]
+            val instructions = ctx?.instructions ?: impl.instructions.toList()
+            if (instructions.isEmpty()) return
+
+            val isStatic = (method.accessFlags and AccessFlags.STATIC.value) != 0
+            val paramRegToIndex = buildParamRegisterMap(isStatic, method.parameterTypes.toList(), impl.registerCount)
+            val seededParamRegs = paramRegToIndex.entries
+                .filter { (_, pIdx) -> pIdx in seedParamIndices }
+                .map { it.key }
+                .toSet()
+
+            val cfg = ctx?.cfg ?: MethodCFG(instructions, impl.tryBlocks)
+            val cfgStrings = ctx?.cfgStrings ?: cfg.computeStringRegisters()
+            val cfgInts by lazy(LazyThreadSafetyMode.NONE) { ctx?.cfgInts ?: cfg.computeIntRegisters() }
+
+            val paramMapIds = mutableSetOf<Int>()
+            for (r in seededParamRegs) paramMapIds.add(-(r + 1))
+
+            val regObjectsAt = cfg.computeObjectIds(
+                initialSeedRegs = seededParamRegs,
+                allocateUnknownCallResults = true,
+                resolveCallResult = { _, prev, prevRef, pre ->
+                    if (isMapWrapperPassThrough(prevRef)) {
+                        val isStaticCall = prev.opcode == Opcode.INVOKE_STATIC ||
+                            prev.opcode == Opcode.INVOKE_STATIC_RANGE
+                        DexUtils.getArgReg(prev, if (isStaticCall) 0 else 1)?.let { pre[it] }
+                    } else null
+                },
+                resolveFieldLoad = { idx, fieldRef ->
+                    val fieldKey = "${fieldRef.definingClass}->${fieldRef.name}:${fieldRef.type}"
+                    if (fieldKey in allowedFields) {
+                        paramMapIds.add(idx)
+                        setOf(idx)
+                    } else null
+                }
+            )
+
+            // Propagate param-map membership across Map.<init>(Map) / Map.putAll(Map)
+            val mapCopyEdges = mutableMapOf<Int, MutableSet<Int>>()
+            for ((i, instr) in instructions.withIndex()) {
+                val pre = regObjectsAt[i] ?: continue
+                val ref = (instr as? ReferenceInstruction)?.reference as? MethodReference ?: continue
+                if (isMapClass(ref.definingClass) &&
+                    (ref.name == "<init>" || ref.name == "putAll") &&
+                    ref.parameterTypes.size == 1 &&
+                    isMapClass(ref.parameterTypes[0].toString())
+                ) {
+                    val dstIds = DexUtils.getArgReg(instr, 0)?.let { pre[it] } ?: continue
+                    val srcIds = DexUtils.getArgReg(instr, 1)?.let { pre[it] } ?: continue
+                    for (srcId in srcIds) {
+                        mapCopyEdges.getOrPut(srcId) { mutableSetOf() }.addAll(dstIds)
+                    }
+                }
+            }
+            propagateObjectIds(paramMapIds, mapCopyEdges)
+            if (paramMapIds.isEmpty()) return
+
             val fieldParamMap = mutableMapOf<String, String>()
-
             for ((i, instr) in instructions.withIndex()) {
                 if (instr !is ReferenceInstruction) continue
-                val ref = instr.reference
-                if (ref !is MethodReference) continue
+                val pre = regObjectsAt[i] ?: continue
 
-                // Match Map.get(Object) → Object
+                // Record field stores of tracked query-param Map for other methods on this class
+                if ((instr.opcode == Opcode.IPUT_OBJECT || instr.opcode == Opcode.SPUT_OBJECT) &&
+                    instr is OneRegisterInstruction
+                ) {
+                    val fRef = instr.reference as? FieldReference ?: continue
+                    val valIds = pre[instr.registerA]
+                    if (valIds != null && valIds.any { it in paramMapIds } && fRef.definingClass == classDef.type) {
+                        trackedFields.add("${fRef.definingClass}->${fRef.name}:${fRef.type}")
+                    }
+                    continue
+                }
+
+                val ref = instr.reference as? MethodReference ?: continue
+
+                // Intra-class delegation (e.g., Kotlin default-arg <init> forwarding to primary <init>)
+                if (ref.definingClass == classDef.type && ref.parameterTypes.isNotEmpty()) {
+                    val isStaticCall = instr.opcode == Opcode.INVOKE_STATIC ||
+                        instr.opcode == Opcode.INVOKE_STATIC_RANGE
+                    val calleeKey = "${ref.name}(${ref.parameterTypes.joinToString("")})${ref.returnType}"
+                    for (pIdx in ref.parameterTypes.indices) {
+                        val wordPos = DexUtils.paramIndexToWordPos(ref.parameterTypes, isStaticCall, pIdx)
+                        val argIds = DexUtils.getArgReg(instr, wordPos)?.let { pre[it] } ?: continue
+                        if (argIds.any { it in paramMapIds }) {
+                            val existing = methodParamIndices.getOrPut(calleeKey) { mutableSetOf() }
+                            if (existing.add(pIdx)) {
+                                pendingMethods.add(calleeKey)
+                            }
+                        }
+                    }
+                }
+
                 if (ref.name == "get" &&
                     ref.parameterTypes.size == 1 &&
                     ref.parameterTypes[0].toString() == "Ljava/lang/Object;" &&
-                    ref.returnType == "Ljava/lang/Object;" &&
-                    instr is Instruction35c
+                    ref.returnType == "Ljava/lang/Object;"
                 ) {
+                    val recvIds = DexUtils.getArgReg(instr, 0)?.let { pre[it] } ?: continue
+                    if (recvIds.none { it in paramMapIds }) continue
                     val regStrings = cfgStrings[i] ?: continue
-                    val key = regStrings[instr.registerD]
+                    val keyReg = DexUtils.getArgReg(instr, 1) ?: continue
+                    val key = regStrings[keyReg]
                     if (key != null && key.isNotBlank() && !key.contains("://") && key.length < 50) {
                         keys.add(key)
                         val resultReg = ForwardValueScanner.getMoveResultRegister(instructions, i)
@@ -521,7 +912,7 @@ class UriPatternExtractor(
                             if (scan.values.isNotEmpty()) detectedParamValues.getOrPut(key) { mutableSetOf() }.addAll(scan.values)
                             if (scan.detectedType == "int" && scan.convertedResultReg != null && scan.convertedResultIndex != null) {
                                 val vals = detectedParamValues.getOrPut(key) { mutableSetOf() }
-                                vals.addAll(ForwardValueScanner.scanIntValues(instructions, scan.convertedResultIndex, scan.convertedResultReg, cfg.successors))
+                                vals.addAll(ForwardValueScanner.scanIntValues(instructions, scan.convertedResultIndex, scan.convertedResultReg, cfg.successors, cfgInts))
                                 vals.addAll(ForwardValueScanner.resolveEnumValues(classIndex, instructions, scan.convertedResultIndex, scan.convertedResultReg, cfg.successors))
                             }
                             if (scan.storedToField != null) {
@@ -532,8 +923,40 @@ class UriPatternExtractor(
                 }
             }
 
-            // Field tracking: find iget-object reads of stored fields → forward-scan for values
             scanFieldReadsForValues(instructions, cfgStrings, fieldParamMap, detectedParamValues, detectedParamTypes, cfg.successors)
+        }
+
+        // Pass 1: Trace methods receiving the query-param Map as an argument (plus intra-class delegation)
+        val processedParamSnapshots = mutableMapOf<String, Set<Int>>()
+        while (pendingMethods.isNotEmpty()) {
+            val mKey = pendingMethods.removeFirst()
+            val pIndices = methodParamIndices[mKey]?.toSet() ?: continue
+            if (processedParamSnapshots[mKey] == pIndices) continue
+            processedParamSnapshots[mKey] = pIndices
+            val method = methodsByKey[mKey] ?: continue
+            scanMethodForTrackedMaps(method, pIndices, trackedFields)
+        }
+
+        // Pass 2: Scan methods reading any field where the query-param Map was stored
+        if (trackedFields.isNotEmpty()) {
+            for (method in classDef.methods) {
+                val impl = method.implementation ?: continue
+                val ctx = methodContexts[MethodContext.keyFor(method)]
+                val instructions = ctx?.instructions ?: impl.instructions.toList()
+                var loadsTrackedField = false
+                for (instr in instructions) {
+                    if (instr.opcode != Opcode.IGET_OBJECT && instr.opcode != Opcode.SGET_OBJECT) continue
+                    val fRef = (instr as? ReferenceInstruction)?.reference as? FieldReference ?: continue
+                    if ("${fRef.definingClass}->${fRef.name}:${fRef.type}" in trackedFields) {
+                        loadsTrackedField = true
+                        break
+                    }
+                }
+                if (loadsTrackedField) {
+                    val mKey = MethodContext.keyFor(method)
+                    scanMethodForTrackedMaps(method, methodParamIndices[mKey].orEmpty(), trackedFields)
+                }
+            }
         }
 
         if (keys.isEmpty()) return
@@ -553,8 +976,13 @@ class UriPatternExtractor(
         }
     }
 
-    fun getResults(): List<ContentProviderInfo> {
-        // First, produce ContentProviderInfo entries from bulk param readers
+    data class ExtractionResults(
+        val contentProviderUris: List<ContentProviderInfo>,
+        val deepLinks: List<DeepLinkInfo>
+    )
+
+    fun getResults(): ExtractionResults {
+        // First, produce URI entries from bulk param readers
         for (reader in bulkParamReaders) {
             if (reader.sameMethodParams.isEmpty()) continue
             val uri = reader.reconstructedUri ?: continue
@@ -589,7 +1017,7 @@ class UriPatternExtractor(
             )
         }
 
-        return results.map { info ->
+        val enriched = results.map { info ->
             // Skip bulk-reader results that already have queryParameters set
             if (info.queryParameters.isNotEmpty()) return@map info
 
@@ -617,8 +1045,6 @@ class UriPatternExtractor(
             }
 
             // 2. Class-level params (from helper methods without dispatch context)
-            // For deep link URIs from classes with gated param scoping, use per-URI params
-            // instead of class-level to prevent params from leaking across gated paths.
             val isDeepLink = !info.uriPattern.startsWith("content://") &&
                 info.sourceClass in deepLinkScopedClasses
             if (isDeepLink) {
@@ -646,6 +1072,34 @@ class UriPatternExtractor(
                 info
             }
         }
+
+        val providerUris = mutableListOf<ContentProviderInfo>()
+        val deepLinks = mutableListOf<DeepLinkInfo>()
+        for (item in enriched) {
+            if (item.uriPattern.startsWith("content://")) {
+                providerUris.add(item)
+            } else {
+                val schemeEnd = item.uriPattern.indexOf("://")
+                val scheme = if (schemeEnd > 0) item.uriPattern.substring(0, schemeEnd) else ""
+                val host = if (schemeEnd > 0) {
+                    item.uriPattern.substring(schemeEnd + 3).substringBefore('/').substringBefore('?').ifEmpty { null }
+                } else item.authority
+                deepLinks.add(
+                    DeepLinkInfo(
+                        scheme = scheme,
+                        host = host,
+                        uriPattern = item.uriPattern,
+                        queryParameters = item.queryParameters,
+                        queryParameterValues = item.queryParameterValues,
+                        queryParameterDefaults = item.queryParameterDefaults,
+                        sourceClass = item.sourceClass,
+                        sourceMethod = item.sourceMethod
+                    )
+                )
+            }
+        }
+
+        return ExtractionResults(providerUris, deepLinks)
     }
 
     data class OrphanedParamInfo(
@@ -677,40 +1131,51 @@ class UriPatternExtractor(
 
     fun getValidatedHostsByClass(): Map<String, Set<String>> = validatedHostsByClass
 
-    private fun checkStaticFields(classDef: DexBackedClassDef) {
-        for (field in classDef.staticFields) {
-            if ((field.name.endsWith("URI") || field.name.endsWith("_URI") || field.name == "CONTENT_URI") &&
+    private fun checkStaticFields(
+        classDef: DexBackedClassDef,
+        methodContexts: Map<String, MethodContext>
+    ) {
+        val hasUriField = classDef.staticFields.any { field ->
+            (field.name.endsWith("URI") || field.name.endsWith("_URI") || field.name == "CONTENT_URI") &&
                 field.type == "Landroid/net/Uri;"
-            ) {
-                findUriInClinit(classDef, field.name)
-            }
         }
+        if (!hasUriField) return
+        findUriInClinit(classDef, methodContexts)
     }
 
-    private fun findUriInClinit(classDef: DexBackedClassDef, fieldName: String) {
+    private fun findUriInClinit(
+        classDef: DexBackedClassDef,
+        methodContexts: Map<String, MethodContext>
+    ) {
         val clinit = classDef.methods.find { it.name == "<clinit>" } ?: return
         val impl = clinit.implementation ?: return
-        val instructions = impl.instructions.toList()
+        val ctx = methodContexts[MethodContext.keyFor(clinit)]
+        val instructions = ctx?.instructions ?: impl.instructions.toList()
+        if (instructions.isEmpty()) return
 
-        // Use CFG-based tracking for <clinit> too
-        val cfg = MethodCFG(instructions, impl.tryBlocks)
-        val cfgStrings = cfg.computeStringRegisters()
+        val cfg = ctx?.cfg ?: MethodCFG(instructions, impl.tryBlocks)
+        val cfgStrings = ctx?.cfgStrings ?: cfg.computeStringRegisters()
 
         for ((i, instr) in instructions.withIndex()) {
-            if (instr is ReferenceInstruction) {
-                val ref = instr.reference
-                if (ref is MethodReference &&
-                    ref.definingClass == "Landroid/net/Uri;" &&
-                    ref.name == "parse" &&
-                    instr.opcode in listOf(Opcode.INVOKE_STATIC, Opcode.INVOKE_STATIC_RANGE)
-                ) {
-                    if (instr is Instruction35c) {
-                        val regStrings = cfgStrings[i] ?: continue
-                        val uri = regStrings[instr.registerC]
-                        if (uri != null && uri.contains("://")) {
-                            addResultWithInlineParams(uri, classDef, "<clinit>")
-                        }
-                    }
+            if (instr !is ReferenceInstruction) continue
+            val ref = instr.reference as? MethodReference ?: continue
+            if (ref.definingClass == "Landroid/net/Uri;" && ref.name == "parse" &&
+                instr.opcode in listOf(Opcode.INVOKE_STATIC, Opcode.INVOKE_STATIC_RANGE)
+            ) {
+                val argReg = DexUtils.getArgReg(instr, 0) ?: continue
+                val uri = cfgStrings[i]?.get(argReg)
+                if (uri != null && uri.contains("://")) {
+                    addResultWithInlineParams(uri, classDef, "<clinit>")
+                }
+            } else if (ref.definingClass == "Landroid/net/Uri;" && ref.name == "withAppendedPath" &&
+                instr.opcode in listOf(Opcode.INVOKE_STATIC, Opcode.INVOKE_STATIC_RANGE)
+            ) {
+                val baseReg = DexUtils.getArgReg(instr, 0) ?: continue
+                val segReg = DexUtils.getArgReg(instr, 1) ?: continue
+                val base = DexUtils.resolveUriString(instructions, cfg, cfgStrings, i, baseReg, staticUriFields)
+                val seg = cfgStrings[i]?.get(segReg)
+                if (base != null && seg != null && base.contains("://")) {
+                    addResultWithInlineParams("${base.trimEnd('/')}/${seg.trimStart('/')}", classDef, "<clinit>")
                 }
             }
         }
@@ -720,44 +1185,54 @@ class UriPatternExtractor(
         classDef: DexBackedClassDef,
         method: DexBackedMethod,
         impl: MethodImplementation,
-        instructions: List<Instruction>
+        instructions: List<Instruction>,
+        ctx: MethodContext?
     ) {
-        // Build CFG and compute string register state via forward dataflow.
-        // This properly handles branches: registers overwritten on dead paths
-        // (after return/throw) don't corrupt the state at live instructions.
-        val cfg = MethodCFG(instructions, impl.tryBlocks)
-        val cfgStrings = cfg.computeStringRegisters()
+        val cfg = ctx?.cfg ?: MethodCFG(instructions, impl.tryBlocks)
+        val cfgStrings = ctx?.cfgStrings ?: cfg.computeStringRegisters()
+        val cfgInts by lazy(LazyThreadSafetyMode.NONE) { ctx?.cfgInts ?: cfg.computeIntRegisters() }
 
-        // Detect UriMatcher dispatch: match() → switch/if-eq on match register.
-        // This lets us scope getQueryParameter calls to specific match codes.
-        val matchDispatch = detectMatchDispatch(instructions, cfg)
+        val matchDispatch = DexUtils.detectUriMatcherDispatch(instructions, cfg, cfgInts)
 
-        val regInts = mutableMapOf<Int, Int>()
+        // Local per-method map of paramName -> call indices (prevents cross-method index corruption!)
+        val methodParamCallIndices = mutableMapOf<String, MutableSet<Int>>()
 
-        // Strategy 7: Deep link URI detection from manual getScheme/getHost/getPath validation
-        // Track each component value with its comparison index and matched continuation,
-        // so we can use gated CFG BFS to build only valid scheme→host→path combinations.
+        // Strategy 7: Deep link URI detection from manual getScheme/getHost/getPath/getPathSegments validation
         val deepLinkSchemes = mutableListOf<DeepLinkComponent>()
         val deepLinkHosts = mutableListOf<DeepLinkComponent>()
         val deepLinkPaths = mutableListOf<DeepLinkComponent>()
 
         for ((i, instr) in instructions.withIndex()) {
-            trackIntRegisters(instr, regInts)
-
             if (instr !is ReferenceInstruction) continue
-            val ref = instr.reference
-            if (ref !is MethodReference) continue
+            val ref = instr.reference as? MethodReference ?: continue
 
-            // Use CFG-computed string state at this instruction index
             val regStrings = cfgStrings[i] ?: emptyMap()
 
             when {
-                isUriMatcherAddUri(ref) -> handleAddUri(regStrings, regInts, instr, classDef, method)
+                isUriMatcherAddUri(ref) -> handleAddUri(
+                    instructions, i, cfg, cfgStrings, cfgInts[i] ?: emptyMap(), instr, classDef, method
+                )
                 isUriParse(ref) -> handleUriParse(regStrings, instr, classDef, method)
-                isContentUrisWithAppendedId(ref) -> handleContentUris(regStrings, instr, classDef, method)
-                isGetQueryParameter(ref) -> handleGetQueryParameter(ref, regStrings, instr, instructions, i, classDef, cfgStrings, matchDispatch, cfg.successors)
-                isGetBooleanQueryParameter(ref) -> handleGetBooleanQueryParameter(regStrings, regInts, instr, i, classDef, matchDispatch)
-                else -> handleWrapperCallSite(ref, regStrings, regInts, instr, i, classDef, matchDispatch)
+                isUriWithAppendedPath(ref) -> handleUriWithAppendedPath(instructions, i, regStrings, cfg, cfgStrings, instr, classDef, method)
+                isContentUrisWithAppendedId(ref) -> handleContentUris(instructions, i, cfg, cfgStrings, instr, classDef, method)
+                isGetQueryParameter(ref) -> handleGetQueryParameter(
+                    ref, regStrings, instr, instructions, i, classDef, cfgStrings,
+                    matchDispatch, cfg.successors, methodParamCallIndices
+                )
+                isGetBooleanQueryParameter(ref) -> handleGetBooleanQueryParameter(
+                    regStrings, cfgInts[i] ?: emptyMap(), instr, i, classDef, matchDispatch, methodParamCallIndices
+                )
+                else -> {
+                    val hasWrapper = uriMatcherWrappers.isNotEmpty() || wrapperSummaries.isNotEmpty()
+                    if (hasWrapper) {
+                        val regIntsAt = cfgInts[i] ?: emptyMap()
+                        if (!handleUriMatcherWrapperCallSite(ref, instructions, i, cfg, cfgStrings, regIntsAt, instr, classDef, method)) {
+                            handleWrapperCallSite(
+                                ref, regStrings, regIntsAt, instr, i, classDef, matchDispatch, methodParamCallIndices
+                            )
+                        }
+                    }
+                }
             }
 
             // Detect Uri.getPath/getHost/getScheme → equals comparisons for deep link URIs
@@ -778,16 +1253,23 @@ class UriPatternExtractor(
                 }
             }
 
-            // Inter-procedural: track classes instantiated under specific match codes.
-            // When a dispatch method does `new Foo(uri, ...)` under match code X,
-            // Foo's class-level params should be associated with match code X.
+            // Detect Uri.getPathSegments() → list.get(0).equals("segment")
+            if (ref.definingClass == "Landroid/net/Uri;" &&
+                ref.name == "getPathSegments" && ref.parameterTypes.isEmpty()
+            ) {
+                val listReg = ForwardValueScanner.getMoveResultRegister(instructions, i)
+                if (listReg != null) {
+                    collectPathSegmentComponents(instructions, i + 2, listReg, cfgStrings, cfgInts, cfg.successors, deepLinkPaths)
+                }
+            }
+
+            // Inter-procedural: track classes instantiated under specific match codes
             if (matchDispatch != null && ref.name == "<init>" &&
                 instr.opcode in listOf(Opcode.INVOKE_DIRECT, Opcode.INVOKE_DIRECT_RANGE)
             ) {
                 val targetClass = ref.definingClass
-                // Only track non-framework classes that take a Uri parameter
                 if (ref.parameterTypes.any { it.toString() == "Landroid/net/Uri;" }) {
-                    val matchCodes = findMatchCodesForInstruction(i, matchDispatch)
+                    val matchCodes = matchDispatch.matchCodesAt(i)
                     if (matchCodes.isNotEmpty()) {
                         for (code in matchCodes) {
                             classesForMatchCode.getOrPut("${classDef.type}:$code") { mutableSetOf() }.add(targetClass)
@@ -800,26 +1282,39 @@ class UriPatternExtractor(
         }
 
         // Strategy 8: Uri.Builder chain detection
-        detectUriBuilderChains(instructions, cfgStrings, classDef, method)
+        detectUriBuilderChains(instructions, cfg.successors, cfgStrings, classDef, method)
 
         // Construct deep link URIs from detected scheme/host/path validation.
-        // Use gated CFG BFS to pair components: at each deep link comparison's
-        // conditional branch, only follow the "matched" successor. This prevents
-        // leaking through unmatched branches into unrelated if-blocks.
+        // For scheme→host and host→path pairing, block entering any competing scheme/host's
+        // matchedContinuation (false-branch bypass) so sibling `else if` branches at the same
+        // level stay reachable without leaking across mutually-exclusive scheme/host checks.
         if (deepLinkHosts.isNotEmpty() && deepLinkPaths.isNotEmpty()) {
-            // Build gating map: IF instruction index → matched successor only
-            val allComponents = deepLinkSchemes + deepLinkHosts + deepLinkPaths
-            val gatingMap = mutableMapOf<Int, Int>()
-            for (comp in allComponents) {
-                if (comp.ifIndex >= 0) {
-                    gatingMap[comp.ifIndex] = comp.matchedContinuation
-                }
+            val allGatingMap = mutableMapOf<Int, Int>()
+            for (comp in deepLinkSchemes) {
+                if (comp.ifIndex >= 0) allGatingMap[comp.ifIndex] = comp.matchedContinuation
+            }
+            for (comp in deepLinkHosts) {
+                if (comp.ifIndex >= 0) allGatingMap[comp.ifIndex] = comp.matchedContinuation
+            }
+            for (comp in deepLinkPaths) {
+                if (comp.ifIndex >= 0) allGatingMap[comp.ifIndex] = comp.matchedContinuation
             }
 
             for (scheme in deepLinkSchemes.ifEmpty { listOf(DeepLinkComponent("https", -1, -1, -1)) }) {
+                val otherSchemeBlocked = mutableMapOf<Int, Int>()
+                for (other in deepLinkSchemes) {
+                    if (other !== scheme && other.ifIndex >= 0 && other.matchedContinuation >= 0) {
+                        otherSchemeBlocked[other.ifIndex] = other.matchedContinuation
+                    }
+                }
                 val associatedHosts = if (scheme.matchedContinuation >= 0) {
                     deepLinkHosts.filter { host ->
-                        gatedBfsReachable(scheme.matchedContinuation, host.comparisonIndex, cfg.successors, gatingMap)
+                        bfsAvoidingBranches(
+                            scheme.matchedContinuation,
+                            host.comparisonIndex,
+                            cfg.successors,
+                            otherSchemeBlocked
+                        )
                     }.ifEmpty { deepLinkHosts }
                 } else {
                     deepLinkHosts
@@ -828,9 +1323,20 @@ class UriPatternExtractor(
                 for (host in associatedHosts) {
                     if (!host.value.contains('.') && (scheme.value == "http" || scheme.value == "https")) continue
 
+                    val otherSchemeAndHostBlocked = HashMap(otherSchemeBlocked)
+                    for (other in deepLinkHosts) {
+                        if (other !== host && other.ifIndex >= 0 && other.matchedContinuation >= 0) {
+                            otherSchemeAndHostBlocked[other.ifIndex] = other.matchedContinuation
+                        }
+                    }
                     val associatedPaths = if (host.matchedContinuation >= 0) {
                         deepLinkPaths.filter { path ->
-                            gatedBfsReachable(host.matchedContinuation, path.comparisonIndex, cfg.successors, gatingMap)
+                            bfsAvoidingBranches(
+                                host.matchedContinuation,
+                                path.comparisonIndex,
+                                cfg.successors,
+                                otherSchemeAndHostBlocked
+                            )
                         }.ifEmpty { deepLinkPaths }
                     } else {
                         deepLinkPaths
@@ -843,11 +1349,8 @@ class UriPatternExtractor(
                 }
             }
 
-            // Scope class-level params to specific deep link URIs via gated BFS reachability.
-            // For each deep link path's matchedContinuation, check which getQueryParameter call
-            // indices are gated-reachable. Only associate params with URIs whose path gate reaches them.
-            val classCallIndices = queryParamCallIndicesByClass[classDef.type]
-            if (classCallIndices != null) {
+            // Scope this method's getQueryParameter calls to specific deep link URIs via gated BFS
+            if (methodParamCallIndices.isNotEmpty()) {
                 deepLinkScopedClasses.add(classDef.type)
                 for (path in deepLinkPaths) {
                     if (path.matchedContinuation < 0) continue
@@ -857,9 +1360,9 @@ class UriPatternExtractor(
                             it.uriPattern.endsWith(path.value)
                     }
                     if (matchingUris.isEmpty()) continue
-                    for ((paramName, callIndices) in classCallIndices) {
+                    for ((paramName, callIndices) in methodParamCallIndices) {
                         for (callIdx in callIndices) {
-                            if (gatedBfsReachable(path.matchedContinuation, callIdx, cfg.successors, gatingMap)) {
+                            if (gatedBfsReachable(path.matchedContinuation, callIdx, cfg.successors, allGatingMap)) {
                                 for (uri in matchingUris) {
                                     queryParamsByDeepLinkUri.getOrPut(uri.uriPattern) { mutableSetOf() }.add(paramName)
                                     queryParamValuesByClass[classDef.type]?.get(paramName)?.let { vals ->
@@ -882,10 +1385,31 @@ class UriPatternExtractor(
     }
 
     /**
-     * Gated BFS: check if [target] is reachable from [source] via CFG, but at gated IF
-     * instructions (deep link comparisons), only follow the matched continuation successor.
-     * This prevents the BFS from leaking through unmatched branches into unrelated if-blocks.
+     * BFS from [source] to [target] that refuses to enter the matched (true) branch of any
+     * competing condition in [blockedTrueBranches] (`ifIndex -> matchedContinuation`).
      */
+    private fun bfsAvoidingBranches(
+        source: Int,
+        target: Int,
+        successors: Array<IntArray>,
+        blockedTrueBranches: Map<Int, Int>
+    ): Boolean {
+        if (source == target) return true
+        val visited = mutableSetOf(source)
+        val queue = ArrayDeque<Int>()
+        queue.add(source)
+        while (queue.isNotEmpty()) {
+            val current = queue.removeFirst()
+            val blockedNext = blockedTrueBranches[current]
+            for (next in successors[current]) {
+                if (next == blockedNext) continue
+                if (next == target) return true
+                if (visited.add(next)) queue.add(next)
+            }
+        }
+        return false
+    }
+
     private fun gatedBfsReachable(
         source: Int, target: Int,
         successors: Array<IntArray>,
@@ -899,7 +1423,6 @@ class UriPatternExtractor(
             val current = queue.removeFirst()
             val gatedSuccessor = gatingMap[current]
             if (gatedSuccessor != null) {
-                // At a gated IF, only follow the matched continuation
                 if (gatedSuccessor == target) return true
                 if (visited.add(gatedSuccessor)) queue.add(gatedSuccessor)
             } else {
@@ -915,130 +1438,241 @@ class UriPatternExtractor(
     // --- Strategy 8: Uri.Builder chain detection ---
 
     private data class UriBuilderState(
-        var scheme: String? = null,
-        var authority: String? = null,
-        val pathSegments: MutableList<String> = mutableListOf(),
-        val queryParams: MutableList<Pair<String, String>> = mutableListOf()
+        val scheme: String? = null,
+        val authority: String? = null,
+        val pathSegments: List<String> = emptyList(),
+        val appliedPathSites: Set<Int> = emptySet(),
+        val pathConflicted: Boolean = false,
+        val queryParams: Set<Pair<String, String>> = emptySet()
     )
 
-    /**
-     * Detect Uri.Builder chains: new-instance Uri$Builder → scheme() → authority() →
-     * appendPath() → build(). Track the builder register through move-result-object
-     * aliasing (builder methods return `this`). On build(), reconstruct the URI.
-     */
     private fun detectUriBuilderChains(
         instructions: List<Instruction>,
+        successors: Array<IntArray>,
         cfgStrings: Array<Map<Int, String>?>,
         classDef: DexBackedClassDef,
         method: DexBackedMethod
     ) {
-        // Track which registers hold a Uri.Builder instance → builder state
-        val builderRegs = mutableMapOf<Int, UriBuilderState>()
+        // Fast pre-check: only run CFG builder analysis when Uri$Builder is referenced
+        var hasBuilder = false
+        for (instr in instructions) {
+            val ref = (instr as? ReferenceInstruction)?.reference
+            if (ref is MethodReference && ref.definingClass == "Landroid/net/Uri\$Builder;") {
+                hasBuilder = true
+                break
+            }
+        }
+        if (!hasBuilder) return
 
-        for ((i, instr) in instructions.withIndex()) {
-            // Detect: new-instance vX, Landroid/net/Uri$Builder;
-            if (instr.opcode == Opcode.NEW_INSTANCE && instr is ReferenceInstruction && instr is OneRegisterInstruction) {
-                val ref = instr.reference
-                if (ref.toString() == "Landroid/net/Uri\$Builder;") {
-                    builderRegs[instr.registerA] = UriBuilderState()
-                    continue
+        fun joinState(a: UriBuilderState, b: UriBuilderState): UriBuilderState {
+            if (a == b) return a
+            val mergedParams = a.queryParams + b.queryParams
+            val unionSites = a.appliedPathSites + b.appliedPathSites
+            val mergedPaths: List<String>
+            val mergedConflicted: Boolean
+            when {
+                a.pathConflicted -> {
+                    mergedPaths = a.pathSegments
+                    mergedConflicted = true
+                }
+                b.pathConflicted -> {
+                    mergedPaths = b.pathSegments
+                    mergedConflicted = true
+                }
+                a.pathSegments == b.pathSegments -> {
+                    mergedPaths = a.pathSegments
+                    mergedConflicted = false
+                }
+                b.appliedPathSites.size > a.appliedPathSites.size && b.appliedPathSites.containsAll(a.appliedPathSites) -> {
+                    mergedPaths = b.pathSegments
+                    mergedConflicted = false
+                }
+                a.appliedPathSites.size > b.appliedPathSites.size && a.appliedPathSites.containsAll(b.appliedPathSites) -> {
+                    mergedPaths = a.pathSegments
+                    mergedConflicted = false
+                }
+                else -> {
+                    val prefix = mutableListOf<String>()
+                    val minLen = minOf(a.pathSegments.size, b.pathSegments.size)
+                    for (idx in 0 until minLen) {
+                        if (a.pathSegments[idx] == b.pathSegments[idx]) prefix.add(a.pathSegments[idx])
+                        else break
+                    }
+                    mergedPaths = prefix
+                    mergedConflicted = true
+                }
+            }
+            return UriBuilderState(
+                scheme = a.scheme ?: b.scheme,
+                authority = a.authority ?: b.authority,
+                pathSegments = mergedPaths,
+                appliedPathSites = unionSites,
+                pathConflicted = mergedConflicted,
+                queryParams = mergedParams
+            )
+        }
+
+        val n = instructions.size
+        val stateAt = arrayOfNulls<MutableMap<Int, MutableMap<Int, UriBuilderState>>>(n)
+        stateAt[0] = mutableMapOf()
+        val worklist = ArrayDeque<Int>(n)
+        worklist.add(0)
+        val inWorklist = BooleanArray(n)
+        inWorklist[0] = true
+
+        while (worklist.isNotEmpty()) {
+            val i = worklist.removeFirst()
+            inWorklist[i] = false
+            val pre = stateAt[i] ?: continue
+            val instr = instructions[i]
+            val op = instr.opcode
+            val post = mutableMapOf<Int, MutableMap<Int, UriBuilderState>>()
+            for ((r, map) in pre) post[r] = map.toMutableMap()
+
+            fun updateAllocIds(ids: Set<Int>, transform: (UriBuilderState) -> UriBuilderState) {
+                for ((_, regMap) in post) {
+                    for (id in ids) {
+                        val cur = regMap[id] ?: continue
+                        regMap[id] = transform(cur)
+                    }
                 }
             }
 
-            // Track move-result-object: builder methods return the builder itself
-            if (instr.opcode == Opcode.MOVE_RESULT_OBJECT && instr is OneRegisterInstruction) {
-                // Check if previous instruction was a builder method call
-                if (i > 0) {
-                    val prev = instructions[i - 1]
-                    if (prev is ReferenceInstruction) {
-                        val prevRef = prev.reference
-                        if (prevRef is MethodReference && prevRef.definingClass == "Landroid/net/Uri\$Builder;") {
-                            // Find which builder state this was called on
-                            val calledOn = if (prev is Instruction35c) prev.registerC else null
-                            if (calledOn != null && calledOn in builderRegs) {
-                                val state = builderRegs[calledOn]!!
-                                val destReg = instr.registerA
-                                if (destReg != calledOn) {
-                                    builderRegs[destReg] = state
+            when {
+                DexUtils.isMoveObject(op) && instr is TwoRegisterInstruction -> {
+                    val src = pre[instr.registerB]
+                    if (!src.isNullOrEmpty()) post[instr.registerA] = src.toMutableMap()
+                    else post.remove(instr.registerA)
+                }
+                op == Opcode.NEW_INSTANCE && instr is ReferenceInstruction && instr is OneRegisterInstruction -> {
+                    if (instr.reference.toString() == "Landroid/net/Uri\$Builder;") {
+                        post[instr.registerA] = mutableMapOf(i to UriBuilderState())
+                    } else {
+                        post.remove(instr.registerA)
+                    }
+                }
+                op == Opcode.MOVE_RESULT_OBJECT && instr is OneRegisterInstruction -> {
+                    var propagated: Map<Int, UriBuilderState>? = null
+                    if (i > 0) {
+                        val prev = instructions[i - 1]
+                        val prevRef = (prev as? ReferenceInstruction)?.reference as? MethodReference
+                        if (prevRef != null && prevRef.definingClass == "Landroid/net/Uri\$Builder;" &&
+                            prevRef.returnType == "Landroid/net/Uri\$Builder;"
+                        ) {
+                            val calledOn = DexUtils.getArgReg(prev, 0)
+                            propagated = calledOn?.let { pre[it] }
+                        }
+                    }
+                    if (!propagated.isNullOrEmpty()) post[instr.registerA] = propagated.toMutableMap()
+                    else post.remove(instr.registerA)
+                }
+                instr is ReferenceInstruction && instr.reference is MethodReference -> {
+                    val ref = instr.reference as MethodReference
+                    if (ref.definingClass == "Landroid/net/Uri\$Builder;") {
+                        val receiverReg = DexUtils.getArgReg(instr, 0)
+                        val targetIds = receiverReg?.let { pre[it]?.keys }
+                        val regStrings = cfgStrings[i] ?: emptyMap()
+                        if (!targetIds.isNullOrEmpty()) {
+                            when (ref.name) {
+                                "scheme" -> DexUtils.getArgReg(instr, 1)?.let { regStrings[it] }?.let { v ->
+                                    updateAllocIds(targetIds) { it.copy(scheme = v) }
+                                }
+                                "authority" -> DexUtils.getArgReg(instr, 1)?.let { regStrings[it] }?.let { v ->
+                                    updateAllocIds(targetIds) { it.copy(authority = v) }
+                                }
+                                "appendPath", "appendEncodedPath" -> DexUtils.getArgReg(instr, 1)?.let { regStrings[it] }?.let { v ->
+                                    updateAllocIds(targetIds) { st ->
+                                        if (st.pathConflicted || i in st.appliedPathSites) st
+                                        else st.copy(pathSegments = st.pathSegments + v, appliedPathSites = st.appliedPathSites + i)
+                                    }
+                                }
+                                "path", "encodedPath" -> DexUtils.getArgReg(instr, 1)?.let { regStrings[it] }?.let { v ->
+                                    updateAllocIds(targetIds) { st ->
+                                        if (st.pathConflicted || i in st.appliedPathSites) st
+                                        else st.copy(pathSegments = listOf(v.removePrefix("/")), appliedPathSites = st.appliedPathSites + i)
+                                    }
+                                }
+                                "appendQueryParameter" -> {
+                                    val key = DexUtils.getArgReg(instr, 1)?.let { regStrings[it] }
+                                    val value = DexUtils.getArgReg(instr, 2)?.let { regStrings[it] }
+                                    if (key != null) {
+                                        updateAllocIds(targetIds) { st ->
+                                            st.copy(queryParams = st.queryParams + (key to (value ?: "")))
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
                 }
-                continue
+                DexUtils.writesNewValue(op) && instr is OneRegisterInstruction -> {
+                    post.remove(instr.registerA)
+                    if (op.setsWideRegister()) post.remove(instr.registerA + 1)
+                }
             }
 
-            // Handle builder method calls
-            if (instr !is ReferenceInstruction) continue
-            val ref = instr.reference
-            if (ref !is MethodReference) continue
-            if (ref.definingClass != "Landroid/net/Uri\$Builder;") continue
-
-            val i35c = instr as? Instruction35c ?: continue
-            val receiverReg = i35c.registerC
-            val state = builderRegs[receiverReg] ?: continue
-            val regStrings = cfgStrings[i] ?: emptyMap()
-
-            when (ref.name) {
-                "scheme" -> {
-                    val value = regStrings[i35c.registerD]
-                    if (value != null) state.scheme = value
-                }
-                "authority" -> {
-                    val value = regStrings[i35c.registerD]
-                    if (value != null) state.authority = value
-                }
-                "appendPath" -> {
-                    val value = regStrings[i35c.registerD]
-                    if (value != null) state.pathSegments.add(value)
-                }
-                "path" -> {
-                    val value = regStrings[i35c.registerD]
-                    if (value != null) {
-                        state.pathSegments.clear()
-                        state.pathSegments.add(value.removePrefix("/"))
+            for (s in successors[i]) {
+                val target = stateAt[s]
+                if (target == null) {
+                    val copy = mutableMapOf<Int, MutableMap<Int, UriBuilderState>>()
+                    for ((r, map) in post) if (map.isNotEmpty()) copy[r] = map.toMutableMap()
+                    stateAt[s] = copy
+                    if (!inWorklist[s]) {
+                        worklist.add(s)
+                        inWorklist[s] = true
                     }
-                }
-                "appendQueryParameter" -> {
-                    val key = regStrings[i35c.registerD]
-                    val value = regStrings[i35c.registerE]
-                    if (key != null && value != null) {
-                        state.queryParams.add(key to value)
-                    } else if (key != null) {
-                        state.queryParams.add(key to "")
-                    }
-                }
-                "build" -> {
-                    // Reconstruct URI from accumulated state
-                    val scheme = state.scheme ?: continue
-                    val authority = state.authority ?: continue
-                    val path = if (state.pathSegments.isNotEmpty()) {
-                        "/" + state.pathSegments.joinToString("/")
-                    } else ""
-                    val queryString = if (state.queryParams.isNotEmpty()) {
-                        "?" + state.queryParams.joinToString("&") { (k, v) ->
-                            if (v.isNotEmpty()) "$k=$v" else k
+                } else {
+                    var changed = false
+                    for ((r, map) in post) {
+                        if (map.isEmpty()) continue
+                        val existing = target.getOrPut(r) { mutableMapOf() }
+                        for ((id, st) in map) {
+                            val prevSt = existing[id]
+                            if (prevSt == null) {
+                                existing[id] = st
+                                changed = true
+                            } else {
+                                val joined = joinState(prevSt, st)
+                                if (joined != prevSt) {
+                                    existing[id] = joined
+                                    changed = true
+                                }
+                            }
                         }
-                    } else ""
-                    val uri = "$scheme://$authority$path$queryString"
-                    DexDebugLog.log("[UriBuilder] Detected builder URI: $uri in ${classDef.type}::${method.name}")
-                    if (state.queryParams.isNotEmpty()) {
-                        addResultWithInlineParams(uri, classDef, method.name)
-                    } else {
-                        addResult(uri, null, classDef, method.name)
+                    }
+                    if (changed && !inWorklist[s]) {
+                        worklist.add(s)
+                        inWorklist[s] = true
                     }
                 }
             }
         }
-    }
 
-    /**
-     * Track const/4, const/16, const, const/high16 into the register→int map.
-     */
-    private fun trackIntRegisters(instr: Instruction, regInts: MutableMap<Int, Int>) {
-        if (instr is NarrowLiteralInstruction && instr is OneRegisterInstruction) {
-            if (instr.opcode in listOf(Opcode.CONST_4, Opcode.CONST_16, Opcode.CONST, Opcode.CONST_HIGH16)) {
-                regInts[instr.registerA] = instr.narrowLiteral
+        // Emit at Uri.Builder.build() call sites from converged CFG states
+        for ((i, instr) in instructions.withIndex()) {
+            if (instr !is ReferenceInstruction) continue
+            val ref = instr.reference as? MethodReference ?: continue
+            if (ref.definingClass != "Landroid/net/Uri\$Builder;" || ref.name != "build") continue
+            val receiverReg = DexUtils.getArgReg(instr, 0) ?: continue
+            val states = stateAt[i]?.get(receiverReg)?.values ?: continue
+            for (state in states) {
+                val scheme = state.scheme ?: continue
+                val authority = state.authority ?: continue
+                val path = if (state.pathSegments.isNotEmpty()) {
+                    "/" + state.pathSegments.joinToString("/")
+                } else ""
+                val queryString = if (state.queryParams.isNotEmpty()) {
+                    "?" + state.queryParams.joinToString("&") { (k, v) ->
+                        if (v.isNotEmpty()) "$k=$v" else k
+                    }
+                } else ""
+                val uri = "$scheme://$authority$path$queryString"
+                DexDebugLog.log("[UriBuilder] Detected builder URI: $uri in ${classDef.type}::${method.name}")
+                if (state.queryParams.isNotEmpty()) {
+                    addResultWithInlineParams(uri, classDef, method.name)
+                } else {
+                    addResult(uri, null, classDef, method.name)
+                }
             }
         }
     }
@@ -1047,10 +1681,6 @@ class UriPatternExtractor(
 
     private val DEEP_LINK_COMPONENT_METHODS = setOf("getPath", "getHost", "getScheme")
 
-    /**
-     * A deep link component comparison (scheme, host, or path) with its bytecode location
-     * and the matched continuation — the first instruction in the "comparison succeeded" block.
-     */
     private data class DeepLinkComponent(
         val value: String,
         val comparisonIndex: Int,
@@ -1058,10 +1688,80 @@ class UriPatternExtractor(
         val matchedContinuation: Int
     )
 
+    private data class RegState(val index: Int, val reg: Int)
+
+    private fun collectPathSegmentComponents(
+        instructions: List<Instruction>,
+        startIndex: Int,
+        listReg: Int,
+        cfgStrings: Array<Map<Int, String>?>,
+        cfgInts: Array<Map<Int, Int>?>,
+        successors: Array<IntArray>,
+        outPaths: MutableList<DeepLinkComponent>
+    ) {
+        val visited = mutableSetOf<RegState>()
+        val queue = ArrayDeque<RegState>()
+        if (startIndex in instructions.indices) {
+            val init = RegState(startIndex, listReg)
+            visited.add(init)
+            queue.add(init)
+        }
+        while (queue.isNotEmpty()) {
+            val (i, curListReg) = queue.removeFirst()
+            val instr = instructions[i]
+            if (DexUtils.isMoveObject(instr.opcode) && instr is TwoRegisterInstruction) {
+                when {
+                    instr.registerB == curListReg -> {
+                        for (s in successors[i]) {
+                            val st = RegState(s, instr.registerA)
+                            if (visited.add(st)) queue.add(st)
+                            if (instr.registerA != curListReg) {
+                                val orig = RegState(s, curListReg)
+                                if (visited.add(orig)) queue.add(orig)
+                            }
+                        }
+                    }
+                    instr.registerA == curListReg -> Unit
+                    else -> for (s in successors[i]) {
+                        val st = RegState(s, curListReg)
+                        if (visited.add(st)) queue.add(st)
+                    }
+                }
+                continue
+            }
+            if (DexUtils.overwritesRegister(instr, curListReg)) continue
+            if (instr is ReferenceInstruction) {
+                val ref = instr.reference as? MethodReference
+                if (ref != null && ref.definingClass == "Ljava/util/List;" && ref.name == "get" && ref.parameterTypes.size == 1) {
+                    val recv = DexUtils.getArgReg(instr, 0)
+                    val idxReg = DexUtils.getArgReg(instr, 1)
+                    if (recv == curListReg && idxReg != null) {
+                        val segIndex = cfgInts[i]?.get(idxReg)
+                        if (segIndex == 0) {
+                            val segReg = ForwardValueScanner.getMoveResultRegister(instructions, i)
+                            if (segReg != null) {
+                                val comps = collectDeepLinkComponents(instructions, i + 2, segReg, cfgStrings, successors)
+                                for (c in comps) {
+                                    if (c.value.isNotEmpty() && !c.value.contains(' ')) {
+                                        val normalized = "/" + c.value.trimStart('/')
+                                        outPaths.add(c.copy(value = normalized))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for (s in successors[i]) {
+                val st = RegState(s, curListReg)
+                if (visited.add(st)) queue.add(st)
+            }
+        }
+    }
+
     /**
-     * Forward-scan via CFG BFS for string comparisons (equals/areEqual) on a URI component
-     * result register. For each comparison found, also locates the subsequent IF_EQZ/IF_NEZ
-     * and determines the matched continuation — the branch taken when the comparison succeeds.
+     * Forward-scan via per-path RegState CFG BFS for string comparisons (equals/areEqual)
+     * on a URI component result register.
      */
     private fun collectDeepLinkComponents(
         instructions: List<Instruction>,
@@ -1071,86 +1771,97 @@ class UriPatternExtractor(
         successors: Array<IntArray>
     ): List<DeepLinkComponent> {
         val components = mutableListOf<DeepLinkComponent>()
-        val visited = mutableSetOf<Int>()
-        val queue = ArrayDeque<Int>()
-        if (startIndex < instructions.size) {
-            visited.add(startIndex)
-            queue.add(startIndex)
+        val seenComparisons = mutableSetOf<Int>()
+        val visited = mutableSetOf<RegState>()
+        val queue = ArrayDeque<RegState>()
+        if (startIndex in instructions.indices) {
+            val initial = RegState(startIndex, componentReg)
+            visited.add(initial)
+            queue.add(initial)
         }
-        var reg = componentReg
 
         while (queue.isNotEmpty()) {
-            val i = queue.removeFirst()
+            val (i, reg) = queue.removeFirst()
             val instr = instructions[i]
 
-            // Track move-object register renames
-            if (instr.opcode == Opcode.MOVE_OBJECT || instr.opcode == Opcode.MOVE_OBJECT_16 ||
-                instr.opcode == Opcode.MOVE_OBJECT_FROM16
-            ) {
-                val twoReg = instr as? TwoRegisterInstruction
-                if (twoReg != null && twoReg.registerB == reg) {
-                    reg = twoReg.registerA
+            if (DexUtils.isMoveObject(instr.opcode) && instr is TwoRegisterInstruction) {
+                when {
+                    instr.registerB == reg -> {
+                        for (s in successors[i]) {
+                            val st = RegState(s, instr.registerA)
+                            if (visited.add(st)) queue.add(st)
+                            if (instr.registerA != reg) {
+                                val stOrig = RegState(s, reg)
+                                if (visited.add(stOrig)) queue.add(stOrig)
+                            }
+                        }
+                    }
+                    instr.registerA == reg -> Unit // overwritten
+                    else -> {
+                        for (s in successors[i]) {
+                            val st = RegState(s, reg)
+                            if (visited.add(st)) queue.add(st)
+                        }
+                    }
                 }
+                continue
             }
 
-            // Stop following this path if register is overwritten by non-comparison
-            if (instr is OneRegisterInstruction && instr.registerA == reg &&
-                instr.opcode != Opcode.MOVE_OBJECT && instr.opcode != Opcode.MOVE_OBJECT_16 &&
-                instr.opcode != Opcode.MOVE_OBJECT_FROM16
-            ) {
-                if (instr !is ReferenceInstruction) continue
+            if (instr.opcode == Opcode.CHECK_CAST) {
+                for (s in successors[i]) {
+                    val st = RegState(s, reg)
+                    if (visited.add(st)) queue.add(st)
+                }
+                continue
             }
 
-            if (instr is ReferenceInstruction && instr is Instruction35c) {
-                val ref = instr.reference
-                if (ref is MethodReference) {
-                    val regStrings = cfgStrings[i] ?: emptyMap()
+            if (DexUtils.overwritesRegister(instr, reg)) {
+                continue
+            }
 
+            if (instr is ReferenceInstruction) {
+                val ref = instr.reference as? MethodReference
+                if (ref != null) {
                     val isComparison = (ref.definingClass == "Lkotlin/jvm/internal/Intrinsics;" &&
                             ref.name == "areEqual" && ref.parameterTypes.size == 2) ||
-                            (ref.definingClass == "Ljava/lang/String;" &&
-                                    (ref.name == "equals" || ref.name == "equalsIgnoreCase")) ||
-                            (ref.definingClass == "Landroid/text/TextUtils;" && ref.name == "equals") ||
-                            (ref.name == "equals" && ref.parameterTypes.size == 2 &&
-                                    ref.definingClass.endsWith("/Objects;"))
+                        (ref.definingClass == "Ljava/lang/String;" &&
+                            (ref.name == "equals" || ref.name == "equalsIgnoreCase")) ||
+                        (ref.definingClass == "Landroid/text/TextUtils;" && ref.name == "equals") ||
+                        (ref.name == "equals" && ref.parameterTypes.size == 2 &&
+                            ref.definingClass.endsWith("/Objects;"))
 
-                    if (isComparison) {
+                    if (isComparison && seenComparisons.add(i)) {
+                        val regStrings = cfgStrings[i] ?: emptyMap()
+                        val arg0 = DexUtils.getArgReg(instr, 0)
+                        val arg1 = DexUtils.getArgReg(instr, 1)
                         val value = when {
-                            instr.registerC == reg -> regStrings[instr.registerD]
-                            instr.registerD == reg -> regStrings[instr.registerC]
+                            arg0 == reg && arg1 != null -> regStrings[arg1]
+                            arg1 == reg && arg0 != null -> regStrings[arg0]
                             else -> null
                         }
                         if (value != null) {
                             val ifInfo = findMatchedContinuation(i, instructions, successors)
-                            components.add(DeepLinkComponent(
-                                value = value,
-                                comparisonIndex = i,
-                                ifIndex = ifInfo?.first ?: -1,
-                                matchedContinuation = ifInfo?.second ?: -1
-                            ))
+                            components.add(
+                                DeepLinkComponent(
+                                    value = value,
+                                    comparisonIndex = i,
+                                    ifIndex = ifInfo?.first ?: -1,
+                                    matchedContinuation = ifInfo?.second ?: -1
+                                )
+                            )
                         }
                     }
                 }
             }
 
-            // Enqueue CFG successors
             for (s in successors[i]) {
-                if (visited.add(s)) queue.add(s)
+                val st = RegState(s, reg)
+                if (visited.add(st)) queue.add(st)
             }
         }
         return components
     }
 
-    /**
-     * After a comparison (areEqual/equals) at [comparisonIndex], find the subsequent
-     * IF_EQZ or IF_NEZ that branches on the result, and determine the matched continuation
-     * (the first instruction when the comparison succeeded).
-     *
-     * For IF_EQZ: matched = fall-through (value was non-zero = areEqual returned true)
-     * For IF_NEZ: matched = jump target (value was non-zero = areEqual returned true)
-     *
-     * Returns (ifIndex, matchedContinuation) or null if the pattern isn't found.
-     */
     private fun findMatchedContinuation(
         comparisonIndex: Int,
         instructions: List<Instruction>,
@@ -1161,7 +1872,6 @@ class UriPatternExtractor(
         if (moveResult.opcode != Opcode.MOVE_RESULT) return null
         val resultReg = (moveResult as? OneRegisterInstruction)?.registerA ?: return null
 
-        // BFS from comparisonIndex+2 to find IF_EQZ/IF_NEZ on resultReg
         val visited = mutableSetOf<Int>()
         val queue = ArrayDeque<Int>()
         val start = comparisonIndex + 2
@@ -1176,19 +1886,18 @@ class UriPatternExtractor(
             if (instr is OneRegisterInstruction && instr.registerA == resultReg) {
                 when (instr.opcode) {
                     Opcode.IF_EQZ -> {
-                        // Fall-through = matched (areEqual returned non-zero/true)
-                        return j to (j + 1)
+                        return if (j + 1 < instructions.size) j to (j + 1) else null
                     }
                     Opcode.IF_NEZ -> {
-                        // Jump target = matched (areEqual returned non-zero/true)
                         val jumpTarget = successors[j].firstOrNull { it != j + 1 }
                         return if (jumpTarget != null) j to jumpTarget else null
                     }
                     else -> {
-                        // Result register overwritten by something else — stop this path
-                        if (instr.opcode.setsRegister()) continue
+                        if (DexUtils.overwritesRegister(instr, resultReg)) continue
                     }
                 }
+            } else if (DexUtils.overwritesRegister(instr, resultReg)) {
+                continue
             }
 
             for (s in successors[j]) {
@@ -1198,49 +1907,101 @@ class UriPatternExtractor(
         return null
     }
 
-    // --- Strategy 1: UriMatcher.addURI ---
+    // --- Strategy 1: UriMatcher.addURI (and summarized wrappers) ---
 
-    private fun isUriMatcherAddUri(ref: MethodReference): Boolean {
-        return ref.definingClass == "Landroid/content/UriMatcher;" &&
-                ref.name == "addURI"
-    }
+    private fun isUriMatcherAddUri(ref: MethodReference): Boolean =
+        ref.definingClass == "Landroid/content/UriMatcher;" && ref.name == "addURI"
 
     private fun handleAddUri(
-        regStrings: Map<Int, String>,
+        instructions: List<Instruction>,
+        callIdx: Int,
+        cfg: MethodCFG,
+        cfgStrings: Array<Map<Int, String>?>,
         regInts: Map<Int, Int>,
         instr: Instruction,
         classDef: DexBackedClassDef,
         method: DexBackedMethod
     ) {
-        if (instr !is Instruction35c) return
+        val authReg = DexUtils.getArgReg(instr, 1)
+        val pathReg = DexUtils.getArgReg(instr, 2)
+        val codeReg = DexUtils.getArgReg(instr, 3)
 
-        // addURI(authority: String, path: String, code: int)
-        // Registers: v_obj(this), v_authority, v_path, v_code
-        val authority = regStrings[instr.registerD]
-        val path = regStrings[instr.registerE]
-        val code = regInts[instr.registerF]
+        val authority = authReg?.let {
+            DexUtils.resolveStringOrStaticField(instructions, cfg, cfgStrings, callIdx, it, ::resolveStaticStringField)
+        }
+        val path = pathReg?.let {
+            DexUtils.resolveStringOrStaticField(instructions, cfg, cfgStrings, callIdx, it, ::resolveStaticStringField)
+        }
+        val code = codeReg?.let { regInts[it] }
 
-        if (authority != null && path != null) {
-            val uri = if (authority in knownAuthorities) {
-                "content://$authority/$path"
-            } else {
-                "$authority/$path"
+        emitAddUriResult(authority, path, code, classDef, method.name)
+    }
+
+    private fun handleUriMatcherWrapperCallSite(
+        ref: MethodReference,
+        instructions: List<Instruction>,
+        callIdx: Int,
+        cfg: MethodCFG,
+        cfgStrings: Array<Map<Int, String>?>,
+        regInts: Map<Int, Int>,
+        instr: Instruction,
+        classDef: DexBackedClassDef,
+        method: DexBackedMethod
+    ): Boolean {
+        if (uriMatcherWrappers.isEmpty()) return false
+        val summary = uriMatcherWrappers[buildMethodSignatureFromRef(ref)] ?: return false
+
+        val pathReg = DexUtils.getArgReg(instr, summary.pathArgWordPos) ?: return true
+        val path = DexUtils.resolveStringOrStaticField(
+            instructions, cfg, cfgStrings, callIdx, pathReg, ::resolveStaticStringField
+        ) ?: return true
+
+        val authority = summary.authorityArgWordPos?.let { pos ->
+            DexUtils.getArgReg(instr, pos)?.let {
+                DexUtils.resolveStringOrStaticField(instructions, cfg, cfgStrings, callIdx, it, ::resolveStaticStringField)
             }
-            addResult(uri, code, classDef, method.name)
+        } ?: summary.hardcodedAuthority
+
+        val code = summary.codeArgWordPos?.let { pos ->
+            DexUtils.getArgReg(instr, pos)?.let { regInts[it] }
+        } ?: summary.hardcodedCode
+
+        emitAddUriResult(authority, path, code, classDef, method.name)
+        return true
+    }
+
+    private fun emitAddUriResult(
+        authority: String?,
+        path: String?,
+        code: Int?,
+        classDef: DexBackedClassDef,
+        methodName: String
+    ) {
+        if (authority != null && path != null) {
+            val cleanPath = path.trimStart('/')
+            val uri = when {
+                authority.contains("://") ->
+                    if (cleanPath.isEmpty()) authority.trimEnd('/') else "${authority.trimEnd('/')}/$cleanPath"
+                else ->
+                    if (cleanPath.isEmpty()) "content://$authority" else "content://$authority/$cleanPath"
+            }
+            addResult(uri, code, classDef, methodName)
         } else if (path != null) {
+            val cleanPath = path.trimStart('/')
             for (knownAuth in knownAuthorities) {
-                val uri = "content://$knownAuth/$path"
-                addResult(uri, code, classDef, method.name)
+                val uri = if (cleanPath.isEmpty()) "content://$knownAuth" else "content://$knownAuth/$cleanPath"
+                addResult(uri, code, classDef, methodName)
             }
         }
     }
 
-    // --- Strategy 2: Uri.parse ---
+    // --- Strategy 2: Uri.parse & Uri.withAppendedPath ---
 
-    private fun isUriParse(ref: MethodReference): Boolean {
-        return ref.definingClass == "Landroid/net/Uri;" &&
-                ref.name == "parse"
-    }
+    private fun isUriParse(ref: MethodReference): Boolean =
+        ref.definingClass == "Landroid/net/Uri;" && ref.name == "parse"
+
+    private fun isUriWithAppendedPath(ref: MethodReference): Boolean =
+        ref.definingClass == "Landroid/net/Uri;" && ref.name == "withAppendedPath" && ref.parameterTypes.size == 2
 
     private fun handleUriParse(
         regStrings: Map<Int, String>,
@@ -1248,14 +2009,33 @@ class UriPatternExtractor(
         classDef: DexBackedClassDef,
         method: DexBackedMethod
     ) {
-        if (instr !is Instruction35c) return
-        val uri = regStrings[instr.registerC]
+        val argReg = DexUtils.getArgReg(instr, 0) ?: return
+        val uri = regStrings[argReg]
         if (uri != null && uri.contains("://")) {
             addResultWithInlineParams(uri, classDef, method.name)
         }
     }
 
-    /** Add a URI result, extracting inline query params from the URL if present. */
+    private fun handleUriWithAppendedPath(
+        instructions: List<Instruction>,
+        callIndex: Int,
+        regStrings: Map<Int, String>,
+        cfg: MethodCFG,
+        cfgStrings: Array<Map<Int, String>?>,
+        instr: Instruction,
+        classDef: DexBackedClassDef,
+        method: DexBackedMethod
+    ) {
+        val baseReg = DexUtils.getArgReg(instr, 0) ?: return
+        val segReg = DexUtils.getArgReg(instr, 1) ?: return
+        val seg = regStrings[segReg] ?: return
+        val base = DexUtils.resolveUriString(instructions, cfg, cfgStrings, callIndex, baseReg, staticUriFields) ?: return
+        if (base.contains("://")) {
+            val combined = "${base.trimEnd('/')}/${seg.trimStart('/')}"
+            addResultWithInlineParams(combined, classDef, method.name)
+        }
+    }
+
     private fun addResultWithInlineParams(
         uri: String,
         classDef: DexBackedClassDef,
@@ -1278,35 +2058,35 @@ class UriPatternExtractor(
 
     // --- Strategy 3: ContentUris.withAppendedId ---
 
-    private fun isContentUrisWithAppendedId(ref: MethodReference): Boolean {
-        return ref.definingClass == "Landroid/content/ContentUris;" &&
-                ref.name == "withAppendedId"
-    }
+    private fun isContentUrisWithAppendedId(ref: MethodReference): Boolean =
+        ref.definingClass == "Landroid/content/ContentUris;" && ref.name == "withAppendedId"
 
     private fun handleContentUris(
-        regStrings: Map<Int, String>,
+        instructions: List<Instruction>,
+        callIndex: Int,
+        cfg: MethodCFG,
+        cfgStrings: Array<Map<Int, String>?>,
         instr: Instruction,
         classDef: DexBackedClassDef,
         method: DexBackedMethod
     ) {
-        if (instr !is Instruction35c) return
-        val uri = regStrings[instr.registerC]
-        if (uri != null && uri.contains("://")) {
-            addResult("$uri/#", null, classDef, method.name)
+        val uriReg = DexUtils.getArgReg(instr, 0) ?: return
+        val uri = cfgStrings[callIndex]?.get(uriReg)
+            ?: DexUtils.resolveUriString(instructions, cfg, cfgStrings, callIndex, uriReg, staticUriFields)
+            ?: return
+        if (uri.contains("://")) {
+            addResult("${uri.trimEnd('/')}/#", null, classDef, method.name)
         }
     }
 
     // --- Strategy 4: Uri.getQueryParameter / getQueryParameters / getBooleanQueryParameter ---
 
-    private fun isGetQueryParameter(ref: MethodReference): Boolean {
-        return ref.definingClass == "Landroid/net/Uri;" &&
-                (ref.name == "getQueryParameter" || ref.name == "getQueryParameters")
-    }
+    private fun isGetQueryParameter(ref: MethodReference): Boolean =
+        ref.definingClass == "Landroid/net/Uri;" &&
+            (ref.name == "getQueryParameter" || ref.name == "getQueryParameters")
 
-    private fun isGetBooleanQueryParameter(ref: MethodReference): Boolean {
-        return ref.definingClass == "Landroid/net/Uri;" &&
-                ref.name == "getBooleanQueryParameter"
-    }
+    private fun isGetBooleanQueryParameter(ref: MethodReference): Boolean =
+        ref.definingClass == "Landroid/net/Uri;" && ref.name == "getBooleanQueryParameter"
 
     private fun handleGetQueryParameter(
         ref: MethodReference,
@@ -1316,35 +2096,30 @@ class UriPatternExtractor(
         callIndex: Int,
         classDef: DexBackedClassDef,
         cfgStrings: Array<Map<Int, String>?>,
-        matchDispatch: MatchDispatchInfo?,
-        successors: Array<IntArray>
+        matchDispatch: DexUtils.UriMatcherDispatch?,
+        successors: Array<IntArray>,
+        methodParamCallIndices: MutableMap<String, MutableSet<Int>>
     ) {
-        if (instr !is Instruction35c) return
-        val paramName = regStrings[instr.registerD] ?: return
+        val paramReg = DexUtils.getArgReg(instr, 1) ?: return
+        val paramName = regStrings[paramReg] ?: return
         if (paramName.isBlank()) return
 
         val resultReg = getMoveResultRegister(instructions, callIndex) ?: return
         val isPlural = ref.name == "getQueryParameters"
 
-        // Determine which match codes can reach this getQueryParameter via CFG
-        val matchCodes = if (matchDispatch != null) {
-            findMatchCodesForInstruction(callIndex, matchDispatch)
-        } else {
-            emptySet()
-        }
+        val matchCodes = matchDispatch?.matchCodesAt(callIndex) ?: emptySet()
 
         DexDebugLog.logFiltered(classDef.type, paramName,
             "[UriParam] ${ref.name}(\"$paramName\") at index=$callIndex " +
             "resultReg=v$resultReg plural=$isPlural matchCodes=$matchCodes class=${classDef.type}")
 
         val values = if (isPlural) {
-            scanForwardForListElementValues(instructions, callIndex + 2, resultReg, cfgStrings, classDef.type, paramName)
+            scanForwardForListElementValues(instructions, callIndex + 2, resultReg, cfgStrings, successors)
         } else {
             scanForwardForStringValues(instructions, callIndex + 2, resultReg, cfgStrings, successors).values
         }
 
         if (matchCodes.isNotEmpty()) {
-            // Scoped: associate param with specific match codes (keyed by class:code)
             for (code in matchCodes) {
                 val scopeKey = "${classDef.type}:$code"
                 queryParamsByMatchCode.getOrPut(scopeKey) { mutableSetOf() }.add(paramName)
@@ -1356,7 +2131,6 @@ class UriPatternExtractor(
                 }
             }
         } else {
-            // Unscoped: class-level fallback (helper methods without dispatch context)
             queryParamsByClass.getOrPut(classDef.type) { mutableSetOf() }.add(paramName)
             if (values.isNotEmpty()) {
                 queryParamValuesByClass
@@ -1364,11 +2138,7 @@ class UriPatternExtractor(
                     .getOrPut(paramName) { mutableSetOf() }
                     .addAll(values)
             }
-            // Track call index for deep link param scoping via gated BFS
-            queryParamCallIndicesByClass
-                .getOrPut(classDef.type) { mutableMapOf() }
-                .getOrPut(paramName) { mutableSetOf() }
-                .add(callIndex)
+            methodParamCallIndices.getOrPut(paramName) { mutableSetOf() }.add(callIndex)
         }
 
         if (values.isNotEmpty()) {
@@ -1377,33 +2147,24 @@ class UriPatternExtractor(
         }
     }
 
-    /**
-     * Handle Uri.getBooleanQueryParameter(key, defaultValue).
-     * Extracts the parameter name and the boolean default value.
-     */
     private fun handleGetBooleanQueryParameter(
         regStrings: Map<Int, String>,
         regInts: Map<Int, Int>,
         instr: Instruction,
         callIndex: Int,
         classDef: DexBackedClassDef,
-        matchDispatch: MatchDispatchInfo?
+        matchDispatch: DexUtils.UriMatcherDispatch?,
+        methodParamCallIndices: MutableMap<String, MutableSet<Int>>
     ) {
-        if (instr !is Instruction35c) return
-        // getBooleanQueryParameter(String key, boolean default)
-        // registerC = uri, registerD = key, registerE = default
-        val paramName = regStrings[instr.registerD] ?: return
+        val paramReg = DexUtils.getArgReg(instr, 1) ?: return
+        val paramName = regStrings[paramReg] ?: return
         if (paramName.isBlank()) return
 
-        // Extract the boolean default value (0 = false, 1 = true)
-        val defaultInt = regInts[instr.registerE]
+        val defReg = DexUtils.getArgReg(instr, 2)
+        val defaultInt = defReg?.let { regInts[it] }
         val defaultStr = if (defaultInt != null) (defaultInt != 0).toString() else null
 
-        val matchCodes = if (matchDispatch != null) {
-            findMatchCodesForInstruction(callIndex, matchDispatch)
-        } else {
-            emptySet()
-        }
+        val matchCodes = matchDispatch?.matchCodesAt(callIndex) ?: emptySet()
 
         DexDebugLog.logFiltered(classDef.type, paramName,
             "[UriParam] getBooleanQueryParameter(\"$paramName\", default=$defaultStr) at index=$callIndex " +
@@ -1424,20 +2185,12 @@ class UriPatternExtractor(
                 queryParamDefaultsByClass
                     .getOrPut(classDef.type) { mutableMapOf() }[paramName] = defaultStr
             }
-            // Track call index for deep link param scoping via gated BFS
-            queryParamCallIndicesByClass
-                .getOrPut(classDef.type) { mutableMapOf() }
-                .getOrPut(paramName) { mutableSetOf() }
-                .add(callIndex)
+            methodParamCallIndices.getOrPut(paramName) { mutableSetOf() }.add(callIndex)
         }
     }
 
     // --- Strategy 5: Wrapper method call sites (inter-procedural) ---
 
-    /**
-     * Check if this invoke calls a summarized wrapper method. If so, resolve the
-     * query param key and optional default value from the caller's registers.
-     */
     private fun handleWrapperCallSite(
         ref: MethodReference,
         regStrings: Map<Int, String>,
@@ -1445,25 +2198,23 @@ class UriPatternExtractor(
         instr: Instruction,
         callIndex: Int,
         classDef: DexBackedClassDef,
-        matchDispatch: MatchDispatchInfo?
+        matchDispatch: DexUtils.UriMatcherDispatch?,
+        methodParamCallIndices: MutableMap<String, MutableSet<Int>>
     ) {
+        if (wrapperSummaries.isEmpty()) return
         val sig = buildMethodSignatureFromRef(ref)
         val summary = wrapperSummaries[sig] ?: return
 
-        // Extract the register at the given argument word position
-        val keyReg = getInvokeRegisterAtPosition(instr, summary.keyArgWordPos) ?: return
+        val keyReg = DexUtils.getArgReg(instr, summary.keyArgWordPos) ?: return
         val paramName = regStrings[keyReg] ?: return
         if (paramName.isBlank()) return
 
-        // Resolve default value if available
         var defaultStr: String? = null
         if (summary.defaultArgWordPos != null) {
-            val defaultReg = getInvokeRegisterAtPosition(instr, summary.defaultArgWordPos)
+            val defaultReg = DexUtils.getArgReg(instr, summary.defaultArgWordPos)
             if (defaultReg != null) {
-                // Try string first (for getQueryParameter wrappers with String default)
                 defaultStr = regStrings[defaultReg]
                 if (defaultStr == null) {
-                    // Try int/boolean (for getBooleanQueryParameter wrappers)
                     val intVal = regInts[defaultReg]
                     if (intVal != null) {
                         defaultStr = if (summary.isBooleanWrapper) (intVal != 0).toString() else intVal.toString()
@@ -1472,11 +2223,7 @@ class UriPatternExtractor(
             }
         }
 
-        val matchCodes = if (matchDispatch != null) {
-            findMatchCodesForInstruction(callIndex, matchDispatch)
-        } else {
-            emptySet()
-        }
+        val matchCodes = matchDispatch?.matchCodesAt(callIndex) ?: emptySet()
 
         DexDebugLog.logFiltered(classDef.type, paramName,
             "[UriParam] wrapper ${ref.definingClass}->${ref.name}(\"$paramName\", default=$defaultStr) " +
@@ -1497,282 +2244,155 @@ class UriPatternExtractor(
                 queryParamDefaultsByClass
                     .getOrPut(classDef.type) { mutableMapOf() }[paramName] = defaultStr
             }
-            // Track call index for deep link param scoping via gated BFS
-            queryParamCallIndicesByClass
-                .getOrPut(classDef.type) { mutableMapOf() }
-                .getOrPut(paramName) { mutableSetOf() }
-                .add(callIndex)
-        }
-    }
-
-    /**
-     * Extract the register number at a given argument word position from an invoke instruction.
-     * For Instruction35c: positions 0-4 map to registerC through registerG.
-     * For Instruction3rc (invoke-range): position maps to startRegister + position.
-     */
-    private fun getInvokeRegisterAtPosition(instr: Instruction, argWordPos: Int): Int? {
-        return when (instr) {
-            is Instruction35c -> when (argWordPos) {
-                0 -> instr.registerC
-                1 -> instr.registerD
-                2 -> instr.registerE
-                3 -> instr.registerF
-                4 -> instr.registerG
-                else -> null
-            }
-            is Instruction3rc -> {
-                if (argWordPos < instr.registerCount) {
-                    instr.startRegister + argWordPos
-                } else null
-            }
-            else -> null
+            methodParamCallIndices.getOrPut(paramName) { mutableSetOf() }.add(callIndex)
         }
     }
 
     private fun getMoveResultRegister(instructions: List<Instruction>, callIndex: Int): Int? =
         ForwardValueScanner.getMoveResultRegister(instructions, callIndex)
 
-    /** Delegates to [ForwardValueScanner.scanStringValues]. */
     private fun scanForwardForStringValues(
         instructions: List<Instruction>,
         startIndex: Int,
         resultReg: Int,
         cfgStrings: Array<Map<Int, String>?>,
         successors: Array<IntArray>
-    ): ForwardValueScanner.ValueScanResult {
-        return ForwardValueScanner.scanStringValues(instructions, startIndex, resultReg, cfgStrings, successors)
-    }
+    ): ForwardValueScanner.ValueScanResult =
+        ForwardValueScanner.scanStringValues(instructions, startIndex, resultReg, cfgStrings, successors)
 
     /**
-     * Scan forward from a getQueryParameters (plural) result for string values.
-     *
-     * The result register holds a List<String>. Individual elements are accessed
-     * via List.get(int) or Iterator.next(). We track those element registers and
-     * then match String.equals / TextUtils.equals on them, using cfgStrings to
-     * resolve the compared constant at each call site.
+     * CFG forward dataflow tracking `List<String>` elements extracted from `getQueryParameters()`
+     * through `List.get`, `Iterable.iterator` → `Iterator.next`, `move-object`, and `check-cast`
+     * into string equality comparisons.
      */
     private fun scanForwardForListElementValues(
         instructions: List<Instruction>,
         startIndex: Int,
         listReg: Int,
         cfgStrings: Array<Map<Int, String>?>,
-        sourceClass: String? = null,
-        paramName: String? = null
+        successors: Array<IntArray>
     ): List<String> {
-        val values = mutableSetOf<String>()
-        val elementRegs = mutableSetOf<Int>()
-        val iteratorRegs = mutableSetOf<Int>()
-
-        for (i in startIndex until instructions.size) {
-            val instr = instructions[i]
-            if (instr !is ReferenceInstruction || instr !is Instruction35c) continue
-            val ref = instr.reference
-            if (ref !is MethodReference) continue
-
-            // List.get(int) on the list register → element register
-            if (ref.name == "get" && ref.definingClass == "Ljava/util/List;" &&
-                instr.registerC == listReg
-            ) {
-                val elemReg = getMoveResultRegister(instructions, i)
-                if (elemReg != null) {
-                    elementRegs.add(elemReg)
-                    DexDebugLog.logFiltered(sourceClass, paramName,
-                        "[UriParam]   List.get() at +${i - startIndex} → elementReg=v$elemReg")
-                }
-            }
-
-            // List.iterator() / Collection.iterator() on the list register
-            if (ref.name == "iterator" && instr.registerC == listReg) {
-                val iterReg = getMoveResultRegister(instructions, i)
-                if (iterReg != null) {
-                    iteratorRegs.add(iterReg)
-                    DexDebugLog.logFiltered(sourceClass, paramName,
-                        "[UriParam]   iterator() at +${i - startIndex} → iterReg=v$iterReg")
-                }
-            }
-
-            // Iterator.next() on a tracked iterator → element register
-            if (ref.name == "next" && instr.registerC in iteratorRegs) {
-                val elemReg = getMoveResultRegister(instructions, i)
-                if (elemReg != null) {
-                    elementRegs.add(elemReg)
-                    DexDebugLog.logFiltered(sourceClass, paramName,
-                        "[UriParam]   Iterator.next() at +${i - startIndex} → elementReg=v$elemReg")
-                }
-            }
-
-            if (elementRegs.isEmpty()) continue
-
-            // String.equals / equalsIgnoreCase on an element register
-            val isEquals = (ref.definingClass == "Ljava/lang/String;" &&
-                    (ref.name == "equals" || ref.name == "equalsIgnoreCase")) ||
-                    (ref.definingClass == "Landroid/text/TextUtils;" && ref.name == "equals")
-            if (!isEquals) continue
-
-            val strings = cfgStrings[i] ?: continue
-            if (instr.registerC in elementRegs) {
-                val matched = strings[instr.registerD]
-                DexDebugLog.logFiltered(sourceClass, paramName,
-                    "[UriParam]   +${i - startIndex}: ${ref.name}(v${instr.registerC}=elem, " +
-                    "v${instr.registerD}=${matched ?: "??"}) → ${if (matched != null) "HIT" else "miss"}")
-                if (matched != null) values.add(matched)
-            } else if (instr.registerD in elementRegs) {
-                val matched = strings[instr.registerC]
-                DexDebugLog.logFiltered(sourceClass, paramName,
-                    "[UriParam]   +${i - startIndex}: ${ref.name}(v${instr.registerC}=${matched ?: "??"}, " +
-                    "v${instr.registerD}=elem) → ${if (matched != null) "HIT" else "miss"}")
-                if (matched != null) values.add(matched)
-            }
-        }
-
-        return values.toList()
-    }
-
-    // --- Match code dispatch detection (CFG-based) ---
-
-    /**
-     * Holds the CFG predecessor edges and the mapping from dispatch target
-     * instruction indices to the match code values that reach them.
-     */
-    private class MatchDispatchInfo(
-        val predecessors: Array<List<Int>>,
-        val dispatchTargets: Map<Int, Set<Int>>  // targetInstructionIndex → Set<matchCode>
-    )
-
-    /**
-     * Detects UriMatcher.match() → packed-switch/sparse-switch/if-eq dispatch
-     * in a method, and builds a map of which instruction indices are dispatch
-     * targets for which match code values.
-     *
-     * Returns null if no UriMatcher dispatch is found in this method.
-     */
-    private fun detectMatchDispatch(
-        instructions: List<Instruction>,
-        cfg: MethodCFG
-    ): MatchDispatchInfo? {
         val n = instructions.size
+        if (startIndex !in 0 until n) return emptyList()
 
-        // Find UriMatcher.match() → move-result matchReg
-        var matchReg: Int? = null
-        for ((i, instr) in instructions.withIndex()) {
-            if (instr is ReferenceInstruction) {
-                val ref = instr.reference
-                if (ref is MethodReference &&
-                    ref.definingClass == "Landroid/content/UriMatcher;" &&
-                    ref.name == "match"
-                ) {
-                    matchReg = getMoveResultRegister(instructions, i)
-                    break
-                }
+        val values = mutableSetOf<String>()
+        val listAt = arrayOfNulls<MutableSet<Int>>(n)
+        val iterAt = arrayOfNulls<MutableSet<Int>>(n)
+        val elemAt = arrayOfNulls<MutableSet<Int>>(n)
+
+        listAt[startIndex] = mutableSetOf(listReg)
+        val worklist = ArrayDeque<Int>()
+        worklist.add(startIndex)
+        val inWorklist = BooleanArray(n)
+        inWorklist[startIndex] = true
+
+        fun mergeState(target: Int, lSet: Set<Int>, iSet: Set<Int>, eSet: Set<Int>) {
+            if (lSet.isEmpty() && iSet.isEmpty() && eSet.isEmpty()) return
+            var changed = false
+            if (lSet.isNotEmpty()) {
+                val cur = listAt[target]
+                if (cur == null) { listAt[target] = lSet.toMutableSet(); changed = true }
+                else if (cur.addAll(lSet)) changed = true
+            }
+            if (iSet.isNotEmpty()) {
+                val cur = iterAt[target]
+                if (cur == null) { iterAt[target] = iSet.toMutableSet(); changed = true }
+                else if (cur.addAll(iSet)) changed = true
+            }
+            if (eSet.isNotEmpty()) {
+                val cur = elemAt[target]
+                if (cur == null) { elemAt[target] = eSet.toMutableSet(); changed = true }
+                else if (cur.addAll(eSet)) changed = true
+            }
+            if (changed && !inWorklist[target]) {
+                worklist.add(target)
+                inWorklist[target] = true
             }
         }
-        if (matchReg == null) return null
 
-        // Scan linearly to find dispatch instructions on matchReg.
-        // Linear int tracking works here because the if-eq/switch chain
-        // is on the fall-through path with const loads interleaved.
-        val localRegInts = mutableMapOf<Int, Int>()
-        val dispatchTargets = mutableMapOf<Int, MutableSet<Int>>()
+        while (worklist.isNotEmpty()) {
+            val idx = worklist.removeFirst()
+            inWorklist[idx] = false
 
-        for ((i, instr) in instructions.withIndex()) {
-            trackIntRegisters(instr, localRegInts)
+            val preList = listAt[idx] ?: emptySet()
+            val preIter = iterAt[idx] ?: emptySet()
+            val preElem = elemAt[idx] ?: emptySet()
+            if (preList.isEmpty() && preIter.isEmpty() && preElem.isEmpty()) continue
+
+            val instr = instructions[idx]
             val op = instr.opcode
+            val postList = preList.toMutableSet()
+            val postIter = preIter.toMutableSet()
+            val postElem = preElem.toMutableSet()
 
-            // packed-switch / sparse-switch on matchReg
-            if ((op == Opcode.PACKED_SWITCH || op == Opcode.SPARSE_SWITCH) &&
-                instr is OneRegisterInstruction && instr.registerA == matchReg &&
-                instr is OffsetInstruction
-            ) {
-                val payloadAddr = cfg.instructionAddress(i) + instr.codeOffset
-                val payloadIdx = cfg.instructionIndex(payloadAddr)
-                if (payloadIdx >= 0) {
-                    val payload = instructions[payloadIdx]
-                    if (payload is SwitchPayload) {
-                        for (elem in payload.switchElements) {
-                            val targetAddr = cfg.instructionAddress(i) + elem.offset
-                            val targetIdx = cfg.instructionIndex(targetAddr)
-                            if (targetIdx >= 0) {
-                                dispatchTargets.getOrPut(targetIdx) { mutableSetOf() }.add(elem.key)
+            if (DexUtils.isMoveObject(op) && instr is TwoRegisterInstruction) {
+                val src = instr.registerB
+                val dst = instr.registerA
+                if (src in preList) postList.add(dst) else postList.remove(dst)
+                if (src in preIter) postIter.add(dst) else postIter.remove(dst)
+                if (src in preElem) postElem.add(dst) else postElem.remove(dst)
+            } else if (instr is ReferenceInstruction) {
+                val ref = instr.reference as? MethodReference
+                if (ref != null) {
+                    val arg0 = DexUtils.getArgReg(instr, 0)
+                    val arg1 = DexUtils.getArgReg(instr, 1)
+
+                    if (ref.name == "get" && ref.definingClass == "Ljava/util/List;" &&
+                        arg0 != null && arg0 in preList
+                    ) {
+                        val resReg = getMoveResultRegister(instructions, idx)
+                        if (resReg != null && idx + 2 < n) {
+                            mergeState(idx + 2, postList, postIter, postElem + resReg)
+                        }
+                    } else if (ref.name == "iterator" && arg0 != null && arg0 in preList) {
+                        val resReg = getMoveResultRegister(instructions, idx)
+                        if (resReg != null && idx + 2 < n) {
+                            mergeState(idx + 2, postList, postIter + resReg, postElem)
+                        }
+                    } else if (ref.name == "next" && arg0 != null && arg0 in preIter) {
+                        val resReg = getMoveResultRegister(instructions, idx)
+                        if (resReg != null && idx + 2 < n) {
+                            mergeState(idx + 2, postList, postIter, postElem + resReg)
+                        }
+                    } else if (preElem.isNotEmpty()) {
+                        val isEquals = (ref.definingClass == "Ljava/lang/String;" &&
+                            (ref.name == "equals" || ref.name == "equalsIgnoreCase")) ||
+                            (ref.definingClass == "Landroid/text/TextUtils;" && ref.name == "equals") ||
+                            (ref.name == "equals" && ref.parameterTypes.size == 2 && ref.definingClass.endsWith("/Objects;")) ||
+                            (ref.name == "areEqual" && ref.parameterTypes.size == 2 &&
+                                ref.definingClass == "Lkotlin/jvm/internal/Intrinsics;")
+                        if (isEquals) {
+                            val strings = cfgStrings[idx]
+                            if (strings != null) {
+                                if (arg0 != null && arg0 in preElem && arg1 != null) {
+                                    strings[arg1]?.let { values.add(it) }
+                                } else if (arg1 != null && arg1 in preElem && arg0 != null) {
+                                    strings[arg0]?.let { values.add(it) }
+                                }
                             }
                         }
                     }
                 }
             }
 
-            // if-eq matchReg, constReg, :target → branch target = constValue
-            if (op == Opcode.IF_EQ && instr is TwoRegisterInstruction && instr is OffsetInstruction) {
-                val constValue: Int? = when {
-                    instr.registerA == matchReg -> localRegInts[instr.registerB]
-                    instr.registerB == matchReg -> localRegInts[instr.registerA]
-                    else -> null
-                }
-                if (constValue != null) {
-                    val targetAddr = cfg.instructionAddress(i) + instr.codeOffset
-                    val targetIdx = cfg.instructionIndex(targetAddr)
-                    if (targetIdx >= 0) {
-                        dispatchTargets.getOrPut(targetIdx) { mutableSetOf() }.add(constValue)
-                    }
+            if (!DexUtils.isMoveObject(op) && DexUtils.writesNewValue(op) && instr is OneRegisterInstruction) {
+                val a = instr.registerA
+                postList.remove(a)
+                postIter.remove(a)
+                postElem.remove(a)
+                if (op.setsWideRegister()) {
+                    postList.remove(a + 1)
+                    postIter.remove(a + 1)
+                    postElem.remove(a + 1)
                 }
             }
 
-            // if-ne matchReg, constReg, :target → fall-through (i+1) = constValue
-            if (op == Opcode.IF_NE && instr is TwoRegisterInstruction && instr is OffsetInstruction) {
-                val constValue: Int? = when {
-                    instr.registerA == matchReg -> localRegInts[instr.registerB]
-                    instr.registerB == matchReg -> localRegInts[instr.registerA]
-                    else -> null
-                }
-                if (constValue != null && i + 1 < n) {
-                    dispatchTargets.getOrPut(i + 1) { mutableSetOf() }.add(constValue)
-                }
+            for (s in successors[idx]) {
+                mergeState(s, postList, postIter, postElem)
             }
         }
 
-        if (dispatchTargets.isEmpty()) return null
-
-        // Build predecessor edges from CFG successors
-        val preds = Array(n) { mutableListOf<Int>() }
-        for (j in 0 until n) {
-            for (s in cfg.successors[j]) {
-                preds[s].add(j)
-            }
-        }
-        val predecessors: Array<List<Int>> = Array(n) { preds[it] as List<Int> }
-
-        DexDebugLog.log("[UriParam] Detected UriMatcher dispatch: matchReg=v$matchReg, " +
-            "${dispatchTargets.size} dispatch targets, " +
-            "codes=${dispatchTargets.values.flatten().toSortedSet()}")
-
-        return MatchDispatchInfo(predecessors, dispatchTargets)
-    }
-
-    /**
-     * Backward BFS from an instruction to find which match code dispatch
-     * targets can reach it. Returns the set of match codes.
-     */
-    private fun findMatchCodesForInstruction(
-        instrIndex: Int,
-        info: MatchDispatchInfo
-    ): Set<Int> {
-        val visited = BooleanArray(info.predecessors.size)
-        val queue = ArrayDeque<Int>()
-        queue.add(instrIndex)
-        visited[instrIndex] = true
-
-        val matchCodes = mutableSetOf<Int>()
-
-        while (queue.isNotEmpty()) {
-            val idx = queue.removeFirst()
-            info.dispatchTargets[idx]?.let { matchCodes.addAll(it) }
-            for (pred in info.predecessors[idx]) {
-                if (!visited[pred]) {
-                    visited[pred] = true
-                    queue.add(pred)
-                }
-            }
-        }
-
-        return matchCodes
+        return values.toList()
     }
 
     // --- Result management ---
@@ -1785,23 +2405,38 @@ class UriPatternExtractor(
         queryParameters: List<String> = emptyList(),
         queryParameterValues: Map<String, List<String>> = emptyMap()
     ) {
-        // Exact string dedup — but allow replacement when new entry is richer
+        // Exact string dedup — merge or replace in-place rather than inserting duplicates
         if (uri in seenUris) {
-            // Replace bare entry (no matchCode, no params) with richer one
-            if (matchCode != null || queryParameters.isNotEmpty()) {
-                results.removeAll { it.uriPattern == uri && it.matchCode == null && it.queryParameters.isEmpty() }
-            } else {
-                return
+            val existingIdx = results.indexOfFirst { it.uriPattern == uri }
+            if (existingIdx >= 0) {
+                val ex = results[existingIdx]
+                val mergedCode = ex.matchCode ?: matchCode
+                val mergedParams = (ex.queryParameters + queryParameters).distinct().sorted()
+                val mergedValues = if (queryParameterValues.isEmpty()) {
+                    ex.queryParameterValues
+                } else {
+                    val map = ex.queryParameterValues.mapValues { it.value.toMutableSet() }.toMutableMap()
+                    queryParameterValues.forEach { (k, v) -> map.getOrPut(k) { mutableSetOf() }.addAll(v) }
+                    map.mapValues { it.value.toList().sorted() }
+                }
+                val newSourceClass = if (ex.matchCode == null && matchCode != null) classDef.type else ex.sourceClass
+                val newSourceMethod = if (ex.matchCode == null && matchCode != null) methodName else ex.sourceMethod
+                results[existingIdx] = ex.copy(
+                    matchCode = mergedCode,
+                    queryParameters = mergedParams,
+                    queryParameterValues = mergedValues,
+                    sourceClass = newSourceClass,
+                    sourceMethod = newSourceMethod
+                )
             }
+            return
         }
 
         // Safe wildcard dedup: only when both URIs share the same non-null match code
-        // (proving they go to the same handler). E.g. alarm/#/view and alarm/*/view
-        // with matchCode=101 are provably the same endpoint.
         if (matchCode != null) {
             val normalized = normalizeWildcards(uri)
             val existingCode = seenNormalizedByMatchCode[normalized]
-            if (existingCode == matchCode) return  // same handler, skip duplicate
+            if (existingCode == matchCode) return
             seenNormalizedByMatchCode[normalized] = matchCode
         }
 
@@ -1873,5 +2508,5 @@ class UriPatternExtractor(
 
     private fun decodeUrlComponent(s: String): String = try {
         java.net.URLDecoder.decode(s, "UTF-8")
-    } catch (_: Exception) { s }
+    } catch (_: IllegalArgumentException) { s }
 }

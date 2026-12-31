@@ -1,22 +1,27 @@
 package com.droidprobe.app.ui.apiexplorer
 
+import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.droidprobe.app.data.model.DexAnalysis
 import com.droidprobe.app.data.model.DiscoveryDocument
 import com.droidprobe.app.data.model.DiscoveryMethod
 import com.droidprobe.app.data.model.ExecutionResult
 import com.droidprobe.app.data.model.KeyStatus
 import com.droidprobe.app.data.repository.AnalysisRepository
-import android.util.Log
 import com.droidprobe.app.interaction.ApiSpecFetcher
+import com.droidprobe.app.scanner.PackageScanner
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import java.net.MalformedURLException
 
 data class ApiExplorerUiState(
     val rootUrl: String = "",
@@ -45,7 +50,7 @@ val KEY_CATEGORIES = setOf(
 class ApiExplorerViewModel(
     private val packageName: String,
     private val rootUrl: String,
-    private val certSha1: String?,
+    private val packageScanner: PackageScanner,
     private val fetcher: ApiSpecFetcher,
     private val analysisRepository: AnalysisRepository
 ) : ViewModel() {
@@ -53,23 +58,31 @@ class ApiExplorerViewModel(
     private val _uiState = MutableStateFlow(ApiExplorerUiState(rootUrl = rootUrl))
     val uiState: StateFlow<ApiExplorerUiState> = _uiState.asStateFlow()
 
+    private var certSha1: String? = null
+
     init {
-        loadApiKeys()
-        fetchDiscovery(_uiState.value.selectedApiKey)
+        initialize()
     }
 
-    private fun loadApiKeys() {
-        val dex = analysisRepository.getCachedDex(packageName) ?: return
-        val allKeys = dex.sensitiveStrings
-            .filter { it.category in KEY_CATEGORIES }
+    private fun initialize() {
+        viewModelScope.launch {
+            _uiState.update { it.copy(isLoading = true, error = null) }
+            val dex = analysisRepository.loadCachedDex(packageName)
+            certSha1 = withContext(Dispatchers.IO) {
+                packageScanner.extractCertSha1(packageName)
+            }
+            val selectedKey = loadApiKeys(dex)
+            fetchDiscoveryInternal(dex, selectedKey)
+        }
+    }
 
-        if (allKeys.isEmpty()) return
+    private fun loadApiKeys(dex: DexAnalysis?): String? {
+        if (dex == null) return null
+        val allKeys = dex.sensitiveStrings.filter { it.category in KEY_CATEGORIES }
+        if (allKeys.isEmpty()) return null
 
         val keys = allKeys.map { it.value }.distinct()
-
-        val rootHost = try {
-            java.net.URL(rootUrl).host
-        } catch (_: Exception) { rootUrl }
+        val rootHost = extractHost(rootUrl)
 
         // CFG-verified: associatedUrls contains actual endpoints each key flows to
         val scored = allKeys.distinctBy { it.value }.sortedByDescending { secret ->
@@ -77,61 +90,62 @@ class ApiExplorerViewModel(
         }
 
         val bestKey = scored.firstOrNull()?.value ?: keys.first()
-
         _uiState.update {
             it.copy(apiKeys = keys, selectedApiKey = bestKey)
         }
+        return bestKey
     }
 
-    private fun fetchDiscovery(apiKey: String? = null) {
-        viewModelScope.launch {
-            _uiState.update { it.copy(isLoading = true, error = null) }
-            Log.d(TAG, "fetchDiscovery: rootUrl=$rootUrl apiKey=${if (apiKey.isNullOrBlank()) "none" else "present"}")
+    private suspend fun fetchDiscoveryInternal(dex: DexAnalysis?, apiKey: String? = null) {
+        _uiState.update { it.copy(isLoading = true, error = null) }
+        Log.d(TAG, "fetchDiscovery: rootUrl=$rootUrl apiKey=${if (apiKey.isNullOrBlank()) "none" else "present"}")
 
-            // Build virtual doc from DEX endpoints
-            val dex = analysisRepository.getCachedDex(packageName)
-            val rootHost = try {
-                java.net.URL(rootUrl).host
-            } catch (_: Exception) { rootUrl }
-            val matchingEndpoints = dex?.apiEndpoints?.filter {
-                it.baseUrl.contains(rootHost, ignoreCase = true)
-            } ?: emptyList()
-            Log.d(TAG, "fetchDiscovery: ${matchingEndpoints.size} DEX endpoints for $rootHost")
-            for (ep in matchingEndpoints.take(10)) {
-                Log.d(TAG, "  DEX endpoint: ${ep.httpMethod} ${ep.path} (${ep.sourceType})")
+        // Build virtual doc from DEX endpoints
+        val rootHost = extractHost(rootUrl)
+        val matchingEndpoints = dex?.apiEndpoints?.filter {
+            it.baseUrl.contains(rootHost, ignoreCase = true)
+        } ?: emptyList()
+        Log.d(TAG, "fetchDiscovery: ${matchingEndpoints.size} DEX endpoints for $rootHost")
+        for (ep in matchingEndpoints.take(10)) {
+            Log.d(TAG, "  DEX endpoint: ${ep.httpMethod} ${ep.path.ifEmpty { "@Url ${ep.methodName.orEmpty()}" }} (${ep.sourceType})")
+        }
+        val virtualDoc = fetcher.synthesizeFromEndpoints(rootUrl, matchingEndpoints)
+        Log.d(TAG, "fetchDiscovery: virtualDoc=${if (virtualDoc != null) "${virtualDoc.resources.size} resources" else "null"}")
+
+        // Attempt remote fetch — use X-Goog-Api-Key header + Spatula for Google APIs
+        val remoteResult = fetcher.fetchSpec(rootUrl, apiKey, packageName, certSha1)
+        Log.d(TAG, "fetchDiscovery: remoteResult=${if (remoteResult.isSuccess) "success" else "failure: ${remoteResult.exceptionOrNull()?.message}"}")
+
+        val finalDoc = remoteResult.fold(
+            onSuccess = { remoteDoc ->
+                Log.d(TAG, "fetchDiscovery: remote doc '${remoteDoc.name}' with ${remoteDoc.resources.size} resources")
+                if (virtualDoc != null) fetcher.mergeDocuments(remoteDoc, virtualDoc)
+                else remoteDoc
+            },
+            onFailure = {
+                Log.d(TAG, "fetchDiscovery: falling back to virtualDoc")
+                virtualDoc
             }
-            val virtualDoc = fetcher.synthesizeFromEndpoints(rootUrl, matchingEndpoints)
-            Log.d(TAG, "fetchDiscovery: virtualDoc=${if (virtualDoc != null) "${virtualDoc.resources.size} resources" else "null"}")
+        )
 
-            // Attempt remote fetch — use X-Goog-Api-Key header + Spatula for Google APIs
-            val remoteResult = fetcher.fetchSpec(rootUrl, apiKey, packageName, certSha1)
-            Log.d(TAG, "fetchDiscovery: remoteResult=${if (remoteResult.isSuccess) "success" else "failure: ${remoteResult.exceptionOrNull()?.message}"}")
-
-            val finalDoc = remoteResult.fold(
-                onSuccess = { remoteDoc ->
-                    Log.d(TAG, "fetchDiscovery: remote doc '${remoteDoc.name}' with ${remoteDoc.resources.size} resources")
-                    if (virtualDoc != null) fetcher.mergeDocuments(remoteDoc, virtualDoc)
-                    else remoteDoc
-                },
-                onFailure = {
-                    Log.d(TAG, "fetchDiscovery: falling back to virtualDoc")
-                    virtualDoc
-                }
-            )
-
-            if (finalDoc != null) {
-                Log.d(TAG, "fetchDiscovery: showing '${finalDoc.name}' with ${finalDoc.resources.size} resources, rootUrl=${finalDoc.rootUrl}")
-                _uiState.update { it.copy(discovery = finalDoc, isLoading = false) }
-                autoValidateAndExecute(finalDoc)
-            } else {
-                val errMsg = remoteResult.exceptionOrNull()?.message
-                    ?: "No API specification found and no endpoints extracted"
-                Log.w(TAG, "fetchDiscovery: FAILED — $errMsg")
-                _uiState.update {
-                    it.copy(isLoading = false, error = errMsg)
-                }
+        if (finalDoc != null) {
+            Log.d(TAG, "fetchDiscovery: showing '${finalDoc.name}' with ${finalDoc.resources.size} resources, rootUrl=${finalDoc.rootUrl}")
+            _uiState.update { it.copy(discovery = finalDoc, isLoading = false) }
+            autoValidateAndExecute(finalDoc)
+        } else {
+            val errMsg = remoteResult.exceptionOrNull()?.message
+                ?: "No API specification found and no endpoints extracted"
+            Log.w(TAG, "fetchDiscovery: FAILED — $errMsg")
+            _uiState.update {
+                it.copy(isLoading = false, error = errMsg)
             }
         }
+    }
+
+    private fun extractHost(url: String): String = try {
+        java.net.URL(url).host.ifEmpty { url }
+    } catch (_: MalformedURLException) {
+        url
     }
 
     companion object {
@@ -209,16 +223,26 @@ class ApiExplorerViewModel(
         }
         collect(doc.resources)
 
-        // Prefer GET with no required path params
+        // Prefer GET with a concrete path and no required path params
         return allMethods
             .filter { it.httpMethod == "GET" }
-            .sortedBy { m -> m.parameters.count { it.value.required && it.value.location == "path" } }
+            .sortedWith(
+                compareBy<DiscoveryMethod> { it.path.isEmpty() }
+                    .thenBy { m -> m.parameters.count { it.value.required && it.value.location == "path" } }
+            )
             .firstOrNull()
-            ?: allMethods.firstOrNull { it.httpMethod == "GET" }
     }
 
     fun retry() {
-        fetchDiscovery(_uiState.value.selectedApiKey)
+        viewModelScope.launch {
+            val dex = analysisRepository.loadCachedDex(packageName)
+            if (certSha1 == null) {
+                certSha1 = withContext(Dispatchers.IO) {
+                    packageScanner.extractCertSha1(packageName)
+                }
+            }
+            fetchDiscoveryInternal(dex, _uiState.value.selectedApiKey)
+        }
     }
 
     fun selectApiKey(key: String) {
@@ -285,13 +309,13 @@ class ApiExplorerViewModel(
     class Factory(
         private val packageName: String,
         private val rootUrl: String,
-        private val certSha1: String? = null,
+        private val packageScanner: PackageScanner,
         private val fetcher: ApiSpecFetcher,
         private val analysisRepository: AnalysisRepository
     ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T {
-            return ApiExplorerViewModel(packageName, rootUrl, certSha1, fetcher, analysisRepository) as T
+            return ApiExplorerViewModel(packageName, rootUrl, packageScanner, fetcher, analysisRepository) as T
         }
     }
 }

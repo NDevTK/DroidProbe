@@ -6,6 +6,8 @@ import android.content.pm.PackageManager
 import android.content.pm.ProviderInfo
 import android.content.pm.ServiceInfo
 import android.os.Build
+import android.os.PatternMatcher
+import android.util.Log
 import com.droidprobe.app.data.model.ExportedComponent
 import com.droidprobe.app.data.model.IntentFilterInfo
 import com.droidprobe.app.data.model.ManifestAnalysis
@@ -34,9 +36,9 @@ class ManifestAnalyzer(private val packageManager: PackageManager) {
 
         val base = ManifestAnalysis(
             packageName = packageName,
-            activities = extractComponents(packageInfo.activities),
-            services = extractComponents(packageInfo.services),
-            receivers = extractComponents(packageInfo.receivers),
+            activities = extractComponents(packageInfo.activities, ComponentType.ACTIVITY),
+            services = extractComponents(packageInfo.services, ComponentType.SERVICE),
+            receivers = extractComponents(packageInfo.receivers, ComponentType.RECEIVER),
             providers = extractProviders(packageInfo.providers),
             customPermissions = packageInfo.permissions?.map { it.name } ?: emptyList()
         )
@@ -48,8 +50,8 @@ class ManifestAnalyzer(private val packageManager: PackageManager) {
                 if (parseResult.filters.isNotEmpty() || parseResult.aliasTargets.isNotEmpty()) {
                     return enrichWithBinaryFilters(base, parseResult)
                 }
-            } catch (_: Exception) {
-                // Fall back to PM-only result
+            } catch (e: Exception) {
+                Log.w(TAG, "Binary manifest parse failed for $packageName; falling back to PackageManager", e)
             }
         }
 
@@ -74,14 +76,19 @@ class ManifestAnalyzer(private val packageManager: PackageManager) {
                 val rawFilters = binaryFilters[component.name]
                 if (rawFilters != null && rawFilters.isNotEmpty()) {
                     enriched = enriched.copy(intentFilters = rawFilters.map { raw ->
+                        val authorities = if (raw.dataAuthorities.isNotEmpty()) {
+                            raw.dataAuthorities
+                        } else {
+                            raw.dataHosts.mapIndexed { i, host ->
+                                val port = raw.dataPorts.getOrNull(i)
+                                if (port != null) "$host:$port" else host
+                            }
+                        }
                         IntentFilterInfo(
                             actions = raw.actions,
                             categories = raw.categories,
                             dataSchemes = raw.dataSchemes,
-                            dataAuthorities = raw.dataHosts.mapIndexed { i, host ->
-                                val port = raw.dataPorts.getOrNull(i)
-                                if (port != null) "$host:$port" else host
-                            },
+                            dataAuthorities = authorities,
                             dataPaths = raw.dataPaths,
                             mimeTypes = raw.dataMimeTypes
                         )
@@ -98,7 +105,10 @@ class ManifestAnalyzer(private val packageManager: PackageManager) {
         )
     }
 
-    private fun extractComponents(components: Array<out ComponentInfo>?): List<ExportedComponent> {
+    private fun extractComponents(
+        components: Array<out ComponentInfo>?,
+        type: ComponentType
+    ): List<ExportedComponent> {
         if (components == null) return emptyList()
         return components.map { component ->
             ExportedComponent(
@@ -109,17 +119,11 @@ class ManifestAnalyzer(private val packageManager: PackageManager) {
                     is ServiceInfo -> component.permission
                     else -> null
                 },
-                intentFilters = extractIntentFilters(component),
-                targetActivity = (component as? ActivityInfo)?.targetActivity
+                intentFilters = queryFilters(component.packageName, component.name, type),
+                targetActivity = if (type == ComponentType.ACTIVITY) {
+                    (component as? ActivityInfo)?.targetActivity
+                } else null
             )
-        }
-    }
-
-    private fun extractIntentFilters(component: ComponentInfo): List<IntentFilterInfo> {
-        return when (component) {
-            is ActivityInfo -> queryFilters(component.packageName, component.name, ComponentType.ACTIVITY)
-            is ServiceInfo -> queryFilters(component.packageName, component.name, ComponentType.SERVICE)
-            else -> queryFilters(component.packageName, component.name, ComponentType.RECEIVER)
         }
     }
 
@@ -164,7 +168,8 @@ class ManifestAnalyzer(private val packageManager: PackageManager) {
                     )
                 }
             }
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to query intent filters for $packageName/$className", e)
             emptyList()
         }
     }
@@ -183,8 +188,12 @@ class ManifestAnalyzer(private val packageManager: PackageManager) {
                 pathPermissions = provider.pathPermissions?.map { pp ->
                     PathPermissionInfo(
                         path = pp.path ?: pp.readPermission ?: "unknown",
-                        type = when {
-                            pp.path != null -> "literal"
+                        type = when (pp.type) {
+                            PatternMatcher.PATTERN_LITERAL -> "literal"
+                            PatternMatcher.PATTERN_PREFIX -> "prefix"
+                            PatternMatcher.PATTERN_SIMPLE_GLOB -> "glob"
+                            PatternMatcher.PATTERN_ADVANCED_GLOB -> "advanced_glob"
+                            PatternMatcher.PATTERN_SUFFIX -> "suffix"
                             else -> "pattern"
                         },
                         readPermission = pp.readPermission,
@@ -193,5 +202,9 @@ class ManifestAnalyzer(private val packageManager: PackageManager) {
                 } ?: emptyList()
             )
         }
+    }
+
+    companion object {
+        private const val TAG = "ManifestAnalyzer"
     }
 }

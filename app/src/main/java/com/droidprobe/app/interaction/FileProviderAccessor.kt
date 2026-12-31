@@ -19,49 +19,77 @@ class FileProviderAccessor(private val contentResolver: ContentResolver) {
     )
 
     suspend fun probeUri(uri: Uri): FileInfo = withContext(Dispatchers.IO) {
-        // Check if the provider authority is reachable at all
-        val authority = uri.authority ?: ""
-        val client = contentResolver.acquireContentProviderClient(authority)
-        if (client == null) {
-            return@withContext FileInfo(uri, null, null, null, false, null, "Provider not found")
+        val authority = uri.authority
+        if (authority.isNullOrBlank()) {
+            return@withContext FileInfo(uri, null, null, null, false, null, "Missing authority")
         }
-        client.close()
 
-        // Provider exists — try to read file metadata individually
-        val mimeType = try { contentResolver.getType(uri) } catch (_: Exception) { null }
+        // Check if the provider authority exists without crashing this process if the remote dies
+        try {
+            val client = contentResolver.acquireUnstableContentProviderClient(authority)
+                ?: return@withContext FileInfo(uri, null, null, null, false, null, "Provider not found")
+            client.close()
+        } catch (e: Exception) {
+            return@withContext FileInfo(
+                uri = uri,
+                name = null,
+                size = null,
+                mimeType = null,
+                isAccessible = false,
+                previewText = null,
+                error = e.message ?: e.javaClass.simpleName
+            )
+        }
+
+        var lastError: String? = null
+        val mimeType = try {
+            contentResolver.getType(uri)
+        } catch (e: Exception) {
+            lastError = e.message ?: e.javaClass.simpleName
+            null
+        }
 
         var name: String? = null
         var size: Long? = null
+        var querySucceeded = false
         try {
             contentResolver.query(uri, null, null, null, null)?.use { cursor ->
+                querySucceeded = true
                 if (cursor.moveToFirst()) {
                     val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                    if (nameIdx >= 0) name = cursor.getString(nameIdx)
+                    if (nameIdx >= 0 && !cursor.isNull(nameIdx)) name = cursor.getString(nameIdx)
                     val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
-                    if (sizeIdx >= 0) size = cursor.getLong(sizeIdx)
+                    if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) size = cursor.getLong(sizeIdx)
                 }
             }
-        } catch (_: Exception) { }
+        } catch (e: Exception) {
+            lastError = e.message ?: e.javaClass.simpleName
+        }
 
         var preview: String? = null
+        var streamSucceeded = false
         try {
             contentResolver.openInputStream(uri)?.use { stream ->
+                streamSucceeded = true
                 val bytes = ByteArray(2048)
                 val read = stream.read(bytes)
                 if (read > 0) {
                     preview = String(bytes, 0, read, Charsets.UTF_8)
                 }
             }
-        } catch (_: Exception) { }
+        } catch (e: Exception) {
+            lastError = e.message ?: e.javaClass.simpleName
+        }
 
+        val accessible = streamSucceeded || querySucceeded
         FileInfo(
             uri = uri,
             name = name,
             size = size,
             mimeType = mimeType,
-            isAccessible = true,
+            isAccessible = accessible,
             previewText = preview,
-            error = null
+            error = if (accessible) null else (lastError ?: "Access denied or file not found")
         )
     }
 }

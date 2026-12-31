@@ -8,5 +8,6 @@ data class FileProviderInfo(
     val pathType: String,
     val path: String,
     val name: String,
-    val filePath: String? = null
+    val filePath: String? = null,
+    val storageRootHint: String? = null
 )

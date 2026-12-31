@@ -71,13 +71,13 @@ class DexDiagnosticTest {
             customPermissions = emptyList()
         )
 
-        val analysis = runBlocking { DexAnalyzer().analyze(tempFile.absolutePath, manifest) }
+        val analysis = runBlocking { DexAnalyzer().analyze(listOf(tempFile.absolutePath), manifest) }
 
         val sb = StringBuilder()
         sb.appendLine("=== API ENDPOINTS (${analysis.apiEndpoints.size}) ===")
         for (ep in analysis.apiEndpoints) {
             sb.appendLine("  [${ep.sourceType}] ${ep.httpMethod ?: "?"} ${ep.fullUrl}")
-            sb.appendLine("    base=${ep.baseUrl} path=${ep.path}")
+            sb.appendLine("    base=${ep.baseUrl} path=${ep.path} dynamic=${ep.isDynamicUrl} method=${ep.methodName}")
             sb.appendLine("    query=${ep.queryParams} path=${ep.pathParams} header=${ep.headerParams} body=${ep.hasBody}")
         }
 
@@ -85,7 +85,14 @@ class DexDiagnosticTest {
         for (uri in analysis.contentProviderUris) {
             sb.appendLine("  authority=${uri.authority} pattern=${uri.uriPattern} matchCode=${uri.matchCode}")
             sb.appendLine("    params=${uri.queryParameters} values=${uri.queryParameterValues} defaults=${uri.queryParameterDefaults}")
-            sb.appendLine("    source=${uri.sourceClass}")
+            sb.appendLine("    cols=${uri.associatedColumns} source=${uri.sourceClass}")
+        }
+
+        sb.appendLine("\n=== DEEP LINKS (${analysis.deepLinks.size}) ===")
+        for (dl in analysis.deepLinks) {
+            sb.appendLine("  scheme=${dl.scheme} host=${dl.host} pattern=${dl.uriPattern}")
+            sb.appendLine("    params=${dl.queryParameters} values=${dl.queryParameterValues} defaults=${dl.queryParameterDefaults}")
+            sb.appendLine("    source=${dl.sourceClass}")
         }
 
         sb.appendLine("\n=== SENSITIVE STRINGS (${analysis.sensitiveStrings.size}) ===")

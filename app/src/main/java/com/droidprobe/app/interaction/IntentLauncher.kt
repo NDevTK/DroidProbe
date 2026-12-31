@@ -39,8 +39,12 @@ class IntentLauncher(private val context: Context) {
     fun buildIntent(params: IntentParams): Intent {
         return Intent().apply {
             params.action?.takeIf { it.isNotBlank() }?.let { action = it }
-            params.data?.let { uri -> data = uri }
-            params.type?.takeIf { it.isNotBlank() }?.let { type = it }
+            val mimeType = params.type?.takeIf { it.isNotBlank() }
+            when {
+                params.data != null && mimeType != null -> setDataAndType(params.data, mimeType)
+                params.data != null -> data = params.data
+                mimeType != null -> type = mimeType
+            }
             if (!params.componentPackage.isNullOrBlank() && !params.componentClass.isNullOrBlank()) {
                 component = ComponentName(params.componentPackage, params.componentClass)
             }
@@ -96,12 +100,20 @@ class IntentLauncher(private val context: Context) {
         return try {
             val resultReceiver = object : BroadcastReceiver() {
                 override fun onReceive(ctx: Context?, intent: Intent?) {
-                    val extras = getResultExtras(true)
+                    val extras = getResultExtras(false)
                     val extraMap = mutableMapOf<String, String>()
                     extras?.let { bundle ->
-                        for (key in bundle.keySet()) {
-                            @Suppress("DEPRECATION")
-                            extraMap[key] = bundle.get(key)?.toString() ?: "null"
+                        try {
+                            for (key in bundle.keySet()) {
+                                @Suppress("DEPRECATION")
+                                extraMap[key] = try {
+                                    bundle.get(key)?.toString() ?: "null"
+                                } catch (e: Exception) {
+                                    "<unparcelable: ${e.javaClass.simpleName}>"
+                                }
+                            }
+                        } catch (e: Exception) {
+                            extraMap["<error>"] = "Failed to unparcel extras: ${e.message ?: e.javaClass.simpleName}"
                         }
                     }
                     onResult(BroadcastResult(

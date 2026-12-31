@@ -1,5 +1,6 @@
 package com.droidprobe.app.ui.scanner
 
+import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
@@ -93,12 +94,13 @@ class AppListViewModel(
                         app.packageName, app.sourceDir, app.versionCode, app.appName
                     )
                     analysisRepository.analyzeDex(
-                        apkPath = app.sourceDir,
+                        apkPaths = app.allApkPaths,
                         manifestAnalysis = manifest,
                         versionCode = app.versionCode,
                         appName = app.appName
                     )
-                } catch (_: Exception) {
+                } catch (e: Exception) {
+                    Log.w(TAG, "Bulk scan failed for ${app.packageName}", e)
                     failed++
                 }
                 scanned++
@@ -133,5 +135,9 @@ class AppListViewModel(
         override fun <T : ViewModel> create(modelClass: Class<T>): T {
             return AppListViewModel(appRepository, analysisRepository) as T
         }
+    }
+
+    companion object {
+        private const val TAG = "AppListVM"
     }
 }

@@ -1,15 +1,17 @@
 package com.droidprobe.app.data.repository
 
+import android.util.Log
 import com.droidprobe.app.analysis.dex.DexAnalyzer
 import com.droidprobe.app.analysis.manifest.ManifestAnalyzer
 import com.droidprobe.app.data.db.dao.AnalysisResultDao
 import com.droidprobe.app.data.db.entity.AnalysisResultEntity
+import com.droidprobe.app.data.model.CrossAppSummary
 import com.droidprobe.app.data.model.DexAnalysis
 import com.droidprobe.app.data.model.ManifestAnalysis
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import kotlinx.serialization.json.Json
 import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.ConcurrentHashMap
@@ -22,17 +24,15 @@ class AnalysisRepository(
     private val dao: AnalysisResultDao
 ) {
     companion object {
-        // ╔══════════════════════════════════════════════════════════════╗
-        // ║  BUMP THIS when analysis logic changes (extractors, CFG,   ║
-        // ║  collectors, manifest parsing). Invalidates ALL cached     ║
-        // ║  DEX/manifest results.                                     ║
-        // ╚══════════════════════════════════════════════════════════════╝
-        const val ANALYSIS_VERSION = 3
+        private const val TAG = "AnalysisRepository"
+
+        // Bump whenever analysis logic or serialized models change.
+        const val ANALYSIS_VERSION = 5
     }
 
     private val json = Json { ignoreUnknownKeys = true }
 
-    // In-memory cache so child screens can access results without re-analyzing
+    // In-memory cache backed by Room for process-death resilience
     private val dexCache = ConcurrentHashMap<String, DexAnalysis>()
     private val manifestCache = ConcurrentHashMap<String, ManifestAnalysis>()
 
@@ -56,7 +56,6 @@ class AnalysisRepository(
     ): ManifestAnalysis {
         manifestCache[packageName]?.let { return it }
 
-        // Check disk cache
         if (versionCode > 0) {
             val cached = withContext(Dispatchers.IO) { dao.getAnalysisResult(packageName) }
             if (cached != null &&
@@ -64,12 +63,11 @@ class AnalysisRepository(
                 cached.analysisVersion == ANALYSIS_VERSION
             ) {
                 try {
-                    val manifestStr = gzipDecompress(cached.manifestJson)
-                    val manifest = json.decodeFromString<ManifestAnalysis>(manifestStr)
+                    val manifest = json.decodeFromString<ManifestAnalysis>(gzipDecompress(cached.manifestJson))
                     manifestCache[packageName] = manifest
                     return manifest
-                } catch (_: Exception) {
-                    // Corrupted cache, re-analyze
+                } catch (e: Exception) {
+                    Log.w(TAG, "Failed to decode cached manifest for $packageName; re-analyzing", e)
                 }
             }
         }
@@ -77,19 +75,54 @@ class AnalysisRepository(
         return withContext(Dispatchers.IO) {
             manifestAnalyzer.analyze(packageName, apkPath).also { manifest ->
                 manifestCache[packageName] = manifest
-                // Persist manifest to disk cache
                 if (versionCode > 0) {
-                    persistResult(packageName, appName, versionCode, manifest, dexJson = null)
+                    persistResult(packageName, appName, versionCode, manifest, dex = null)
                 }
             }
         }
     }
 
-    fun getCachedManifest(packageName: String): ManifestAnalysis? = manifestCache[packageName]
-    fun getCachedDex(packageName: String): DexAnalysis? = dexCache[packageName]
+    /**
+     * Load cached ManifestAnalysis from memory, falling back to Room after process death.
+     */
+    suspend fun loadCachedManifest(packageName: String): ManifestAnalysis? {
+        manifestCache[packageName]?.let { return it }
+        return withContext(Dispatchers.IO) {
+            val cached = dao.getAnalysisResult(packageName) ?: return@withContext null
+            if (cached.analysisVersion != ANALYSIS_VERSION) return@withContext null
+            try {
+                json.decodeFromString<ManifestAnalysis>(gzipDecompress(cached.manifestJson)).also {
+                    manifestCache[packageName] = it
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to restore cached manifest for $packageName", e)
+                null
+            }
+        }
+    }
+
+    /**
+     * Load cached DexAnalysis from memory, falling back to Room after process death.
+     */
+    suspend fun loadCachedDex(packageName: String): DexAnalysis? {
+        dexCache[packageName]?.let { return it }
+        return withContext(Dispatchers.IO) {
+            val cached = dao.getAnalysisResult(packageName) ?: return@withContext null
+            if (cached.analysisVersion != ANALYSIS_VERSION) return@withContext null
+            val bytes = cached.dexJson ?: return@withContext null
+            try {
+                json.decodeFromString<DexAnalysis>(gzipDecompress(bytes)).also {
+                    dexCache[packageName] = it
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to restore cached DEX analysis for $packageName", e)
+                null
+            }
+        }
+    }
 
     suspend fun analyzeDex(
-        apkPath: String,
+        apkPaths: List<String>,
         manifestAnalysis: ManifestAnalysis,
         versionCode: Long = 0,
         appName: String = "",
@@ -97,7 +130,6 @@ class AnalysisRepository(
     ): DexAnalysis {
         val packageName = manifestAnalysis.packageName
 
-        // Check disk cache
         if (versionCode > 0) {
             val cached = withContext(Dispatchers.IO) { dao.getAnalysisResult(packageName) }
             if (cached != null &&
@@ -106,21 +138,19 @@ class AnalysisRepository(
                 cached.dexJson != null
             ) {
                 try {
-                    val dexStr = gzipDecompress(cached.dexJson)
-                    val dex = json.decodeFromString<DexAnalysis>(dexStr)
+                    val dex = json.decodeFromString<DexAnalysis>(gzipDecompress(cached.dexJson))
                     dexCache[packageName] = dex
                     return dex
-                } catch (_: Exception) {
-                    // Corrupted cache, re-analyze
+                } catch (e: Exception) {
+                    Log.w(TAG, "Failed to decode cached DEX analysis for $packageName; re-analyzing", e)
                 }
             }
         }
 
-        return dexAnalyzer.analyze(apkPath, manifestAnalysis, onProgress).also { dex ->
+        return dexAnalyzer.analyze(apkPaths, manifestAnalysis, onProgress).also { dex ->
             dexCache[packageName] = dex
-            // Persist to disk cache
             if (versionCode > 0) {
-                persistResult(packageName, appName, versionCode, manifestAnalysis, gzipCompress(json.encodeToString(dex)))
+                persistResult(packageName, appName, versionCode, manifestAnalysis, dex = dex)
             }
         }
     }
@@ -130,9 +160,14 @@ class AnalysisRepository(
         appName: String,
         versionCode: Long,
         manifest: ManifestAnalysis,
-        dexJson: ByteArray?
+        dex: DexAnalysis?
     ) {
         withContext(Dispatchers.IO) {
+            val dexBytes = dex?.let { gzipCompress(json.encodeToString(it)) }
+            val summaryBytes = dex?.let {
+                val summary = CrossAppSummary.fromAnalysis(packageName, appName, it)
+                gzipCompress(json.encodeToString(summary))
+            }
             dao.insertAnalysisResult(
                 AnalysisResultEntity(
                     packageName = packageName,
@@ -140,43 +175,26 @@ class AnalysisRepository(
                     versionCode = versionCode,
                     analysisVersion = ANALYSIS_VERSION,
                     manifestJson = gzipCompress(json.encodeToString(manifest)),
-                    dexJson = dexJson,
+                    dexJson = dexBytes,
+                    crossAppSummaryJson = summaryBytes,
                     analyzedAt = System.currentTimeMillis()
                 )
             )
         }
     }
 
-    suspend fun getCachedResult(packageName: String): AnalysisResultEntity? {
-        return withContext(Dispatchers.IO) {
-            dao.getAnalysisResult(packageName)
-        }
-    }
-
     /**
-     * Cross-app data for a single other app. Holds only the fields needed for
-     * intent learning and chain detection, avoiding full deserialization costs.
+     * Load compact CrossAppSummary projections for all analyzed apps except [excludePackage],
+     * avoiding loading or deserializing full ManifestAnalysis or DexAnalysis blobs.
      */
-    data class CrossAppData(
-        val packageName: String,
-        val appName: String,
-        val manifest: ManifestAnalysis,
-        val dex: DexAnalysis
-    )
-
-    /**
-     * Load all analyzed apps except [excludePackage] from the DB.
-     * Returns deserialized manifest+dex pairs for cross-app queries.
-     */
-    suspend fun getAllCrossAppData(excludePackage: String): List<CrossAppData> {
+    suspend fun getCrossAppSummaries(excludePackage: String): List<CrossAppSummary> {
         return withContext(Dispatchers.IO) {
-            val entities = dao.getAllAnalyzedExcept(ANALYSIS_VERSION, excludePackage)
-            entities.mapNotNull { entity ->
+            val rows = dao.getCrossAppSummariesExcept(ANALYSIS_VERSION, excludePackage)
+            rows.mapNotNull { row ->
                 try {
-                    val manifest = json.decodeFromString<ManifestAnalysis>(gzipDecompress(entity.manifestJson))
-                    val dex = json.decodeFromString<DexAnalysis>(gzipDecompress(entity.dexJson!!))
-                    CrossAppData(entity.packageName, entity.appName, manifest, dex)
-                } catch (_: Exception) {
+                    json.decodeFromString<CrossAppSummary>(gzipDecompress(row.crossAppSummaryJson))
+                } catch (e: Exception) {
+                    Log.w(TAG, "Failed to decode cross-app summary for ${row.packageName}", e)
                     null
                 }
             }

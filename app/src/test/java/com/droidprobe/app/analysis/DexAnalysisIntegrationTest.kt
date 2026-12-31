@@ -2,7 +2,6 @@ package com.droidprobe.app.analysis
 
 import com.droidprobe.app.analysis.dex.DexAnalyzer
 import com.droidprobe.app.data.model.*
-import com.droidprobe.app.data.repository.AnalysisRepository
 import com.droidprobe.app.interaction.ApiSpecFetcher
 import com.google.common.truth.Truth.assertThat
 import kotlinx.coroutines.runBlocking
@@ -36,7 +35,7 @@ class DexAnalysisIntegrationTest {
             manifest = buildManifestAnalysis()
 
             analysis = runBlocking {
-                DexAnalyzer().analyze(tempFile.absolutePath, manifest)
+                DexAnalyzer().analyze(listOf(tempFile.absolutePath), manifest)
             }
         }
 
@@ -672,7 +671,7 @@ class DexAnalysisIntegrationTest {
 
     @Test
     fun `deep link activity query params detected via orphan propagation`() {
-        val deepLinkUris = analysis.contentProviderUris.filter {
+        val deepLinkUris = analysis.deepLinks.filter {
             it.uriPattern.contains("testapp://open")
         }
         assertThat(deepLinkUris).isNotEmpty()
@@ -691,7 +690,7 @@ class DexAnalysisIntegrationTest {
 
     @Test
     fun `BulkParamReader detects params via getQueryParameterNames and Map get`() {
-        val bulkUris = analysis.contentProviderUris.filter {
+        val bulkUris = analysis.deepLinks.filter {
             it.uriPattern.contains("myapp://profile")
         }
         assertThat(bulkUris).isNotEmpty()
@@ -900,8 +899,8 @@ class DexAnalysisIntegrationTest {
 
     @Test
     fun `deep link params NOT in content provider params`() {
+        assertThat(analysis.contentProviderUris.all { it.uriPattern.startsWith("content://") }).isTrue()
         val providerParams = analysis.contentProviderUris
-            .filter { it.uriPattern.startsWith("content://") }
             .flatMap { it.queryParameters }.toSet()
         assertThat(providerParams).containsNoneOf("screen", "id")
     }
@@ -915,8 +914,7 @@ class DexAnalysisIntegrationTest {
 
     @Test
     fun `content provider params NOT appearing as deep link params`() {
-        val deepLinkParams = analysis.contentProviderUris
-            .filter { !it.uriPattern.startsWith("content://") }
+        val deepLinkParams = analysis.deepLinks
             .flatMap { it.queryParameters }.toSet()
         assertThat(deepLinkParams).containsNoneOf("filter", "sort_by", "sender", "limit")
     }
@@ -1043,7 +1041,7 @@ class DexAnalysisIntegrationTest {
 
     @Test
     fun `DeepLinkHandler ref param linked to deeplink URI`() {
-        val deepLinkUris = analysis.contentProviderUris.filter {
+        val deepLinkUris = analysis.deepLinks.filter {
             it.uriPattern == "myapp://deeplink/home"
         }
         assertThat(deepLinkUris).isNotEmpty()
@@ -1052,7 +1050,7 @@ class DexAnalysisIntegrationTest {
 
     @Test
     fun `ref param NOT on testapp open URI`() {
-        val openUris = analysis.contentProviderUris.filter {
+        val openUris = analysis.deepLinks.filter {
             it.uriPattern == "testapp://open"
         }
         assertThat(openUris).isNotEmpty()
@@ -1068,8 +1066,8 @@ class DexAnalysisIntegrationTest {
     // ==================== Group D: Activity-alias ====================
 
     @Test
-    fun `customscheme action open detected as content provider URI`() {
-        val uris = analysis.contentProviderUris.filter {
+    fun `customscheme action open detected as deep link URI`() {
+        val uris = analysis.deepLinks.filter {
             it.uriPattern == "customscheme://action/open"
         }
         assertThat(uris).isNotEmpty()
@@ -1077,8 +1075,8 @@ class DexAnalysisIntegrationTest {
     }
 
     @Test
-    fun `myapp deeplink home detected as content provider URI`() {
-        val uris = analysis.contentProviderUris.filter {
+    fun `myapp deeplink home detected as deep link URI`() {
+        val uris = analysis.deepLinks.filter {
             it.uriPattern == "myapp://deeplink/home"
         }
         assertThat(uris).isNotEmpty()
@@ -1088,7 +1086,7 @@ class DexAnalysisIntegrationTest {
     @Test
     fun `deep link URIs correctly paired by gated CFG`() {
         // myapp://deeplink/home should exist but myapp://deeplink/open should NOT
-        val patterns = analysis.contentProviderUris.map { it.uriPattern }.toSet()
+        val patterns = analysis.deepLinks.map { it.uriPattern }.toSet()
         assertThat(patterns).contains("myapp://deeplink/home")
         assertThat(patterns).contains("customscheme://action/open")
         assertThat(patterns).doesNotContain("myapp://deeplink/open")
@@ -1401,7 +1399,7 @@ class DexAnalysisIntegrationTest {
 
     @Test
     fun `myapp deeplink home has ref param`() {
-        val uri = analysis.contentProviderUris.find {
+        val uri = analysis.deepLinks.find {
             it.uriPattern == "myapp://deeplink/home"
         }
         assertThat(uri).isNotNull()
@@ -1410,7 +1408,7 @@ class DexAnalysisIntegrationTest {
 
     @Test
     fun `customscheme action open does NOT have ref param`() {
-        val uri = analysis.contentProviderUris.find {
+        val uri = analysis.deepLinks.find {
             it.uriPattern == "customscheme://action/open"
         }
         assertThat(uri).isNotNull()
@@ -1419,7 +1417,7 @@ class DexAnalysisIntegrationTest {
 
     @Test
     fun `ref param appears on exactly one deep link URI`() {
-        val urisWithRef = analysis.contentProviderUris.filter {
+        val urisWithRef = analysis.deepLinks.filter {
             it.queryParameters.contains("ref")
         }
         assertThat(urisWithRef).hasSize(1)
@@ -1937,8 +1935,8 @@ class DexAnalysisIntegrationTest {
 
     @Test
     fun `BulkParamReader params are exactly user_id action referrer`() {
-        val uris = analysis.contentProviderUris.filter {
-            it.sourceClass?.contains("BulkParamReader") == true
+        val uris = analysis.deepLinks.filter {
+            it.sourceClass.contains("BulkParamReader")
         }
         val allParams = uris.flatMap { it.queryParameters }.toSet()
         assertThat(allParams).containsAtLeast("user_id", "action", "referrer")
@@ -2409,10 +2407,9 @@ class DexAnalysisIntegrationTest {
 
     // ==================== Cross-App SecurityAnalyzer ====================
 
-    private fun selfAsCrossAppData() = AnalysisRepository.CrossAppData(
+    private fun selfAsCrossAppSummary() = CrossAppSummary.fromAnalysis(
         packageName = PKG,
         appName = "TestApp",
-        manifest = manifest,
         dex = analysis
     )
 
@@ -2426,7 +2423,7 @@ class DexAnalysisIntegrationTest {
     fun `cross-app shared secrets detected when same app appears as other`() {
         // Using testapp as both target and other: identical sensitiveStrings → shared secrets
         assertThat(analysis.sensitiveStrings).isNotEmpty()
-        val warnings = SecurityAnalyzer().analyzeCrossApp(manifest, analysis, listOf(selfAsCrossAppData()))
+        val warnings = SecurityAnalyzer().analyzeCrossApp(manifest, analysis, listOf(selfAsCrossAppSummary()))
         val sharedSecretWarnings = warnings.filter { it.category == "SHARED_SECRET" }
         assertThat(sharedSecretWarnings).isNotEmpty()
         assertThat(sharedSecretWarnings.first().severity).isEqualTo(SecurityWarning.Severity.MEDIUM)
@@ -2438,7 +2435,7 @@ class DexAnalysisIntegrationTest {
         // Testapp has ContentResolver.call() targeting its own provider authorities
         val exportedAuthorities = manifest.providers.filter { it.isExported }.map { it.authority }
         assertThat(exportedAuthorities).isNotEmpty()
-        val warnings = SecurityAnalyzer().analyzeCrossApp(manifest, analysis, listOf(selfAsCrossAppData()))
+        val warnings = SecurityAnalyzer().analyzeCrossApp(manifest, analysis, listOf(selfAsCrossAppSummary()))
         val providerWarnings = warnings.filter { it.category == "CROSS_APP_PROVIDER_ACCESS" }
         assertThat(providerWarnings).isNotEmpty()
         assertThat(providerWarnings.first().evidence!!).contains(PKG)
@@ -2448,7 +2445,7 @@ class DexAnalysisIntegrationTest {
     fun `cross-app intent redirection chain not triggered without matching sender`() {
         // IntentRedirectActivity exists but no testapp class sends intents to its action,
         // so chain detection should NOT produce CHAIN_INTENT_REDIRECT for self-reference
-        val warnings = SecurityAnalyzer().analyzeCrossApp(manifest, analysis, listOf(selfAsCrossAppData()))
+        val warnings = SecurityAnalyzer().analyzeCrossApp(manifest, analysis, listOf(selfAsCrossAppSummary()))
         val chainWarnings = warnings.filter { it.category == "CHAIN_INTENT_REDIRECT" }
         // Either empty or only if testapp actually has putExtra targeting the redirect action
         for (w in chainWarnings) {
@@ -2459,7 +2456,7 @@ class DexAnalysisIntegrationTest {
 
     @Test
     fun `cross-app warnings have valid structure`() {
-        val warnings = SecurityAnalyzer().analyzeCrossApp(manifest, analysis, listOf(selfAsCrossAppData()))
+        val warnings = SecurityAnalyzer().analyzeCrossApp(manifest, analysis, listOf(selfAsCrossAppSummary()))
         for (warning in warnings) {
             assertThat(warning.severity).isNotNull()
             assertThat(warning.category).isNotEmpty()
@@ -2470,7 +2467,7 @@ class DexAnalysisIntegrationTest {
 
     @Test
     fun `cross-app warnings are sorted by severity then category`() {
-        val warnings = SecurityAnalyzer().analyzeCrossApp(manifest, analysis, listOf(selfAsCrossAppData()))
+        val warnings = SecurityAnalyzer().analyzeCrossApp(manifest, analysis, listOf(selfAsCrossAppSummary()))
         if (warnings.size > 1) {
             for (i in 0 until warnings.size - 1) {
                 val curr = warnings[i]
@@ -3046,6 +3043,42 @@ class DexAnalysisIntegrationTest {
         val metaCols = queryMetaOps.flatMap { it.projectionColumns }.toSet()
         assertThat(metaCols).doesNotContain("title")
         assertThat(metaCols).doesNotContain("body")
+    }
+
+    // ==================== Typed DeepLinks, Match-Code Columns, Storage Root Hints ====================
+
+    @Test
+    fun `contentProviderUris and deepLinks are cleanly separated`() {
+        assertThat(analysis.contentProviderUris).isNotEmpty()
+        assertThat(analysis.deepLinks).isNotEmpty()
+        assertThat(analysis.contentProviderUris.all { it.uriPattern.startsWith("content://") }).isTrue()
+        assertThat(analysis.deepLinks.none { it.uriPattern.startsWith("content://") }).isTrue()
+    }
+
+    @Test
+    fun `QueryMetadataProvider columns are scoped per UriMatcher match code`() {
+        val queryMetaUris = urisForAuthority("$PKG.querymeta")
+        val accountsUri = queryMetaUris.find { it.uriPattern.endsWith("/accounts") }
+        val messagesUri = queryMetaUris.find { it.uriPattern.endsWith("/messages") }
+        assertThat(accountsUri).isNotNull()
+        assertThat(messagesUri).isNotNull()
+
+        assertThat(accountsUri!!.associatedColumns).containsAtLeast("_id", "display_name", "email", "account_type")
+        assertThat(accountsUri.associatedColumns).containsNoneOf("subject", "sender", "timestamp")
+
+        assertThat(messagesUri!!.associatedColumns).containsAtLeast("_id", "subject", "sender", "timestamp")
+        assertThat(messagesUri.associatedColumns).containsNoneOf("display_name", "email", "account_type")
+    }
+
+    @Test
+    fun `FileHelper code references include accurate storageRootHint`() {
+        val codeRefs = analysis.fileProviderPaths.filter { it.pathType == "code-reference" }
+        val reportRef = codeRefs.find { it.filePath?.contains("report.pdf") == true }
+        val csvRef = codeRefs.find { it.filePath?.contains("data.csv") == true }
+        assertThat(reportRef).isNotNull()
+        assertThat(reportRef!!.storageRootHint).isEqualTo("files-path")
+        assertThat(csvRef).isNotNull()
+        assertThat(csvRef!!.storageRootHint).isEqualTo("cache-path")
     }
 
 }

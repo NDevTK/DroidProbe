@@ -12,6 +12,7 @@ data class AnalysisResultEntity(
     val analysisVersion: Int,
     val manifestJson: ByteArray,
     val dexJson: ByteArray?,
+    val crossAppSummaryJson: ByteArray?,
     val analyzedAt: Long
 ) {
     override fun equals(other: Any?): Boolean {
@@ -19,5 +20,6 @@ data class AnalysisResultEntity(
         if (other !is AnalysisResultEntity) return false
         return packageName == other.packageName
     }
+
     override fun hashCode(): Int = packageName.hashCode()
 }

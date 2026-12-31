@@ -10,6 +10,7 @@ import com.android.tools.smali.dexlib2.iface.instruction.TwoRegisterInstruction
 import com.android.tools.smali.dexlib2.iface.instruction.formats.Instruction35c
 import com.android.tools.smali.dexlib2.iface.instruction.formats.Instruction3rc
 import com.android.tools.smali.dexlib2.iface.instruction.OffsetInstruction
+import com.android.tools.smali.dexlib2.iface.instruction.WideLiteralInstruction
 import com.android.tools.smali.dexlib2.iface.instruction.formats.PackedSwitchPayload
 import com.android.tools.smali.dexlib2.iface.instruction.formats.SparseSwitchPayload
 import com.android.tools.smali.dexlib2.iface.reference.FieldReference
@@ -84,14 +85,23 @@ object ForwardValueScanner {
             var nextReg = trackedReg
             var enqueue = true
 
-            // Track move-object: follow the value to its new register
-            if (instr.opcode == Opcode.MOVE_OBJECT || instr.opcode == Opcode.MOVE_OBJECT_FROM16 ||
-                instr.opcode == Opcode.MOVE_OBJECT_16
-            ) {
-                if (instr is TwoRegisterInstruction && instr.registerB == trackedReg) {
-                    nextReg = instr.registerA
+            // Track move-object: handle both aliasing (src == tracked) and overwrite (dst == tracked)
+            if (DexUtils.isMoveObject(instr.opcode) && instr is TwoRegisterInstruction) {
+                when {
+                    instr.registerB == trackedReg -> {
+                        // Value copied into registerA; both registerA and original trackedReg now hold it
+                        enqueueRegSuccessors(queue, visited, successors, i, instr.registerA)
+                        if (instr.registerA != trackedReg) {
+                            enqueueRegSuccessors(queue, visited, successors, i, trackedReg)
+                        }
+                    }
+                    instr.registerA == trackedReg -> {
+                        // Tracked register was overwritten with an unrelated register — kill this path
+                    }
+                    else -> {
+                        enqueueRegSuccessors(queue, visited, successors, i, trackedReg)
+                    }
                 }
-                enqueueRegSuccessors(queue, visited, successors, i, nextReg)
                 continue
             }
 
@@ -106,19 +116,24 @@ object ForwardValueScanner {
             // (we want to keep tracking the original Uri/String register).
             if (instr.opcode == Opcode.MOVE_RESULT_OBJECT && instr is OneRegisterInstruction && i > 0) {
                 val prev = instructions[i - 1]
-                val skipUpdate = prev is ReferenceInstruction && run {
-                    val ref = prev.reference
-                    ref is MethodReference && (
-                        (ref.definingClass == "Landroid/net/Uri;" &&
-                            ref.name in URI_COMPONENT_METHODS && ref.parameterTypes.isEmpty()) ||
-                        (ref.definingClass == "Ljava/lang/String;" &&
-                            ref.name == "hashCode" && ref.parameterTypes.isEmpty())
-                    )
+                val prevRef = (prev as? ReferenceInstruction)?.reference as? MethodReference
+                val skipUpdate = prevRef != null && (
+                    (prevRef.definingClass == "Landroid/net/Uri;" &&
+                        prevRef.name in URI_COMPONENT_METHODS && prevRef.parameterTypes.isEmpty()) ||
+                    (prevRef.definingClass == "Ljava/lang/String;" &&
+                        prevRef.name == "hashCode" && prevRef.parameterTypes.isEmpty())
+                )
+                val prevArg0 = DexUtils.getArgReg(prev, 0)
+                if (!skipUpdate && prevArg0 == trackedReg) {
+                    enqueueRegSuccessors(queue, visited, successors, i, instr.registerA)
+                    if (instr.registerA != trackedReg) {
+                        enqueueRegSuccessors(queue, visited, successors, i, trackedReg)
+                    }
+                } else if (instr.registerA == trackedReg) {
+                    // Tracked register was overwritten by an unrelated return value — kill this path
+                } else {
+                    enqueueRegSuccessors(queue, visited, successors, i, trackedReg)
                 }
-                if (!skipUpdate && prev is Instruction35c && prev.registerC == trackedReg) {
-                    nextReg = instr.registerA
-                }
-                enqueueRegSuccessors(queue, visited, successors, i, nextReg)
                 continue
             }
 
@@ -135,38 +150,36 @@ object ForwardValueScanner {
                 continue
             }
 
-            // Stop THIS PATH if tracked register is overwritten
-            if (instr.opcode.setsRegister() && instr is OneRegisterInstruction &&
-                instr.registerA == trackedReg
-            ) {
-                // Don't enqueue successors — register is dead on this path
+            // Stop THIS PATH if tracked register is overwritten (including wide register pairs)
+            if (DexUtils.overwritesRegister(instr, trackedReg)) {
                 continue
             }
 
-            // Process method calls for value detection
-            if (instr is ReferenceInstruction && instr is Instruction35c) {
+            // Process method calls for value detection (supports both Instruction35c and Instruction3rc)
+            if (instr is ReferenceInstruction && (instr is Instruction35c || instr is Instruction3rc)) {
                 val ref = instr.reference
                 if (ref is MethodReference) {
                     val regStrings = cfgStrings[i]
+                    val arg0 = DexUtils.getArgReg(instr, 0)
+                    val arg1 = DexUtils.getArgReg(instr, 1)
                     if (regStrings != null) {
                         // Integer.parseInt(String) or Integer.valueOf(String)
                         if (ref.definingClass == "Ljava/lang/Integer;" &&
                             (ref.name == "parseInt" || ref.name == "valueOf") &&
-                            ref.parameterTypes.size == 1 && instr.registerC == trackedReg
+                            ref.parameterTypes.size == 1 && arg0 == trackedReg
                         ) {
                             detectedType = "int"
                             val intReg = getMoveResultRegister(instructions, i)
                             if (intReg != null) {
                                 convertedResultReg = intReg
                                 convertedResultIndex = i + 2
-                                nextReg = intReg
                             }
                         }
 
                         // Boolean.parseBoolean(String)
                         if (ref.definingClass == "Ljava/lang/Boolean;" &&
                             ref.name == "parseBoolean" && ref.parameterTypes.size == 1 &&
-                            instr.registerC == trackedReg
+                            arg0 == trackedReg
                         ) {
                             detectedType = "boolean"
                             values.addAll(listOf("true", "false"))
@@ -175,7 +188,7 @@ object ForwardValueScanner {
                         // Uri.getHost / getScheme / getPath on a parsed Uri register
                         if (ref.definingClass == "Landroid/net/Uri;" &&
                             ref.name in URI_COMPONENT_METHODS &&
-                            ref.parameterTypes.isEmpty() && instr.registerC == trackedReg
+                            ref.parameterTypes.isEmpty() && arg0 == trackedReg
                         ) {
                             val componentReg = getMoveResultRegister(instructions, i)
                             if (componentReg != null) {
@@ -183,15 +196,15 @@ object ForwardValueScanner {
                                     values, instructions, i + 2, componentReg, cfgStrings, ref.name, successors
                                 )
                             }
-                            // Keep tracking the Uri register (nextReg unchanged)
                         }
 
                         // String.hashCode() — compiled string switch: hashCode → switch → equals branches
                         if (ref.definingClass == "Ljava/lang/String;" && ref.name == "hashCode" &&
-                            ref.parameterTypes.isEmpty() && instr.registerC == trackedReg
+                            ref.parameterTypes.isEmpty() && arg0 == trackedReg
                         ) {
-                            values.addAll(scanStringSwitchValues(instructions, i + 1, trackedReg, cfgStrings))
-                            // Switch values collected exhaustively from entire method — stop this path
+                            values.addAll(
+                                scanStringSwitchValues(instructions, i + 1, trackedReg, cfgStrings, successors)
+                            )
                             enqueue = false
                         }
 
@@ -199,40 +212,40 @@ object ForwardValueScanner {
                         if (ref.definingClass == "Ljava/lang/String;" &&
                             (ref.name == "equals" || ref.name == "equalsIgnoreCase")
                         ) {
-                            extractComparedValue(instr, trackedReg, regStrings)?.let { values.add(it) }
+                            extractComparedValue(arg0, arg1, trackedReg, regStrings)?.let { values.add(it) }
                         }
 
                         // TextUtils.equals
                         if (ref.definingClass == "Landroid/text/TextUtils;" && ref.name == "equals") {
-                            extractComparedValue(instr, trackedReg, regStrings)?.let { values.add(it) }
+                            extractComparedValue(arg0, arg1, trackedReg, regStrings)?.let { values.add(it) }
                         }
 
                         // Objects.equals (desugared j$.util.Objects or java.util.Objects) — 2-param static
                         if (ref.name == "equals" && ref.parameterTypes.size == 2 &&
                             ref.definingClass.endsWith("/Objects;")
                         ) {
-                            extractComparedValue(instr, trackedReg, regStrings)?.let { values.add(it) }
+                            extractComparedValue(arg0, arg1, trackedReg, regStrings)?.let { values.add(it) }
                         }
 
                         // Kotlin == compiles to Intrinsics.areEqual(Object, Object) — 2-param static
                         if (ref.name == "areEqual" && ref.parameterTypes.size == 2 &&
                             ref.definingClass == "Lkotlin/jvm/internal/Intrinsics;"
                         ) {
-                            extractComparedValue(instr, trackedReg, regStrings)?.let { values.add(it) }
+                            extractComparedValue(arg0, arg1, trackedReg, regStrings)?.let { values.add(it) }
                         }
 
                         // String.startsWith (Java direct call)
                         if (ref.definingClass == "Ljava/lang/String;" && ref.name == "startsWith" &&
-                            ref.parameterTypes.size == 1 && instr.registerC == trackedReg
+                            ref.parameterTypes.size == 1 && arg0 == trackedReg && arg1 != null
                         ) {
-                            regStrings[instr.registerD]?.let { values.add(it) }
+                            regStrings[arg1]?.let { values.add(it) }
                         }
                         // Kotlin StringsKt.startsWith$default(self, prefix, ignoreCase, flags, handler)
                         if (ref.definingClass == "Lkotlin/text/StringsKt;" &&
                             ref.name == "startsWith\$default" &&
-                            instr.registerC == trackedReg
+                            arg0 == trackedReg && arg1 != null
                         ) {
-                            regStrings[instr.registerD]?.let { values.add(it) }
+                            regStrings[arg1]?.let { values.add(it) }
                         }
                     }
                 }
@@ -253,55 +266,73 @@ object ForwardValueScanner {
      * - packed-switch / sparse-switch → extract all case keys
      * - if-eq / if-ne vs int constant → extract compared value
      *
-     * Stops each path when the result register is overwritten.
+     * Tracks `move` aliases and stops each path when the tracked register is overwritten.
      */
     fun scanIntValues(
         instructions: List<Instruction>,
         startIndex: Int,
         resultReg: Int,
-        successors: Array<IntArray>
+        successors: Array<IntArray>,
+        cfgInts: Array<Map<Int, Int>?>
     ): List<String> {
         val values = mutableSetOf<String>()
-        val visited = mutableSetOf<Int>()
-        val queue = ArrayDeque<Int>()
+        val visited = mutableSetOf<RegState>()
+        val queue = ArrayDeque<RegState>()
 
         if (startIndex in instructions.indices) {
-            queue.add(startIndex)
-            visited.add(startIndex)
+            val initial = RegState(startIndex, resultReg)
+            queue.add(initial)
+            visited.add(initial)
         }
 
         while (queue.isNotEmpty()) {
-            val i = queue.removeFirst()
+            val (i, trackedReg) = queue.removeFirst()
             val instr = instructions[i]
 
-            // Stop this path if result register is overwritten
-            if (instr.opcode.setsRegister() && instr is OneRegisterInstruction &&
-                instr.registerA == resultReg
-            ) {
+            // Track int move aliases and overwrite kills
+            if (DexUtils.isMoveInt(instr.opcode) && instr is TwoRegisterInstruction) {
+                when {
+                    instr.registerB == trackedReg -> {
+                        enqueueRegSuccessors(queue, visited, successors, i, instr.registerA)
+                        if (instr.registerA != trackedReg) {
+                            enqueueRegSuccessors(queue, visited, successors, i, trackedReg)
+                        }
+                    }
+                    instr.registerA == trackedReg -> {
+                        // Overwritten with unrelated value — kill this path
+                    }
+                    else -> {
+                        enqueueRegSuccessors(queue, visited, successors, i, trackedReg)
+                    }
+                }
                 continue
             }
 
-            // packed-switch / sparse-switch on result register
+            // Stop this path if tracked register is overwritten (including wide pairs)
+            if (DexUtils.overwritesRegister(instr, trackedReg)) {
+                continue
+            }
+
+            // packed-switch / sparse-switch on tracked register
             if (instr.opcode == Opcode.PACKED_SWITCH || instr.opcode == Opcode.SPARSE_SWITCH) {
-                if (instr is OneRegisterInstruction && instr.registerA == resultReg) {
+                if (instr is OneRegisterInstruction && instr.registerA == trackedReg) {
                     findSwitchPayload(instructions, i)?.let { keys ->
                         values.addAll(keys.map { it.toString() })
                     }
-                    // Found switch — don't continue on this path
                     continue
                 }
             }
 
-            // if-eq / if-ne comparisons with int constants
+            // if-eq / if-ne comparisons with CFG-resolved int constants
             if (instr.opcode == Opcode.IF_EQ || instr.opcode == Opcode.IF_NE) {
                 if (instr is TwoRegisterInstruction) {
                     val otherReg = when {
-                        instr.registerA == resultReg -> instr.registerB
-                        instr.registerB == resultReg -> instr.registerA
+                        instr.registerA == trackedReg -> instr.registerB
+                        instr.registerB == trackedReg -> instr.registerA
                         else -> null
                     }
                     if (otherReg != null) {
-                        resolveIntFromRegister(instructions, i, otherReg)?.let {
+                        cfgInts[i]?.get(otherReg)?.let {
                             values.add(it.toString())
                         }
                     }
@@ -310,39 +341,14 @@ object ForwardValueScanner {
 
             // if-eqz / if-nez: implicit comparison to 0
             if (instr.opcode == Opcode.IF_EQZ || instr.opcode == Opcode.IF_NEZ) {
-                if (instr is OneRegisterInstruction && instr.registerA == resultReg) {
+                if (instr is OneRegisterInstruction && instr.registerA == trackedReg) {
                     values.add("0")
                 }
             }
 
-            // Enqueue successors
-            for (s in successors[i]) {
-                if (visited.add(s)) queue.add(s)
-            }
+            enqueueRegSuccessors(queue, visited, successors, i, trackedReg)
         }
         return values.toList()
-    }
-
-    /**
-     * Backward scan to resolve an int constant loaded into [register]
-     * at or before [fromIndex].
-     */
-    fun resolveIntFromRegister(
-        instructions: List<Instruction>,
-        fromIndex: Int,
-        register: Int,
-        window: Int = 30
-    ): Int? {
-        for (j in fromIndex - 1 downTo maxOf(0, fromIndex - window)) {
-            val prev = instructions[j]
-            if (prev.opcode in CONST_INT_OPCODES &&
-                prev is OneRegisterInstruction && prev.registerA == register &&
-                prev is NarrowLiteralInstruction
-            ) {
-                return prev.narrowLiteral
-            }
-        }
-        return null
     }
 
     /** Get move-result / move-result-object / move-result-wide register after a call. */
@@ -361,9 +367,6 @@ object ForwardValueScanner {
      * Follow an int register into a called method and scan for int comparisons there.
      * Detects patterns like: invoke-static {intReg}, Lsome/Enum;->fromValue(I)Lsome/Enum;
      * and scans the target method for if-eqz/if-eq/switch patterns on the parameter.
-     *
-     * Uses CFG [successors] to walk reachable instructions from [startIndex] to find
-     * the call site, then builds a CFG for the target method for the inner scan.
      */
     fun resolveEnumValues(
         classIndex: Map<String, DexBackedClassDef>,
@@ -372,127 +375,85 @@ object ForwardValueScanner {
         intReg: Int,
         successors: Array<IntArray>
     ): List<String> {
-        val visited = mutableSetOf<Int>()
-        val queue = ArrayDeque<Int>()
+        val visited = mutableSetOf<RegState>()
+        val queue = ArrayDeque<RegState>()
 
         if (startIndex in instructions.indices) {
-            queue.add(startIndex)
-            visited.add(startIndex)
+            val initial = RegState(startIndex, intReg)
+            queue.add(initial)
+            visited.add(initial)
         }
 
         while (queue.isNotEmpty()) {
-            val i = queue.removeFirst()
+            val (i, trackedReg) = queue.removeFirst()
             val instr = instructions[i]
 
-            // Stop this path if intReg is overwritten
-            if (instr.opcode.setsRegister() && instr is OneRegisterInstruction &&
-                instr.registerA == intReg
-            ) {
+            if (DexUtils.isMoveInt(instr.opcode) && instr is TwoRegisterInstruction) {
+                when {
+                    instr.registerB == trackedReg -> {
+                        enqueueRegSuccessors(queue, visited, successors, i, instr.registerA)
+                        if (instr.registerA != trackedReg) {
+                            enqueueRegSuccessors(queue, visited, successors, i, trackedReg)
+                        }
+                    }
+                    instr.registerA == trackedReg -> Unit
+                    else -> enqueueRegSuccessors(queue, visited, successors, i, trackedReg)
+                }
                 continue
             }
 
-            if (instr !is ReferenceInstruction) {
-                for (s in successors[i]) { if (visited.add(s)) queue.add(s) }
-                continue
-            }
-            val ref = instr.reference
-            if (ref !is MethodReference) {
-                for (s in successors[i]) { if (visited.add(s)) queue.add(s) }
+            if (DexUtils.overwritesRegister(instr, trackedReg)) {
                 continue
             }
 
-            // Skip framework classes
-            if (isFrameworkClass(ref.definingClass)) {
-                for (s in successors[i]) { if (visited.add(s)) queue.add(s) }
-                continue
-            }
+            if (instr is ReferenceInstruction && (instr is Instruction35c || instr is Instruction3rc)) {
+                val ref = instr.reference
+                if (ref is MethodReference && !DexUtils.isFrameworkClass(ref.definingClass)) {
+                    val isStatic = instr.opcode == Opcode.INVOKE_STATIC ||
+                        instr.opcode == Opcode.INVOKE_STATIC_RANGE
+                    val argCount = when (instr) {
+                        is Instruction35c -> instr.registerCount
+                        is Instruction3rc -> instr.registerCount
+                        else -> 0
+                    }
 
-            // Find which argument position intReg occupies
-            val argIndex = when (instr) {
-                is Instruction35c -> {
-                    when {
-                        instr.registerCount >= 1 && instr.registerC == intReg -> 0
-                        instr.registerCount >= 2 && instr.registerD == intReg -> 1
-                        instr.registerCount >= 3 && instr.registerE == intReg -> 2
-                        instr.registerCount >= 4 && instr.registerF == intReg -> 3
-                        instr.registerCount >= 5 && instr.registerG == intReg -> 4
-                        else -> {
-                            for (s in successors[i]) { if (visited.add(s)) queue.add(s) }
-                            continue
+                    val targetClass = classIndex[ref.definingClass]
+                    val targetMethod = targetClass?.methods?.find { m ->
+                        m.name == ref.name &&
+                            m.returnType == ref.returnType &&
+                            m.parameterTypes.size == ref.parameterTypes.size &&
+                            m.parameterTypes.zip(ref.parameterTypes).all { (a, b) -> a.toString() == b.toString() }
+                    }
+                    val impl = targetMethod?.implementation
+                    if (impl != null) {
+                        val targetIsStatic = targetMethod.accessFlags and 0x0008 != 0
+                        val paramSize = computeParamSize(ref, targetIsStatic)
+                        var targetInstructions: List<Instruction>? = null
+                        var targetCfg: MethodCFG? = null
+                        var targetCfgInts: Array<Map<Int, Int>?>? = null
+
+                        for (wordPos in 0 until argCount) {
+                            if (DexUtils.getArgReg(instr, wordPos) != trackedReg) continue
+                            val paramIndex = DexUtils.wordPosToParamIndex(ref, isStatic, wordPos) ?: continue
+                            val paramType = ref.parameterTypes[paramIndex].toString()
+                            if (paramType != "I" && paramType != "S" && paramType != "B") continue
+
+                            val regOffset = DexUtils.paramIndexToWordPos(ref.parameterTypes, targetIsStatic, paramIndex)
+                            val paramReg = impl.registerCount - paramSize + regOffset
+
+                            if (targetInstructions == null) {
+                                targetInstructions = impl.instructions.toList()
+                                targetCfg = MethodCFG(targetInstructions, impl.tryBlocks)
+                                targetCfgInts = targetCfg!!.computeIntRegisters()
+                            }
+                            val result = scanIntValues(targetInstructions, 0, paramReg, targetCfg!!.successors, targetCfgInts!!)
+                            if (result.isNotEmpty()) return result
                         }
                     }
                 }
-                is Instruction3rc -> {
-                    val offset = intReg - instr.startRegister
-                    if (offset in 0 until instr.registerCount) offset else {
-                        for (s in successors[i]) { if (visited.add(s)) queue.add(s) }
-                        continue
-                    }
-                }
-                else -> {
-                    for (s in successors[i]) { if (visited.add(s)) queue.add(s) }
-                    continue
-                }
             }
 
-            // For virtual/interface calls, arg 0 is 'this' — the actual params start at index 1
-            val isStatic = instr.opcode == Opcode.INVOKE_STATIC ||
-                    instr.opcode == Opcode.INVOKE_STATIC_RANGE
-            val paramIndex = if (isStatic) argIndex else argIndex - 1
-            if (paramIndex < 0) {
-                for (s in successors[i]) { if (visited.add(s)) queue.add(s) }
-                continue
-            }
-
-            // Verify the parameter at paramIndex is an int type
-            if (paramIndex >= ref.parameterTypes.size) {
-                for (s in successors[i]) { if (visited.add(s)) queue.add(s) }
-                continue
-            }
-            val paramType = ref.parameterTypes[paramIndex].toString()
-            if (paramType != "I" && paramType != "S" && paramType != "B") {
-                for (s in successors[i]) { if (visited.add(s)) queue.add(s) }
-                continue
-            }
-
-            // Resolve the target method
-            val targetClass = classIndex[ref.definingClass]
-            if (targetClass == null) {
-                for (s in successors[i]) { if (visited.add(s)) queue.add(s) }
-                continue
-            }
-            val targetMethod = targetClass.methods.find { m ->
-                m.name == ref.name &&
-                        m.parameterTypes.size == ref.parameterTypes.size &&
-                        m.parameterTypes.zip(ref.parameterTypes).all { (a, b) -> a.toString() == b.toString() }
-            }
-            if (targetMethod == null) {
-                for (s in successors[i]) { if (visited.add(s)) queue.add(s) }
-                continue
-            }
-            val impl = targetMethod.implementation
-            if (impl == null) {
-                for (s in successors[i]) { if (visited.add(s)) queue.add(s) }
-                continue
-            }
-
-            // Compute the parameter's register in the target method
-            val targetIsStatic = targetMethod.accessFlags and 0x0008 != 0 // ACC_STATIC
-            val paramSlotOffset = if (targetIsStatic) 0 else 1 // skip 'this' slot
-            var regOffset = paramSlotOffset
-            for (p in 0 until paramIndex) {
-                val pType = ref.parameterTypes[p].toString()
-                regOffset += if (pType == "J" || pType == "D") 2 else 1
-            }
-            val paramReg = impl.registerCount - computeParamSize(ref, targetIsStatic) + regOffset
-
-            val targetInstructions = impl.instructions.toList()
-            val targetCfg = MethodCFG(targetInstructions, impl.tryBlocks)
-            val result = scanIntValues(targetInstructions, 0, paramReg, targetCfg.successors)
-            if (result.isNotEmpty()) return result
-
-            // Continue BFS to find other potential call sites
-            for (s in successors[i]) { if (visited.add(s)) queue.add(s) }
+            enqueueRegSuccessors(queue, visited, successors, i, trackedReg)
         }
         return emptyList()
     }
@@ -501,9 +462,6 @@ object ForwardValueScanner {
      * Follow a string register into a called method and scan for string comparisons there.
      * Mirrors [resolveEnumValues] but for String parameters — detects equals() comparisons
      * and string switch (hashCode + equals) patterns in the target method.
-     *
-     * Uses CFG [successors] to walk reachable instructions from [startIndex] to find
-     * the call site, then builds a CFG for the target method for the inner scan.
      */
     fun resolveStringEnumValues(
         classIndex: Map<String, DexBackedClassDef>,
@@ -513,129 +471,95 @@ object ForwardValueScanner {
         cfgStrings: Array<Map<Int, String>?>,
         successors: Array<IntArray>
     ): List<String> {
-        val visited = mutableSetOf<Int>()
-        val queue = ArrayDeque<Int>()
+        val visited = mutableSetOf<RegState>()
+        val queue = ArrayDeque<RegState>()
 
         if (startIndex in instructions.indices) {
-            queue.add(startIndex)
-            visited.add(startIndex)
+            val initial = RegState(startIndex, stringReg)
+            queue.add(initial)
+            visited.add(initial)
         }
 
         while (queue.isNotEmpty()) {
-            val i = queue.removeFirst()
+            val (i, trackedReg) = queue.removeFirst()
             val instr = instructions[i]
 
-            // Stop this path if stringReg is overwritten
-            if (instr.opcode.setsRegister() && instr is OneRegisterInstruction &&
-                instr.registerA == stringReg
-            ) {
+            if (DexUtils.isMoveObject(instr.opcode) && instr is TwoRegisterInstruction) {
+                when {
+                    instr.registerB == trackedReg -> {
+                        enqueueRegSuccessors(queue, visited, successors, i, instr.registerA)
+                        if (instr.registerA != trackedReg) {
+                            enqueueRegSuccessors(queue, visited, successors, i, trackedReg)
+                        }
+                    }
+                    instr.registerA == trackedReg -> Unit
+                    else -> enqueueRegSuccessors(queue, visited, successors, i, trackedReg)
+                }
                 continue
             }
 
-            if (instr !is ReferenceInstruction) {
-                for (s in successors[i]) { if (visited.add(s)) queue.add(s) }
-                continue
-            }
-            val ref = instr.reference
-            if (ref !is MethodReference) {
-                for (s in successors[i]) { if (visited.add(s)) queue.add(s) }
+            if (DexUtils.overwritesRegister(instr, trackedReg)) {
                 continue
             }
 
-            if (isFrameworkClass(ref.definingClass)) {
-                for (s in successors[i]) { if (visited.add(s)) queue.add(s) }
-                continue
-            }
+            if (instr is ReferenceInstruction && (instr is Instruction35c || instr is Instruction3rc)) {
+                val ref = instr.reference
+                if (ref is MethodReference && !DexUtils.isFrameworkClass(ref.definingClass)) {
+                    val isStatic = instr.opcode == Opcode.INVOKE_STATIC ||
+                        instr.opcode == Opcode.INVOKE_STATIC_RANGE
+                    val argCount = when (instr) {
+                        is Instruction35c -> instr.registerCount
+                        is Instruction3rc -> instr.registerCount
+                        else -> 0
+                    }
 
-            // Find which argument position stringReg occupies
-            val argIndex = when (instr) {
-                is Instruction35c -> {
-                    when {
-                        instr.registerCount >= 1 && instr.registerC == stringReg -> 0
-                        instr.registerCount >= 2 && instr.registerD == stringReg -> 1
-                        instr.registerCount >= 3 && instr.registerE == stringReg -> 2
-                        instr.registerCount >= 4 && instr.registerF == stringReg -> 3
-                        instr.registerCount >= 5 && instr.registerG == stringReg -> 4
-                        else -> {
-                            for (s in successors[i]) { if (visited.add(s)) queue.add(s) }
-                            continue
+                    val targetClass = classIndex[ref.definingClass]
+                    val targetMethod = targetClass?.methods?.find { m ->
+                        m.name == ref.name &&
+                            m.returnType == ref.returnType &&
+                            m.parameterTypes.size == ref.parameterTypes.size &&
+                            m.parameterTypes.zip(ref.parameterTypes).all { (a, b) -> a.toString() == b.toString() }
+                    }
+                    val impl = targetMethod?.implementation
+                    if (impl != null) {
+                        val targetIsStatic = targetMethod.accessFlags and 0x0008 != 0
+                        val paramSize = computeParamSize(ref, targetIsStatic)
+                        var targetInstructions: List<Instruction>? = null
+                        var targetCfg: MethodCFG? = null
+                        var targetCfgStrings: Array<Map<Int, String>?>? = null
+
+                        for (wordPos in 0 until argCount) {
+                            if (DexUtils.getArgReg(instr, wordPos) != trackedReg) continue
+                            val paramIndex = DexUtils.wordPosToParamIndex(ref, isStatic, wordPos) ?: continue
+                            val paramType = ref.parameterTypes[paramIndex].toString()
+                            if (paramType != "Ljava/lang/String;") continue
+
+                            val regOffset = DexUtils.paramIndexToWordPos(ref.parameterTypes, targetIsStatic, paramIndex)
+                            val paramReg = impl.registerCount - paramSize + regOffset
+
+                            if (targetInstructions == null) {
+                                targetInstructions = impl.instructions.toList()
+                                targetCfg = MethodCFG(targetInstructions, impl.tryBlocks)
+                                targetCfgStrings = targetCfg.computeStringRegisters()
+                            }
+
+                            // First try: CFG-aware scan for string switch (hashCode + equals)
+                            val switchValues = scanStringSwitchValues(
+                                targetInstructions, 0, paramReg, targetCfgStrings!!, targetCfg!!.successors
+                            )
+                            if (switchValues.isNotEmpty()) return switchValues
+
+                            // Fallback: CFG-aware scan for direct equals comparisons
+                            val scanResult = scanStringValues(
+                                targetInstructions, 0, paramReg, targetCfgStrings, targetCfg.successors
+                            )
+                            if (scanResult.values.isNotEmpty()) return scanResult.values
                         }
                     }
                 }
-                is Instruction3rc -> {
-                    val offset = stringReg - instr.startRegister
-                    if (offset in 0 until instr.registerCount) offset else {
-                        for (s in successors[i]) { if (visited.add(s)) queue.add(s) }
-                        continue
-                    }
-                }
-                else -> {
-                    for (s in successors[i]) { if (visited.add(s)) queue.add(s) }
-                    continue
-                }
             }
 
-            val isStatic = instr.opcode == Opcode.INVOKE_STATIC ||
-                    instr.opcode == Opcode.INVOKE_STATIC_RANGE
-            val paramIndex = if (isStatic) argIndex else argIndex - 1
-            if (paramIndex < 0) {
-                for (s in successors[i]) { if (visited.add(s)) queue.add(s) }
-                continue
-            }
-
-            if (paramIndex >= ref.parameterTypes.size) {
-                for (s in successors[i]) { if (visited.add(s)) queue.add(s) }
-                continue
-            }
-            val paramType = ref.parameterTypes[paramIndex].toString()
-            if (paramType != "Ljava/lang/String;") {
-                for (s in successors[i]) { if (visited.add(s)) queue.add(s) }
-                continue
-            }
-
-            val targetClass = classIndex[ref.definingClass]
-            if (targetClass == null) {
-                for (s in successors[i]) { if (visited.add(s)) queue.add(s) }
-                continue
-            }
-            val targetMethod = targetClass.methods.find { m ->
-                m.name == ref.name &&
-                        m.parameterTypes.size == ref.parameterTypes.size &&
-                        m.parameterTypes.zip(ref.parameterTypes).all { (a, b) -> a.toString() == b.toString() }
-            }
-            if (targetMethod == null) {
-                for (s in successors[i]) { if (visited.add(s)) queue.add(s) }
-                continue
-            }
-            val impl = targetMethod.implementation
-            if (impl == null) {
-                for (s in successors[i]) { if (visited.add(s)) queue.add(s) }
-                continue
-            }
-
-            val targetIsStatic = targetMethod.accessFlags and 0x0008 != 0
-            val paramSlotOffset = if (targetIsStatic) 0 else 1
-            var regOffset = paramSlotOffset
-            for (p in 0 until paramIndex) {
-                val pType = ref.parameterTypes[p].toString()
-                regOffset += if (pType == "J" || pType == "D") 2 else 1
-            }
-            val paramReg = impl.registerCount - computeParamSize(ref, targetIsStatic) + regOffset
-
-            val targetInstructions = impl.instructions.toList()
-            val targetCfg = MethodCFG(targetInstructions, impl.tryBlocks)
-            val targetCfgStrings = targetCfg.computeStringRegisters()
-
-            // First try: whole-method scan for string switch (hashCode + equals)
-            val switchValues = scanStringSwitchValues(targetInstructions, 0, paramReg, targetCfgStrings)
-            if (switchValues.isNotEmpty()) return switchValues
-
-            // Fallback: CFG-aware scan for direct equals comparisons
-            val scanResult = scanStringValues(targetInstructions, 0, paramReg, targetCfgStrings, targetCfg.successors)
-            if (scanResult.values.isNotEmpty()) return scanResult.values
-
-            // Continue BFS to find other potential call sites
-            for (s in successors[i]) { if (visited.add(s)) queue.add(s) }
+            enqueueRegSuccessors(queue, visited, successors, i, trackedReg)
         }
         return emptyList()
     }
@@ -657,45 +581,87 @@ object ForwardValueScanner {
     }
 
     /**
-     * Scan ALL remaining instructions for equals() on [stringReg].
-     * Used after detecting hashCode() → string switch pattern, where equals() calls
-     * are in switch branch targets (not linearly ahead).
+     * CFG-aware scan for equals() comparisons on [stringReg] across reachable switch targets.
+     * Follows move-object aliases and stops each path when [stringReg] is overwritten.
      */
     private fun scanStringSwitchValues(
         instructions: List<Instruction>,
         startIndex: Int,
         stringReg: Int,
-        cfgStrings: Array<Map<Int, String>?>
+        cfgStrings: Array<Map<Int, String>?>,
+        successors: Array<IntArray>
     ): List<String> {
         val values = mutableSetOf<String>()
-        for (i in startIndex until instructions.size) {
-            val instr = instructions[i]
-            if (instr !is ReferenceInstruction || instr !is Instruction35c) continue
-            val ref = instr.reference
-            if (ref !is MethodReference) continue
+        val visited = mutableSetOf<RegState>()
+        val queue = ArrayDeque<RegState>()
 
-            if (ref.definingClass == "Ljava/lang/String;" &&
-                (ref.name == "equals" || ref.name == "equalsIgnoreCase")
-            ) {
-                val regStrings = cfgStrings[i] ?: continue
+        if (startIndex in instructions.indices) {
+            val initial = RegState(startIndex, stringReg)
+            queue.add(initial)
+            visited.add(initial)
+        }
+
+        while (queue.isNotEmpty()) {
+            val (i, trackedReg) = queue.removeFirst()
+            val instr = instructions[i]
+
+            if (DexUtils.isMoveObject(instr.opcode) && instr is TwoRegisterInstruction) {
                 when {
-                    instr.registerC == stringReg -> regStrings[instr.registerD]?.let { values.add(it) }
-                    instr.registerD == stringReg -> regStrings[instr.registerC]?.let { values.add(it) }
+                    instr.registerB == trackedReg -> {
+                        enqueueRegSuccessors(queue, visited, successors, i, instr.registerA)
+                        if (instr.registerA != trackedReg) {
+                            enqueueRegSuccessors(queue, visited, successors, i, trackedReg)
+                        }
+                    }
+                    instr.registerA == trackedReg -> Unit
+                    else -> enqueueRegSuccessors(queue, visited, successors, i, trackedReg)
+                }
+                continue
+            }
+
+            if (DexUtils.overwritesRegister(instr, trackedReg)) {
+                continue
+            }
+
+            if (instr is ReferenceInstruction && (instr is Instruction35c || instr is Instruction3rc)) {
+                val ref = instr.reference
+                if (ref is MethodReference) {
+                    val regStrings = cfgStrings[i]
+                    if (regStrings != null && isStringEqualityCall(ref)) {
+                        val arg0 = DexUtils.getArgReg(instr, 0)
+                        val arg1 = DexUtils.getArgReg(instr, 1)
+                        extractComparedValue(arg0, arg1, trackedReg, regStrings)?.let { values.add(it) }
+                    }
                 }
             }
+
+            enqueueRegSuccessors(queue, visited, successors, i, trackedReg)
         }
         return values.toList()
     }
 
+    private fun isStringEqualityCall(ref: MethodReference): Boolean {
+        if (ref.definingClass == "Ljava/lang/String;" &&
+            (ref.name == "equals" || ref.name == "equalsIgnoreCase")
+        ) return true
+        if (ref.definingClass == "Landroid/text/TextUtils;" && ref.name == "equals") return true
+        if (ref.name == "equals" && ref.parameterTypes.size == 2 && ref.definingClass.endsWith("/Objects;")) return true
+        if (ref.name == "areEqual" && ref.parameterTypes.size == 2 &&
+            ref.definingClass == "Lkotlin/jvm/internal/Intrinsics;"
+        ) return true
+        return false
+    }
+
     /** Extract the string constant being compared to [trackedReg] in an equals call. */
     private fun extractComparedValue(
-        instr: Instruction35c,
+        arg0: Int?,
+        arg1: Int?,
         trackedReg: Int,
         regStrings: Map<Int, String>
     ): String? {
         return when {
-            instr.registerC == trackedReg -> regStrings[instr.registerD]
-            instr.registerD == trackedReg -> regStrings[instr.registerC]
+            arg0 == trackedReg && arg1 != null -> regStrings[arg1]
+            arg1 == trackedReg && arg0 != null -> regStrings[arg0]
             else -> null
         }
     }
@@ -714,71 +680,52 @@ object ForwardValueScanner {
         componentName: String,
         successors: Array<IntArray>
     ) {
-        val visited = mutableSetOf<Int>()
-        val queue = ArrayDeque<Int>()
+        val visited = mutableSetOf<RegState>()
+        val queue = ArrayDeque<RegState>()
 
         if (startIndex in instructions.indices) {
-            queue.add(startIndex)
-            visited.add(startIndex)
+            val initial = RegState(startIndex, componentReg)
+            queue.add(initial)
+            visited.add(initial)
         }
 
         while (queue.isNotEmpty()) {
-            val i = queue.removeFirst()
+            val (i, trackedReg) = queue.removeFirst()
             val instr = instructions[i]
 
-            // Stop this path if component register is overwritten
-            if (instr.opcode.setsRegister() && instr is OneRegisterInstruction &&
-                instr.registerA == componentReg
-            ) {
+            if (DexUtils.isMoveObject(instr.opcode) && instr is TwoRegisterInstruction) {
+                when {
+                    instr.registerB == trackedReg -> {
+                        enqueueRegSuccessors(queue, visited, successors, i, instr.registerA)
+                        if (instr.registerA != trackedReg) {
+                            enqueueRegSuccessors(queue, visited, successors, i, trackedReg)
+                        }
+                    }
+                    instr.registerA == trackedReg -> Unit
+                    else -> enqueueRegSuccessors(queue, visited, successors, i, trackedReg)
+                }
                 continue
             }
 
-            if (instr is ReferenceInstruction && instr is Instruction35c) {
+            if (DexUtils.overwritesRegister(instr, trackedReg)) {
+                continue
+            }
+
+            if (instr is ReferenceInstruction && (instr is Instruction35c || instr is Instruction3rc)) {
                 val ref = instr.reference
-                if (ref is MethodReference) {
+                if (ref is MethodReference && isStringEqualityCall(ref)) {
                     val regStrings = cfgStrings[i]
                     if (regStrings != null) {
-                        // String.equals / equalsIgnoreCase
-                        if (ref.definingClass == "Ljava/lang/String;" &&
-                            (ref.name == "equals" || ref.name == "equalsIgnoreCase")
-                        ) {
-                            extractComparedValue(instr, componentReg, regStrings)?.let {
-                                values.add(qualifyUriComponent(it, componentName))
-                            }
-                        }
-
-                        // TextUtils.equals
-                        if (ref.definingClass == "Landroid/text/TextUtils;" && ref.name == "equals") {
-                            extractComparedValue(instr, componentReg, regStrings)?.let {
-                                values.add(qualifyUriComponent(it, componentName))
-                            }
-                        }
-
-                        // Objects.equals
-                        if (ref.name == "equals" && ref.parameterTypes.size == 2 &&
-                            ref.definingClass.endsWith("/Objects;")
-                        ) {
-                            extractComparedValue(instr, componentReg, regStrings)?.let {
-                                values.add(qualifyUriComponent(it, componentName))
-                            }
-                        }
-
-                        // Kotlin Intrinsics.areEqual
-                        if (ref.name == "areEqual" && ref.parameterTypes.size == 2 &&
-                            ref.definingClass == "Lkotlin/jvm/internal/Intrinsics;"
-                        ) {
-                            extractComparedValue(instr, componentReg, regStrings)?.let {
-                                values.add(qualifyUriComponent(it, componentName))
-                            }
+                        val arg0 = DexUtils.getArgReg(instr, 0)
+                        val arg1 = DexUtils.getArgReg(instr, 1)
+                        extractComparedValue(arg0, arg1, trackedReg, regStrings)?.let {
+                            values.add(qualifyUriComponent(it, componentName))
                         }
                     }
                 }
             }
 
-            // Enqueue successors
-            for (s in successors[i]) {
-                if (visited.add(s)) queue.add(s)
-            }
+            enqueueRegSuccessors(queue, visited, successors, i, trackedReg)
         }
     }
 
@@ -796,8 +743,6 @@ object ForwardValueScanner {
         val switchInstr = instructions[switchIndex]
         if (switchInstr !is OffsetInstruction) return null
 
-        // Use the code offset to find the exact payload instruction.
-        // The offset is in code units from the switch instruction's address.
         val targetCodeOffset = switchInstr.codeOffset
         var codeAddr = 0
         var switchCodeAddr = 0
@@ -820,11 +765,6 @@ object ForwardValueScanner {
 
     private val URI_COMPONENT_METHODS = setOf("getHost", "getScheme", "getPath")
 
-    private val CONST_INT_OPCODES = listOf(
-        Opcode.CONST_4, Opcode.CONST_16, Opcode.CONST, Opcode.CONST_HIGH16,
-        Opcode.CONST_WIDE_16, Opcode.CONST_WIDE_32
-    )
-
     /** Compute total parameter register slots for a method reference (including 'this' for virtual). */
     private fun computeParamSize(ref: MethodReference, isStatic: Boolean): Int {
         var size = if (isStatic) 0 else 1
@@ -833,11 +773,5 @@ object ForwardValueScanner {
             size += if (t == "J" || t == "D") 2 else 1
         }
         return size
-    }
-
-    private fun isFrameworkClass(type: String): Boolean {
-        return type.startsWith("Ljava/") || type.startsWith("Landroid/") ||
-                type.startsWith("Lkotlin/") || type.startsWith("Ldalvik/") ||
-                type.startsWith("Landroidx/") || type.startsWith("Lkotlinx/")
     }
 }

@@ -3,15 +3,18 @@ package com.droidprobe.app.analysis.dex
 import com.android.tools.smali.dexlib2.dexbacked.DexBackedClassDef
 import com.android.tools.smali.dexlib2.iface.instruction.ReferenceInstruction
 import com.android.tools.smali.dexlib2.iface.reference.StringReference
+import com.android.tools.smali.dexlib2.iface.value.StringEncodedValue
 import com.droidprobe.app.data.model.SensitiveString
 
 private data class SecretPattern(val category: String, val regex: Regex)
+
+private val COLUMN_NAME_REGEX = Regex("^[a-z][a-z0-9_]*$")
 
 private val SECRET_PATTERNS = listOf(
     // Cloud provider keys
     SecretPattern("AWS Key", Regex("""AKIA[0-9A-Z]{16}""")),
     SecretPattern("Google API Key", Regex("""AIza[0-9A-Za-z\-_]{35}""")),
-    SecretPattern("Firebase URL", Regex("""https?://[a-z0-9._-]+\.firebase(io|app)\.com""")),
+    SecretPattern("Firebase URL", Regex("""https?://[a-z0-9._-]+\.(?:firebase(?:io|app)\.com|firebasedatabase\.app)""")),
     SecretPattern("GCP Service Account", Regex("""[a-zA-Z0-9._-]+@[a-zA-Z0-9._-]+\.iam\.gserviceaccount\.com""")),
 
     // Payment keys
@@ -38,29 +41,49 @@ private val SECRET_PATTERNS = listOf(
     SecretPattern("SendGrid Key", Regex("""SG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43}""")),
     SecretPattern("Mapbox Token", Regex("""[sp]k\.eyJ[A-Za-z0-9_-]{50,}""")),
     SecretPattern("Algolia Key", Regex("""(?i)algolia[^"]{0,20}['"][0-9a-f]{32}['"]""")),
-    SecretPattern("Sentry DSN", Regex("""https://[a-f0-9]{32}@[a-z0-9.]+\.sentry\.io/[0-9]+""")),
+    SecretPattern("Sentry DSN", Regex("""https://[a-f0-9]{32}@[a-z0-9.-]+\.sentry\.io/[0-9]+""")),
 
-    // Database connection strings (should never be in a mobile app)
+    // Database connection strings
     SecretPattern("MongoDB URI", Regex("""mongodb(?:\+srv)?://[^\s"']+@[^\s"']+""")),
     SecretPattern("Database URI", Regex("""(?:postgres|mysql|mariadb)://[^\s"']+:[^\s"']+@[^\s"']+""")),
 )
 
 class StringConstantCollector {
 
-    // Maps string → first class it appeared in
+    // Maps string → first class/source it appeared in
     private val allStrings = mutableMapOf<String, String>()
 
-    fun process(classDef: DexBackedClassDef) {
+    fun process(
+        classDef: DexBackedClassDef,
+        methodContexts: Map<String, MethodContext>
+    ) {
         val className = classDef.type
+        for (field in classDef.staticFields) {
+            val initial = field.initialValue as? StringEncodedValue ?: continue
+            allStrings.putIfAbsent(initial.value, className)
+        }
         for (method in classDef.methods) {
             val impl = method.implementation ?: continue
-            for (instruction in impl.instructions) {
+            val instructions = methodContexts[MethodContext.keyFor(method)]?.instructions ?: impl.instructions
+            for (instruction in instructions) {
                 if (instruction is ReferenceInstruction) {
                     val ref = instruction.reference
                     if (ref is StringReference) {
                         allStrings.putIfAbsent(ref.string, className)
                     }
                 }
+            }
+        }
+    }
+
+    /**
+     * Ingest string values from non-DEX APK sources (such as `resources.arsc` string
+     * resources and `AndroidManifest.xml` `<meta-data>` values).
+     */
+    fun ingestExternalStrings(entries: Iterable<Pair<String, String>>) {
+        for ((value, source) in entries) {
+            if (value.isNotEmpty()) {
+                allStrings.putIfAbsent(value, source)
             }
         }
     }
@@ -125,8 +148,12 @@ class StringConstantCollector {
     private fun isValidUri(s: String): Boolean {
         return try {
             val uri = java.net.URI(s)
-            uri.scheme != null && uri.host != null && uri.host.isNotEmpty()
-        } catch (_: Exception) {
+            when {
+                uri.scheme == null -> false
+                uri.scheme.equals("file", ignoreCase = true) -> !uri.path.isNullOrEmpty()
+                else -> !uri.host.isNullOrEmpty()
+            }
+        } catch (_: java.net.URISyntaxException) {
             false
         }
     }
@@ -136,7 +163,7 @@ class StringConstantCollector {
         if (s.contains(' ') || s.contains('/') || s.contains(':')) return false
         // Common column name patterns: _id, _count, snake_case identifiers
         return s == "_id" || s == "_count" ||
-                (s.matches(Regex("^[a-z][a-z0-9_]*$")) && s.contains('_'))
+                (COLUMN_NAME_REGEX.matches(s) && s.contains('_'))
     }
 
     private fun isLikelyIntentAction(s: String): Boolean {
