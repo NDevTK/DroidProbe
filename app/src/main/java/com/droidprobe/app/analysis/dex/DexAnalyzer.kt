@@ -203,12 +203,18 @@ class DexAnalyzer {
         val urlExtractor = UrlExtractor(classIndex)
         val dynamicReceiverExtractor = DynamicReceiverExtractor(classHierarchy, classIndex)
         val webViewBridgeExtractor = WebViewBridgeExtractor(classHierarchy)
-        val securityDetector = SecurityPatternDetector(classHierarchy, effectiveManifest.packageName, classIndex)
         val taintEngine = InterproceduralTaintEngine(
             classHierarchy = classHierarchy,
             classIndex = classIndex,
             staticUriFields = staticUriFields,
-            passwordViewIds = passwordViewIds
+            passwordViewIds = passwordViewIds,
+            resourceStringsById = arscData.idToString
+        )
+        val securityDetector = SecurityPatternDetector(
+            classHierarchy = classHierarchy,
+            packageName = effectiveManifest.packageName,
+            classIndex = classIndex,
+            taintEngine = taintEngine
         )
         val deepSecurityAnalyzer = DeepBytecodeSecurityAnalyzer(
             engine = taintEngine,

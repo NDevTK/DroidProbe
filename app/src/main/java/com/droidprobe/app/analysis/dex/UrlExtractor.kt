@@ -3172,7 +3172,7 @@ class UrlExtractor(
         val owner = classIndex[fRef.definingClass]
             ?: return emptyList<String>().also { instanceStringFieldCache[key] = it }
         val classesToCheck = mutableListOf(owner)
-        subclassesBySuper[fRef.definingClass]?.take(24)?.let { classesToCheck.addAll(it) }
+        subclassesBySuper[fRef.definingClass]?.let { classesToCheck.addAll(it) }
 
         val values = linkedSetOf<String>()
         for (cls in classesToCheck) {
@@ -3180,7 +3180,7 @@ class UrlExtractor(
                 if (method.name != "<init>") continue
                 val impl = method.implementation ?: continue
                 val instrs = impl.instructions.toList()
-                if (instrs.isEmpty() || instrs.size > 400) continue
+                if (instrs.isEmpty()) continue
                 val writesField = instrs.any { ins ->
                     ins.opcode == Opcode.IPUT_OBJECT && ins is ReferenceInstruction &&
                         (ins.reference as? FieldReference)?.let { "${it.definingClass}->${it.name}" == key } == true
@@ -3241,7 +3241,7 @@ class UrlExtractor(
         // Abstract or interface method (no local impl) -> inspect direct subclass/implementor overrides
         val impl = method?.implementation
         if (impl == null) {
-            val subs = subclassesBySuper[cls.type].orEmpty().take(24)
+            val subs = subclassesBySuper[cls.type].orEmpty()
             for (sub in subs) {
                 val subMethod = sub.methods.firstOrNull { m ->
                     m.name == methodRef.name && m.returnType == methodRef.returnType &&
@@ -3264,7 +3264,7 @@ class UrlExtractor(
     ): List<String> {
         val impl = method.implementation ?: return emptyList()
         val instrs = impl.instructions.toList()
-        if (instrs.isEmpty() || instrs.size > 400) return emptyList()
+        if (instrs.isEmpty()) return emptyList()
 
         val cfg = MethodCFG(instrs, impl.tryBlocks)
         val strings = linkedSetOf<String>()

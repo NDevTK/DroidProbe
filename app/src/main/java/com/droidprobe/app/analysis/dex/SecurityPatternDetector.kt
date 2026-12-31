@@ -34,7 +34,8 @@ import com.droidprobe.app.data.model.OutgoingIntentInfo
 class SecurityPatternDetector(
     private val classHierarchy: Map<String, String>,
     private val packageName: String = "",
-    private val classIndex: Map<String, DexBackedClassDef> = emptyMap()
+    private val classIndex: Map<String, DexBackedClassDef> = emptyMap(),
+    private val taintEngine: InterproceduralTaintEngine = InterproceduralTaintEngine(classHierarchy, classIndex)
 ) {
     data class DetectedPattern(
         val category: String,
@@ -48,7 +49,6 @@ class SecurityPatternDetector(
     private val seenOutgoing = mutableSetOf<String>()
     private val internalTaintedTransitions = mutableListOf<Pair<String, String>>()
     private val seenTransitions = mutableSetOf<String>()
-    private val passthroughParamCache = mutableMapOf<String, Set<Int>>()
 
     // Class-level WebView capability metadata used by SecurityAnalyzer to grade WEBVIEW_URL_INJECTION
     private val jsEnabledClasses = mutableSetOf<String>()
@@ -1373,53 +1373,7 @@ class SecurityPatternDetector(
             return setOf(0)
         }
         if (classIndex.isEmpty() || DexUtils.isFrameworkClass(dc)) return emptySet()
-
-        val key = "$dc->$mn(${ref.parameterTypes.joinToString("")})${ref.returnType}|$isStatic"
-        passthroughParamCache[key]?.let { return it }
-
-        val cls = classIndex[dc] ?: return emptySet<Int>().also { passthroughParamCache[key] = it }
-        val method = cls.methods.firstOrNull { m ->
-            m.name == mn &&
-                m.returnType == ref.returnType &&
-                m.parameterTypes.size == ref.parameterTypes.size &&
-                m.parameterTypes.zip(ref.parameterTypes).all { (a, b) -> a.toString() == b.toString() }
-        } ?: return emptySet<Int>().also { passthroughParamCache[key] = it }
-
-        val impl = method.implementation ?: return emptySet<Int>().also { passthroughParamCache[key] = it }
-        val instrs = impl.instructions.toList()
-        if (instrs.isEmpty() || instrs.size > 40) {
-            return emptySet<Int>().also { passthroughParamCache[key] = it }
-        }
-
-        val mStatic = (method.accessFlags and 0x0008) != 0
-        var totalWords = if (mStatic) 0 else 1
-        for (pt in method.parameterTypes) {
-            val s = pt.toString()
-            totalWords += if (s == "J" || s == "D") 2 else 1
-        }
-        val firstParamReg = impl.registerCount - totalWords
-        if (firstParamReg < 0) return emptySet<Int>().also { passthroughParamCache[key] = it }
-
-        val initParams = mutableMapOf<Int, Int>()
-        var word = if (mStatic) 0 else 1
-        for (pt in method.parameterTypes) {
-            val s = pt.toString()
-            if (s.startsWith("L") || s.startsWith("[")) {
-                initParams[firstParamReg + word] = word
-            }
-            word += if (s == "J" || s == "D") 2 else 1
-        }
-        if (initParams.isEmpty()) return emptySet<Int>().also { passthroughParamCache[key] = it }
-
-        val cfg = MethodCFG(instrs, impl.tryBlocks)
-        val paramAt = cfg.computeParamRegisters(initParams)
-        val returnedWords = linkedSetOf<Int>()
-        for ((idx, ins) in instrs.withIndex()) {
-            if (ins.opcode == Opcode.RETURN_OBJECT && ins is OneRegisterInstruction) {
-                paramAt[idx]?.get(ins.registerA)?.let { returnedWords.add(it) }
-            }
-        }
-        return returnedWords.also { passthroughParamCache[key] = it }
+        return taintEngine.summarizeParamToReturn(ref)
     }
 
     private fun computeSimpleIncomingTaint(

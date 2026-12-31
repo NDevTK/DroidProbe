@@ -34,10 +34,14 @@ class InterproceduralTaintEngine(
     val classHierarchy: Map<String, String>,
     val classIndex: Map<String, DexBackedClassDef>,
     val staticUriFields: Map<String, String> = emptyMap(),
-    val passwordViewIds: Set<Int> = emptySet()
+    val passwordViewIds: Set<Int> = emptySet(),
+    val resourceStringsById: Map<Int, String> = emptyMap()
 ) {
     /** Fields proven to hold a password-input View (from layout XML, DataBinding, ViewBinding, `findViewById`, or `setInputType`). */
     val passwordViewFields: MutableSet<String> = mutableSetOf()
+
+    /** Constant string-expression & `java.lang.reflect` resolver sharing this engine's class/resource tables. */
+    val reflectionResolver: ReflectionResolver = ReflectionResolver(this)
 
     /** Map of supertype/interface -> direct concrete app subclasses for unique-implementor devirtualization. */
     private val directSubtypes: Map<String, List<String>> = run {
@@ -93,7 +97,14 @@ class InterproceduralTaintEngine(
     private val prefGetterCache = mutableMapOf<String, Set<String>>()
     private val prefGetterInProgress = mutableSetOf<String>()
 
-    private val sensitiveGetterCache = mutableMapOf<String, String?>()
+    enum class SensitivityTier { CREDENTIAL, DEVICE_ID, LOCATION }
+
+    data class SensitiveSourceInfo(
+        val tier: SensitivityTier,
+        val label: String
+    )
+
+    private val sensitiveGetterCache = mutableMapOf<String, SensitiveSourceInfo?>()
     private val sensitiveGetterInProgress = mutableSetOf<String>()
 
     private val constByteArrayGetterCache = mutableMapOf<String, Boolean>()
@@ -118,6 +129,106 @@ class InterproceduralTaintEngine(
     private val hardcodedConstCompareInProgress = mutableSetOf<String>()
 
     private val retrofitUrlParamsCache = mutableMapOf<String, Set<Int>>()
+
+    private val canonicalFieldKeyCache = mutableMapOf<String, String>()
+    private val staticFieldKeyCache = mutableMapOf<String, Boolean>()
+
+    private val constIntReturnCache = mutableMapOf<String, IntInterval?>()
+    private val constIntReturnInProgress = mutableSetOf<String>()
+
+    private val thrownExceptionsCache = mutableMapOf<String, Set<String>>()
+    private val thrownExceptionsInProgress = mutableSetOf<String>()
+
+    private val thrownSensitiveExCache = mutableMapOf<String, SensitiveSourceInfo?>()
+    private val thrownSensitiveExInProgress = mutableSetOf<String>()
+
+    private val intentExtraGetterCache = mutableMapOf<String, Map<Int, Set<String>>>()
+    private val intentExtraGetterInProgress = mutableSetOf<String>()
+
+    data class ImplicitIntentLaunchInfo(
+        val payloadParamWord: Int,
+        val extraKey: String,
+        val constAction: String?,
+        val actionParamWord: Int?,
+        val isExplicit: Boolean
+    )
+
+    private val implicitIntentLaunchCache = mutableMapOf<String, List<ImplicitIntentLaunchInfo>>()
+    private val implicitIntentLaunchInProgress = mutableSetOf<String>()
+
+    private val fieldConcreteTypesCache = mutableMapOf<String, Set<String>>()
+    private val fieldConcreteTypesInProgress = mutableSetOf<String>()
+
+    /**
+     * Immutable constructor-initialized discriminant tag field on a leaf class (e.g. R8 horizontal
+     * class merging `Lcd3;->n:B` switched on in `run()`).
+     */
+    data class DiscriminantFieldInfo(
+        val definingClass: String,
+        val fieldName: String,
+        val fieldKey: String,
+        val knownTags: Set<Int>
+    )
+
+    data class DiscriminantInitInfo(
+        val fieldInfo: DiscriminantFieldInfo,
+        val constTag: Int?,
+        val paramWord: Int?
+    )
+
+    private val discriminantFieldCache = mutableMapOf<String, DiscriminantFieldInfo?>()
+    private val discriminantInitCache = mutableMapOf<String, DiscriminantInitInfo?>()
+
+    /** Types (classes and interfaces) that have at least one app subclass/implementor in [classIndex]. */
+    private val typesWithAppSubclasses: Set<String> by lazy(LazyThreadSafetyMode.NONE) {
+        val out = HashSet<String>()
+        for ((_, cls) in classIndex) {
+            var cur: String? = cls.superclass
+            var steps = 0
+            while (cur != null && cur != "Ljava/lang/Object;" && steps++ < 16) {
+                out.add(cur)
+                cur = classHierarchy[cur]
+            }
+            for (iface in cls.interfaces) {
+                out.add(iface)
+            }
+        }
+        out
+    }
+
+    /** Flow-/object-/field-/index-/key-sensitive local heap taint engine. */
+    val heapEngine: LocalHeapTaintEngine = LocalHeapTaintEngine(this)
+
+    /**
+     * Normalize a DEX field reference `(definingClass, fieldName)` to its actual declaring class
+     * by walking [classHierarchy], matching JVM/Dalvik field resolution so subclass accesses
+     * (`MainActivity->imei`) match superclass accesses (`GeneralActivity->imei`).
+     */
+    fun canonicalFieldKey(definingClass: String, fieldName: String): String {
+        val rawKey = "$definingClass->$fieldName"
+        canonicalFieldKeyCache[rawKey]?.let { return it }
+        var cur: String? = definingClass
+        val visited = mutableSetOf<String>()
+        while (cur != null && visited.add(cur)) {
+            val cls = classIndex[cur]
+            if (cls != null && cls.fields.any { it.name == fieldName }) {
+                return "$cur->$fieldName".also { canonicalFieldKeyCache[rawKey] = it }
+            }
+            cur = classHierarchy[cur]
+        }
+        return rawKey.also { canonicalFieldKeyCache[rawKey] = it }
+    }
+
+    /** Returns true if the canonical `"Lcls;->fld"` key refers to a static field in [classIndex]. */
+    fun isStaticFieldKey(canonicalKey: String): Boolean {
+        staticFieldKeyCache[canonicalKey]?.let { return it }
+        val sep = canonicalKey.indexOf("->")
+        if (sep < 0) return false
+        val clsName = canonicalKey.substring(0, sep)
+        val fldName = canonicalKey.substring(sep + 2).substringBefore('#')
+        val isStatic = classIndex[clsName]?.staticFields?.any { it.name == fldName } == true
+        return isStatic.also { staticFieldKeyCache[canonicalKey] = it }
+    }
 
     // ==================== Password View Provenance (Pass 1.5) ====================
 
@@ -210,7 +321,7 @@ class InterproceduralTaintEngine(
                             ) {
                                 val fRef = def.reference as? FieldReference ?: continue
                                 if (!DexUtils.isFrameworkClass(fRef.definingClass)) {
-                                    passwordViewFields.add("${fRef.definingClass}->${fRef.name}")
+                                    passwordViewFields.add(canonicalFieldKey(fRef.definingClass, fRef.name))
                                 }
                             }
                         }
@@ -265,7 +376,7 @@ class InterproceduralTaintEngine(
                         ins is OneRegisterInstruction && ins is ReferenceInstruction -> {
                         val fRef = ins.reference as? FieldReference
                         if (fRef != null && ins.registerA in pre && !DexUtils.isFrameworkClass(fRef.definingClass)) {
-                            passwordViewFields.add("${fRef.definingClass}->${fRef.name}")
+                            passwordViewFields.add(canonicalFieldKey(fRef.definingClass, fRef.name))
                         }
                     }
                     ins is ReferenceInstruction && ins.reference is MethodReference -> {
@@ -349,7 +460,7 @@ class InterproceduralTaintEngine(
                 (ins.opcode == Opcode.IGET_OBJECT || ins.opcode == Opcode.SGET_OBJECT) &&
                     ins is OneRegisterInstruction && ins is ReferenceInstruction -> {
                     val fRef = ins.reference as? FieldReference ?: continue
-                    if ("${fRef.definingClass}->${fRef.name}" in passwordViewFields) {
+                    if (canonicalFieldKey(fRef.definingClass, fRef.name) in passwordViewFields) {
                         for (s in cfg.successors[i]) viewSeeds.add(s to ins.registerA)
                     }
                 }
@@ -437,11 +548,17 @@ class InterproceduralTaintEngine(
         cfg: MethodCFG,
         initialSeeds: List<Pair<Int, Int>>,
         config: TaintConfig = TaintConfig(),
-        depth: Int = 0
+        depth: Int = 0,
+        feasibleFlow: MethodCFG.FeasibleFlowResult? = null
     ): Array<Set<Int>?> {
         if (instructions.isEmpty() || initialSeeds.isEmpty()) return arrayOfNulls(instructions.size)
 
-        val succEdges = if (config.excludeImplicitExceptionEdges) cfg.normalSuccessors else cfg.successors
+        val succEdges = when {
+            feasibleFlow != null && config.excludeImplicitExceptionEdges -> feasibleFlow.feasibleNormalSuccessors
+            feasibleFlow != null -> feasibleFlow.feasibleSuccessors
+            config.excludeImplicitExceptionEdges -> cfg.normalSuccessors
+            else -> cfg.successors
+        }
         val canonPathRegs: Array<Set<Int>?>? by lazy(LazyThreadSafetyMode.NONE) {
             if (!config.killOnCanonicalPathCheck) null
             else computeCallResultTaint(instructions, cfg) { r ->
@@ -454,7 +571,9 @@ class InterproceduralTaintEngine(
         val wl = ArrayDeque<Int>()
         val inWl = BooleanArray(instructions.size)
         for ((idx, reg) in initialSeeds) {
-            if (idx in instructions.indices) mergeIntSet(taintedAt, wl, inWl, idx, setOf(reg))
+            if (idx in instructions.indices && (feasibleFlow == null || feasibleFlow.reachable[idx])) {
+                mergeIntSet(taintedAt, wl, inWl, idx, setOf(reg))
+            }
         }
 
         while (wl.isNotEmpty()) {
@@ -497,14 +616,25 @@ class InterproceduralTaintEngine(
                     if (op == Opcode.IGET_WIDE) post.remove(ins.registerA + 1)
                 }
 
+                // Message.obj / arg1 / arg2 field writes propagate taint onto the Message object
+                isIputOpcode(op) && ins is TwoRegisterInstruction && ins is ReferenceInstruction -> {
+                    val fRef = ins.reference as? FieldReference
+                    if (fRef != null && fRef.definingClass == "Landroid/os/Message;" &&
+                        (fRef.name == "obj" || fRef.name == "arg1" || fRef.name == "arg2") &&
+                        ins.registerA in pre
+                    ) {
+                        post.add(ins.registerB)
+                    }
+                }
+
                 // Array store: APUT* vVal, vArr, vIdx -> taint array container register
                 config.propagateArraysAndCollections && isAputOpcode(op) && ins is ThreeRegisterInstruction -> {
                     if (ins.registerA in pre) post.add(ins.registerB)
                 }
 
-                // Array load: AGET* vDst, vArr, vIdx -> propagate array taint to loaded element
+                // Array load: AGET* vDst, vArr, vIdx -> propagate array OR tainted-index lookup-table taint
                 config.propagateArraysAndCollections && isAgetOpcode(op) && ins is ThreeRegisterInstruction -> {
-                    if (ins.registerB in pre) post.add(ins.registerA) else post.remove(ins.registerA)
+                    if (ins.registerB in pre || ins.registerC in pre) post.add(ins.registerA) else post.remove(ins.registerA)
                     if (op == Opcode.AGET_WIDE) post.remove(ins.registerA + 1)
                 }
 
@@ -538,6 +668,69 @@ class InterproceduralTaintEngine(
 
                     var propagatedResult = callbackTaintedMoveResult
 
+                    // Object/Collection/Array.clone()
+                    if (!propagatedResult && mn == "clone" && ref.parameterTypes.isEmpty() && !isSt &&
+                        DexUtils.getArgReg(ins, 0)?.let { it in pre } == true
+                    ) {
+                        propagatedResult = true
+                    }
+
+                    // ByteArrayOutputStream / StringWriter / CharArrayWriter
+                    if (config.propagateStringsAndBuilders &&
+                        (dc == "Ljava/io/ByteArrayOutputStream;" || dc == "Ljava/io/StringWriter;" ||
+                            dc == "Ljava/io/CharArrayWriter;")
+                    ) {
+                        val recv = DexUtils.getArgReg(ins, 0)
+                        if (recv != null) {
+                            when (mn) {
+                                "write", "append" -> if (hasAnyRegIn(ins, pre, 1)) post.add(recv)
+                                "toString", "toByteArray", "toCharArray" -> if (recv in pre) propagatedResult = true
+                            }
+                        }
+                    }
+
+                    // Pattern.matcher(input) -> Matcher.group(...) & Formatter.format(...)
+                    if (config.propagateStringsAndBuilders) {
+                        if (dc == "Ljava/util/regex/Pattern;" && mn == "matcher" &&
+                            DexUtils.getArgReg(ins, 1)?.let { it in pre } == true
+                        ) {
+                            propagatedResult = true
+                        } else if (dc == "Ljava/util/regex/Matcher;" &&
+                            (mn == "group" || mn == "replaceAll" || mn == "replaceFirst") &&
+                            DexUtils.getArgReg(ins, 0)?.let { it in pre } == true
+                        ) {
+                            propagatedResult = true
+                        } else if (dc == "Ljava/util/Formatter;" && mn == "format" && hasAnyRegIn(ins, pre, 1)) {
+                            DexUtils.getArgReg(ins, 0)?.let { post.add(it) }
+                            propagatedResult = true
+                        }
+                    }
+
+                    // Throwable.<init>(msg/cause) & Throwable.getMessage()/getLocalizedMessage()/getCause()
+                    if (mn == "<init>" && isThrowableClass(dc) && hasAnyRegIn(ins, pre, 1)) {
+                        DexUtils.getArgReg(ins, 0)?.let { post.add(it) }
+                    } else if (!propagatedResult &&
+                        (mn == "getMessage" || mn == "getLocalizedMessage" || mn == "getCause") &&
+                        ref.parameterTypes.isEmpty() && !isSt &&
+                        DexUtils.getArgReg(ins, 0)?.let { it in pre } == true
+                    ) {
+                        propagatedResult = true
+                    }
+
+                    // System.arraycopy & Arrays.toString / deepToString
+                    if (config.propagateArraysAndCollections) {
+                        if (dc == "Ljava/lang/System;" && mn == "arraycopy" && ref.parameterTypes.size == 5) {
+                            val srcReg = DexUtils.getArgReg(ins, 0)
+                            val dstReg = DexUtils.getArgReg(ins, 2)
+                            if (srcReg != null && dstReg != null && srcReg in pre) post.add(dstReg)
+                        } else if (!propagatedResult && dc == "Ljava/util/Arrays;" &&
+                            (mn == "toString" || mn == "deepToString") &&
+                            DexUtils.getArgReg(ins, 0)?.let { it in pre } == true
+                        ) {
+                            propagatedResult = true
+                        }
+                    }
+
                     // StringBuilder / StringBuffer
                     if (config.propagateStringsAndBuilders &&
                         (dc == "Ljava/lang/StringBuilder;" || dc == "Ljava/lang/StringBuffer;")
@@ -565,7 +758,12 @@ class InterproceduralTaintEngine(
                                 val recv = DexUtils.getArgReg(ins, 0)
                                 if (recv != null && hasAnyRegIn(ins, pre, 1)) post.add(recv)
                             }
-                            dc == "Ljava/lang/String;" && mn in STRING_PROPAGATING_METHODS -> {
+                            dc == "Ljava/lang/String;" && mn == "getChars" && ref.parameterTypes.size == 4 -> {
+                                val recv = DexUtils.getArgReg(ins, 0)
+                                val dst = DexUtils.getArgReg(ins, 3)
+                                if (recv != null && dst != null && recv in pre) post.add(dst)
+                            }
+                            dc == "Ljava/lang/String;" && (mn in STRING_PROPAGATING_METHODS || mn == "copyValueOf") -> {
                                 if (hasAnyRegIn(ins, pre, 0)) propagatedResult = true
                             }
                             (dc == "Ljava/lang/CharSequence;" || dc == "Landroid/text/Editable;" ||
@@ -633,6 +831,10 @@ class InterproceduralTaintEngine(
                             dc == "Landroid/os/Message;" && mn == "obtain" -> {
                                 if (hasAnyRegIn(ins, pre, 0)) propagatedResult = true
                             }
+                            mn == "obtainMessage" &&
+                                (dc == "Landroid/os/Handler;" || isSubclassOf(dc, "Landroid/os/Handler;")) -> {
+                                if (hasAnyRegIn(ins, pre, 1)) propagatedResult = true
+                            }
                             dc == "Landroid/os/Message;" && mn == "setData" -> {
                                 val recv = DexUtils.getArgReg(ins, 0)
                                 if (recv != null && hasAnyRegIn(ins, pre, 1)) post.add(recv)
@@ -677,6 +879,11 @@ class InterproceduralTaintEngine(
                                 }
                             }
                         }
+                    }
+
+                    // java.net.URL.<init>(...) -> taints URL receiver
+                    if (dc == "Ljava/net/URL;" && mn == "<init>" && hasAnyRegIn(ins, pre, 1)) {
+                        DexUtils.getArgReg(ins, 0)?.let { post.add(it) }
                     }
 
                     // File / Uri wrappers
@@ -756,6 +963,19 @@ class InterproceduralTaintEngine(
             }
 
             if (post.isEmpty()) continue
+            if (op == Opcode.THROW && ins is OneRegisterInstruction && ins.registerA in pre) {
+                for (s in succEdges[idx]) {
+                    val hIns = if (s in instructions.indices) instructions[s] else null
+                    if (hIns != null && hIns.opcode == Opcode.MOVE_EXCEPTION && hIns is OneRegisterInstruction) {
+                        for (afterMoveEx in succEdges[s]) {
+                            mergeIntSet(taintedAt, wl, inWl, afterMoveEx, post + hIns.registerA)
+                        }
+                    } else {
+                        mergeIntSet(taintedAt, wl, inWl, s, post)
+                    }
+                }
+                continue
+            }
             for (s in succEdges[idx]) {
                 mergeIntSet(taintedAt, wl, inWl, s, post)
             }
@@ -978,7 +1198,7 @@ class InterproceduralTaintEngine(
                         ins is OneRegisterInstruction && ins is ReferenceInstruction -> {
                         val fRef = ins.reference as? FieldReference ?: continue
                         if (!DexUtils.isFrameworkClass(fRef.definingClass)) {
-                            val fKey = "${fRef.definingClass}->${fRef.name}"
+                            val fKey = canonicalFieldKey(fRef.definingClass, fRef.name)
                             for (s in cfg.successors[i]) {
                                 seedsByField.getOrPut(fKey) { mutableListOf() }.add(s to ins.registerA)
                             }
@@ -1062,13 +1282,34 @@ class InterproceduralTaintEngine(
             val isStatic = (method.accessFlags and 0x0008) != 0
             val wordToReg = parameterWordToReg(method, impl)
             val cfg = MethodCFG(instrs, impl.tryBlocks)
-            val result = mutableMapOf<Int, MutableSet<String>>()
+            val cfgStrings = cfg.computeStringRegisters()
+            val feasibleFlow = computeFeasibleFlow(instrs, cfg, depth)
+            val selfTagConst = if (!isStatic && method.name == "<init>") {
+                summarizeDiscriminantInit(ref)?.let { di ->
+                    di.constTag?.let { normalizeDiscriminantTag(di.fieldInfo, it) }
+                }
+            } else null
+            val selfTagAtInstr = if (!isStatic && method.name != "<init>") {
+                val discInfo = getDiscriminantField(method.definingClass)
+                val thisReg = wordToReg[0]
+                if (discInfo != null && thisReg != null) {
+                    val cfgInts = cfg.computeIntRegisters()
+                    cfg.computeThisTagAtInstructions(
+                        thisReg, discInfo.definingClass, discInfo.fieldName, cfgInts, discInfo.knownTags
+                    )
+                } else null
+            } else null
 
+            val result = mutableMapOf<Int, MutableSet<String>>()
             for ((word, reg) in wordToReg) {
                 if (!isStatic && word == 0) continue // skip `this`
-                val tainted = propagateTaint(
+                val heapRes = heapEngine.propagate(
+                    method = method,
+                    impl = impl,
                     instructions = instrs,
                     cfg = cfg,
+                    cfgStrings = cfgStrings,
+                    feasibleFlow = feasibleFlow,
                     initialSeeds = listOf(0 to reg),
                     config = TaintConfig(
                         propagateStringsAndBuilders = true,
@@ -1077,30 +1318,14 @@ class InterproceduralTaintEngine(
                         propagateConstructorsToInstance = true,
                         propagateFieldReadsFromTaintedReceiver = true
                     ),
-                    depth = depth
+                    depth = depth,
+                    thisTagConst = selfTagConst,
+                    thisTagAtInstr = selfTagAtInstr
                 )
-                for ((i, ins) in instrs.withIndex()) {
-                    val pre = tainted[i] ?: continue
-                    when {
-                        (isIputOpcode(ins.opcode) || isSputOpcode(ins.opcode)) &&
-                            ins is OneRegisterInstruction && ins is ReferenceInstruction -> {
-                            val fRef = ins.reference as? FieldReference ?: continue
-                            if (ins.registerA in pre && !DexUtils.isFrameworkClass(fRef.definingClass)) {
-                                result.getOrPut(word) { linkedSetOf() }.add("${fRef.definingClass}->${fRef.name}")
-                            }
-                        }
-                        ins is ReferenceInstruction && ins.reference is MethodReference -> {
-                            val mRef = ins.reference as MethodReference
-                            if (!DexUtils.isFrameworkClass(mRef.definingClass) && hasAnyRegIn(ins, pre, 0)) {
-                                val sub = summarizeFieldWrites(mRef, depth + 1)
-                                for ((subWord, fields) in sub) {
-                                    val argReg = DexUtils.getArgReg(ins, subWord)
-                                    if (argReg != null && argReg in pre) {
-                                        result.getOrPut(word) { linkedSetOf() }.addAll(fields)
-                                    }
-                                }
-                            }
-                        }
+                if (heapRes.fieldWrites.isNotEmpty()) {
+                    val bucket = result.getOrPut(word) { linkedSetOf() }
+                    for (fw in heapRes.fieldWrites) {
+                        bucket.add(fw.fieldKey)
                     }
                 }
             }
@@ -1590,11 +1815,15 @@ class InterproceduralTaintEngine(
     fun summarizeSensitiveGetter(
         ref: MethodReference,
         depth: Int = 0,
-        concreteReceiverClass: String? = null
-    ): String? {
+        concreteReceiverClass: String? = null,
+        concreteArgTypes: Map<Int, String> = emptyMap()
+    ): SensitiveSourceInfo? {
         if (depth > MAX_CALL_DEPTH) return null
         val targetClass = concreteReceiverClass ?: ref.definingClass
-        val key = "$targetClass->${ref.name}(${ref.parameterTypes.joinToString("")})${ref.returnType}"
+        val argKey = if (concreteArgTypes.isEmpty()) "" else {
+            concreteArgTypes.entries.sortedBy { it.key }.joinToString(",", "[", "]") { "${it.key}:${it.value}" }
+        }
+        val key = "$targetClass->${ref.name}(${ref.parameterTypes.joinToString("")})${ref.returnType}$argKey"
         if (key in sensitiveGetterCache) return sensitiveGetterCache[key]
         if (!sensitiveGetterInProgress.add(key)) return null
 
@@ -1608,40 +1837,87 @@ class InterproceduralTaintEngine(
             }
 
             val cfg = MethodCFG(instrs, impl.tryBlocks)
+            val feasibleFlow = computeFeasibleFlow(instrs, cfg, depth)
             val cfgStrings by lazy(LazyThreadSafetyMode.NONE) { cfg.computeStringRegisters() }
             val cfgInts by lazy(LazyThreadSafetyMode.NONE) { cfg.computeIntRegisters() }
+            val concreteTypes by lazy(LazyThreadSafetyMode.NONE) {
+                val initInst = HashMap<Int, String>()
+                val w2r = parameterWordToReg(method, impl)
+                val isSt = (method.accessFlags and 0x0008) != 0
+                if (!isSt) w2r[0]?.let { initInst[it] = targetClass }
+                for ((pw, ct) in concreteArgTypes) {
+                    w2r[pw]?.let { initInst[it] = ct }
+                }
+                computeConcreteReceiverTypes(instrs, cfg, cfgStrings, feasibleFlow, initInst)
+            }
 
             val seeds = mutableListOf<Pair<Int, Int>>()
-            var sourceLabel: String? = null
+            var sourceInfo: SensitiveSourceInfo? = null
+            fun recordInfo(info: SensitiveSourceInfo) {
+                val cur = sourceInfo
+                if (cur == null || info.tier.ordinal < cur.tier.ordinal) sourceInfo = info
+            }
 
             for ((i, ins) in instrs.withIndex()) {
+                if (!feasibleFlow.reachable[i]) continue
                 val mRef = (ins as? ReferenceInstruction)?.reference as? MethodReference ?: continue
                 val dc = mRef.definingClass
                 val mn = mRef.name
-                val hit: String? = when {
+                val hit: SensitiveSourceInfo? = when {
                     dc == "Landroid/provider/Settings\$Secure;" && mn == "getString" -> {
                         val keyReg = DexUtils.getArgReg(ins, 1)
                         val keyStr = keyReg?.let {
                             DexUtils.resolveStringOrStaticField(instrs, cfg, cfgStrings, i, it, ::resolveStaticStringField)
                         }
-                        if (keyStr == "android_id") "Settings.Secure.ANDROID_ID" else null
+                        if (keyStr == "android_id") SensitiveSourceInfo(SensitivityTier.DEVICE_ID, "Settings.Secure.ANDROID_ID") else null
                     }
-                    isFrameworkSensitiveSourceCall(dc, mn) -> "${shortClass(dc)}.$mn()"
-                    !DexUtils.isFrameworkClass(dc) && mRef.returnType != "V" && depth < MAX_CALL_DEPTH ->
-                        summarizeSensitiveGetter(mRef, depth + 1)
+                    dc == "Landroid/accounts/AccountManager;" && mn == "getPassword" ->
+                        SensitiveSourceInfo(SensitivityTier.CREDENTIAL, "AccountManager.getPassword()")
+                    dc == "Ljava/net/PasswordAuthentication;" && mn == "getPassword" ->
+                        SensitiveSourceInfo(SensitivityTier.CREDENTIAL, "PasswordAuthentication.getPassword()")
+                    (dc == "Landroid/location/LocationManager;" && mn == "getLastKnownLocation") ||
+                        (dc == "Landroid/location/Location;" && (mn == "getLatitude" || mn == "getLongitude")) ->
+                        SensitiveSourceInfo(SensitivityTier.LOCATION, "${shortClass(dc)}.$mn()")
+                    isFrameworkSensitiveSourceCall(dc, mn) ->
+                        SensitiveSourceInfo(SensitivityTier.DEVICE_ID, "${shortClass(dc)}.$mn()")
+                    !DexUtils.isFrameworkClass(dc) && mRef.returnType != "V" && depth < MAX_CALL_DEPTH -> {
+                        val isSt = ins.opcode == Opcode.INVOKE_STATIC || ins.opcode == Opcode.INVOKE_STATIC_RANGE
+                        val instHere = concreteTypes.instanceTypes[i]
+                        val subConc = if (!isSt) {
+                            DexUtils.getArgReg(ins, 0)?.let { instHere?.get(it) }
+                                ?.takeIf { it != dc && it in classIndex }
+                        } else null
+                        val subArgs = mutableMapOf<Int, String>()
+                        if (instHere != null) {
+                            var pw = if (isSt) 0 else 1
+                            for (pt in mRef.parameterTypes) {
+                                val pts = pt.toString()
+                                if (pts.startsWith("L") && pts.endsWith(";")) {
+                                    val cType = DexUtils.getArgReg(ins, pw)?.let { instHere[it] }
+                                    if (cType != null && cType != pts && cType in classIndex) {
+                                        subArgs[pw] = cType
+                                    }
+                                }
+                                pw += if (pts == "J" || pts == "D") 2 else 1
+                            }
+                        }
+                        summarizeSensitiveGetter(mRef, depth + 1, concreteReceiverClass = subConc, concreteArgTypes = subArgs)
+                    }
                     else -> null
                 }
                 if (hit != null) {
                     val res = getMoveResultAnyRegister(instrs, i) ?: continue
-                    if (sourceLabel == null) sourceLabel = hit
+                    recordInfo(hit)
                     if (i + 2 < instrs.size) seeds.add((i + 2) to res)
                 }
             }
 
             // Also seed proven password views if present in this helper
-            val (pwViewSeeds, pwTextSeeds) = collectPasswordViewSeeds(instrs, cfg, cfgInts)
+            val (pwViewSeedsRaw, pwTextSeedsRaw) = collectPasswordViewSeeds(instrs, cfg, cfgInts)
+            val pwViewSeeds = pwViewSeedsRaw.filter { (idx, _) -> idx in instrs.indices && feasibleFlow.reachable[idx] }
+            val pwTextSeeds = pwTextSeedsRaw.filter { (idx, _) -> idx in instrs.indices && feasibleFlow.reachable[idx] }
             if (pwTextSeeds.isNotEmpty()) {
-                if (sourceLabel == null) sourceLabel = "password credential"
+                recordInfo(SensitiveSourceInfo(SensitivityTier.CREDENTIAL, "password credential"))
                 seeds.addAll(pwTextSeeds)
             }
             if (pwViewSeeds.isNotEmpty()) {
@@ -1649,15 +1925,21 @@ class InterproceduralTaintEngine(
                     instructions = instrs,
                     cfg = cfg,
                     initialSeeds = pwViewSeeds,
-                    config = TaintConfig(propagateStringsAndBuilders = false, propagateArraysAndCollections = false),
-                    depth = depth
+                    config = TaintConfig(
+                        propagateStringsAndBuilders = false,
+                        propagateNumericToString = false,
+                        propagateArraysAndCollections = false
+                    ),
+                    depth = depth,
+                    feasibleFlow = feasibleFlow
                 )
                 for ((i, ins) in instrs.withIndex()) {
+                    if (!feasibleFlow.reachable[i]) continue
                     val vPre = viewTaint[i] ?: continue
                     val mRef = (ins as? ReferenceInstruction)?.reference as? MethodReference ?: continue
                     if (mRef.name == "getText" && DexUtils.getArgReg(ins, 0)?.let { it in vPre } == true) {
                         val res = getMoveResultAnyRegister(instrs, i) ?: continue
-                        if (sourceLabel == null) sourceLabel = "password input"
+                        recordInfo(SensitiveSourceInfo(SensitivityTier.CREDENTIAL, "password input"))
                         if (i + 2 < instrs.size) seeds.add((i + 2) to res)
                     }
                 }
@@ -1682,12 +1964,389 @@ class InterproceduralTaintEngine(
                         false
                     }
                 ),
-                depth = depth
+                depth = depth,
+                feasibleFlow = feasibleFlow
             )
-            val result = if (reachesReturn) sourceLabel else null
+            val result = if (reachesReturn) sourceInfo else null
             return result.also { sensitiveGetterCache[key] = it }
         } finally {
             sensitiveGetterInProgress.remove(key)
+        }
+    }
+
+    /**
+     * Interprocedural summary proving whether app method [ref] throws an uncaught `Throwable`
+     * whose message/cause carries a sensitive source (e.g. `throw new RuntimeException(imei)`).
+     */
+    fun summarizeThrownSensitiveException(
+        ref: MethodReference,
+        depth: Int = 0,
+        concreteReceiverClass: String? = null
+    ): SensitiveSourceInfo? {
+        if (depth > MAX_CALL_DEPTH) return null
+        val targetClass = concreteReceiverClass ?: ref.definingClass
+        val key = "$targetClass->${ref.name}(${ref.parameterTypes.joinToString("")})${ref.returnType}"
+        if (key in thrownSensitiveExCache) return thrownSensitiveExCache[key]
+        if (!thrownSensitiveExInProgress.add(key)) return null
+
+        try {
+            val method = resolveMethod(targetClass, ref.name, ref.parameterTypes)
+                ?: return null.also { thrownSensitiveExCache[key] = null }
+            val impl = method.implementation ?: return null.also { thrownSensitiveExCache[key] = null }
+            val instrs = impl.instructions.toList()
+            if (instrs.isEmpty()) return null.also { thrownSensitiveExCache[key] = null }
+
+            val hasThrowOrAppCall = instrs.any { ins ->
+                ins.opcode == Opcode.THROW ||
+                    (ins is ReferenceInstruction && ins.reference is MethodReference &&
+                        !DexUtils.isFrameworkClass((ins.reference as MethodReference).definingClass))
+            }
+            if (!hasThrowOrAppCall) return null.also { thrownSensitiveExCache[key] = null }
+
+            val cfg = MethodCFG(instrs, impl.tryBlocks)
+            val feasibleFlow = computeFeasibleFlow(instrs, cfg, depth)
+            val cfgStrings by lazy(LazyThreadSafetyMode.NONE) { cfg.computeStringRegisters() }
+
+            val seeds = mutableListOf<Pair<Int, Int>>()
+            var sourceInfo: SensitiveSourceInfo? = null
+            fun recordInfo(info: SensitiveSourceInfo) {
+                val cur = sourceInfo
+                if (cur == null || info.tier.ordinal < cur.tier.ordinal) sourceInfo = info
+            }
+
+            for ((i, ins) in instrs.withIndex()) {
+                if (!feasibleFlow.reachable[i]) continue
+                val mRef = (ins as? ReferenceInstruction)?.reference as? MethodReference ?: continue
+                val dc = mRef.definingClass
+                val mn = mRef.name
+                val hit: SensitiveSourceInfo? = when {
+                    dc == "Landroid/provider/Settings\$Secure;" && mn == "getString" -> {
+                        val keyStr = DexUtils.getArgReg(ins, 1)?.let {
+                            DexUtils.resolveStringOrStaticField(instrs, cfg, cfgStrings, i, it, ::resolveStaticStringField)
+                        }
+                        if (keyStr == "android_id") SensitiveSourceInfo(SensitivityTier.DEVICE_ID, "Settings.Secure.ANDROID_ID") else null
+                    }
+                    dc == "Landroid/accounts/AccountManager;" && mn == "getPassword" ->
+                        SensitiveSourceInfo(SensitivityTier.CREDENTIAL, "AccountManager.getPassword()")
+                    dc == "Ljava/net/PasswordAuthentication;" && mn == "getPassword" ->
+                        SensitiveSourceInfo(SensitivityTier.CREDENTIAL, "PasswordAuthentication.getPassword()")
+                    isFrameworkSensitiveSourceCall(dc, mn) ->
+                        SensitiveSourceInfo(SensitivityTier.DEVICE_ID, "${shortClass(dc)}.$mn()")
+                    !DexUtils.isFrameworkClass(dc) && depth < MAX_CALL_DEPTH -> {
+                        val subThrown = summarizeThrownSensitiveException(mRef, depth + 1)
+                        if (subThrown != null) {
+                            if (cfg.handlersAtInstruction[i].isEmpty()) {
+                                return subThrown.also { thrownSensitiveExCache[key] = it }
+                            } else {
+                                recordInfo(subThrown)
+                                for (s in feasibleFlow.feasibleSuccessors[i]) {
+                                    if (s !in feasibleFlow.feasibleNormalSuccessors[i] &&
+                                        s in instrs.indices && instrs[s].opcode == Opcode.MOVE_EXCEPTION &&
+                                        instrs[s] is OneRegisterInstruction
+                                    ) {
+                                        val exReg = (instrs[s] as OneRegisterInstruction).registerA
+                                        for (after in feasibleFlow.feasibleSuccessors[s]) seeds.add(after to exReg)
+                                    }
+                                }
+                            }
+                        }
+                        if (mRef.returnType != "V") summarizeSensitiveGetter(mRef, depth + 1) else null
+                    }
+                    else -> null
+                }
+                if (hit != null) {
+                    val res = getMoveResultAnyRegister(instrs, i) ?: continue
+                    recordInfo(hit)
+                    if (i + 2 < instrs.size) seeds.add((i + 2) to res)
+                }
+            }
+
+            if (seeds.isEmpty()) return null.also { thrownSensitiveExCache[key] = null }
+
+            var throwsUncaught = false
+            propagateTaint(
+                instructions = instrs,
+                cfg = cfg,
+                initialSeeds = seeds,
+                config = TaintConfig(
+                    propagateNumericToString = true,
+                    propagateJsonSerialization = true,
+                    propagateConstructorsToInstance = true,
+                    onInstruction = { idx, ins, pre, _, _ ->
+                        if (ins.opcode == Opcode.THROW && ins is OneRegisterInstruction && ins.registerA in pre) {
+                            val caughtLocally = feasibleFlow.feasibleSuccessors[idx].any { s ->
+                                s in instrs.indices && instructionsIsMoveEx(instrs[s])
+                            }
+                            if (!caughtLocally) {
+                                throwsUncaught = true
+                                return@TaintConfig true
+                            }
+                        }
+                        false
+                    }
+                ),
+                depth = depth,
+                feasibleFlow = feasibleFlow
+            )
+            val result = if (throwsUncaught) sourceInfo else null
+            return result.also { thrownSensitiveExCache[key] = it }
+        } finally {
+            thrownSensitiveExInProgress.remove(key)
+        }
+    }
+
+    private fun instructionsIsMoveEx(ins: Instruction): Boolean = ins.opcode == Opcode.MOVE_EXCEPTION
+
+    /**
+     * Multi-hop CFG summary mapping `intentParamWord -> Set<extraKey>` for app helpers that
+     * extract an extra from an `Intent` parameter (`getStringExtra`/`getCharSequenceExtra`/
+     * `getExtras().getString`) and return it.
+     */
+    fun summarizeIntentExtraGetter(ref: MethodReference, depth: Int = 0): Map<Int, Set<String>> {
+        if (depth > MAX_CALL_DEPTH || ref.returnType == "V") return emptyMap()
+        val key = methodRefKey(ref)
+        intentExtraGetterCache[key]?.let { return it }
+        if (!intentExtraGetterInProgress.add(key)) return emptyMap()
+
+        try {
+            val method = resolveMethod(ref.definingClass, ref.name, ref.parameterTypes)
+                ?: return emptyMap<Int, Set<String>>().also { intentExtraGetterCache[key] = it }
+            val impl = method.implementation ?: return emptyMap<Int, Set<String>>().also { intentExtraGetterCache[key] = it }
+            val instrs = impl.instructions.toList()
+            if (instrs.isEmpty()) return emptyMap<Int, Set<String>>().also { intentExtraGetterCache[key] = it }
+
+            val wordToReg = parameterWordToReg(method, impl)
+            val mStatic = (method.accessFlags and 0x0008) != 0
+            val intentParams = mutableListOf<Pair<Int, Int>>()
+            var w = if (mStatic) 0 else 1
+            for (pt in method.parameterTypes) {
+                val s = pt.toString()
+                if (s == "Landroid/content/Intent;") wordToReg[w]?.let { intentParams.add(w to it) }
+                w += if (s == "J" || s == "D") 2 else 1
+            }
+            if (intentParams.isEmpty()) return emptyMap<Int, Set<String>>().also { intentExtraGetterCache[key] = it }
+
+            val cfg = MethodCFG(instrs, impl.tryBlocks)
+            val cfgStrings by lazy(LazyThreadSafetyMode.NONE) { cfg.computeStringRegisters() }
+            val result = mutableMapOf<Int, MutableSet<String>>()
+
+            for ((word, pReg) in intentParams) {
+                val intentAt = computeSimpleMoveTaint(instrs, cfg, setOf(pReg))
+                val extrasBundleSeeds = mutableListOf<Pair<Int, Int>>()
+                for ((i, ins) in instrs.withIndex()) {
+                    val mRef = (ins as? ReferenceInstruction)?.reference as? MethodReference ?: continue
+                    if (mRef.definingClass == "Landroid/content/Intent;" && mRef.name == "getExtras" &&
+                        DexUtils.getArgReg(ins, 0)?.let { intentAt[i]?.contains(it) } == true
+                    ) {
+                        val res = getMoveResultAnyRegister(instrs, i) ?: continue
+                        if (i + 2 < instrs.size) extrasBundleSeeds.add((i + 2) to res)
+                    }
+                }
+                val bundleAt = if (extrasBundleSeeds.isNotEmpty()) {
+                    computeSimpleMoveTaint(instrs, cfg, emptySet(), extrasBundleSeeds)
+                } else null
+
+                val seedsByKey = mutableMapOf<String, MutableList<Pair<Int, Int>>>()
+                for ((i, ins) in instrs.withIndex()) {
+                    val mRef = (ins as? ReferenceInstruction)?.reference as? MethodReference ?: continue
+                    val dc = mRef.definingClass
+                    val mn = mRef.name
+                    when {
+                        dc == "Landroid/content/Intent;" &&
+                            (mn == "getStringExtra" || mn == "getCharSequenceExtra") &&
+                            DexUtils.getArgReg(ins, 0)?.let { intentAt[i]?.contains(it) } == true -> {
+                            val ek = DexUtils.getArgReg(ins, 1)?.let {
+                                DexUtils.resolveStringOrStaticField(instrs, cfg, cfgStrings, i, it, ::resolveStaticStringField)
+                            } ?: "*"
+                            val res = getMoveResultAnyRegister(instrs, i) ?: continue
+                            if (i + 2 < instrs.size) seedsByKey.getOrPut(ek) { mutableListOf() }.add((i + 2) to res)
+                        }
+                        (dc == "Landroid/os/Bundle;" || dc == "Landroid/os/BaseBundle;") &&
+                            (mn == "getString" || mn == "get" || mn == "getCharSequence") &&
+                            DexUtils.getArgReg(ins, 0)?.let { bundleAt?.get(i)?.contains(it) } == true -> {
+                            val ek = DexUtils.getArgReg(ins, 1)?.let {
+                                DexUtils.resolveStringOrStaticField(instrs, cfg, cfgStrings, i, it, ::resolveStaticStringField)
+                            } ?: "*"
+                            val res = getMoveResultAnyRegister(instrs, i) ?: continue
+                            if (i + 2 < instrs.size) seedsByKey.getOrPut(ek) { mutableListOf() }.add((i + 2) to res)
+                        }
+                        !DexUtils.isFrameworkClass(dc) && mRef.returnType != "V" && depth < MAX_CALL_DEPTH -> {
+                            val sub = summarizeIntentExtraGetter(mRef, depth + 1)
+                            for ((sw, keys) in sub) {
+                                if (DexUtils.getArgReg(ins, sw)?.let { intentAt[i]?.contains(it) } == true) {
+                                    val res = getMoveResultAnyRegister(instrs, i) ?: continue
+                                    if (i + 2 < instrs.size) {
+                                        for (ek in keys) seedsByKey.getOrPut(ek) { mutableListOf() }.add((i + 2) to res)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                for ((ek, seeds) in seedsByKey) {
+                    var reachesRet = false
+                    propagateTaint(
+                        instructions = instrs,
+                        cfg = cfg,
+                        initialSeeds = seeds,
+                        config = TaintConfig(
+                            onInstruction = { _, ins, pre, _, _ ->
+                                if (isReturnValueOpcode(ins.opcode) && ins is OneRegisterInstruction && ins.registerA in pre) {
+                                    reachesRet = true
+                                    true
+                                } else false
+                            }
+                        ),
+                        depth = depth
+                    )
+                    if (reachesRet) result.getOrPut(word) { linkedSetOf() }.add(ek)
+                }
+            }
+            return result.also { intentExtraGetterCache[key] = it }
+        } finally {
+            intentExtraGetterInProgress.remove(key)
+        }
+    }
+
+    /**
+     * Interprocedural summary for helper methods that construct a local `Intent`, attach a parameter
+     * payload via `putExtra(extraKey, payload)`, and launch it (`startActivity`/`sendBroadcast`/etc.).
+     */
+    fun summarizeImplicitIntentLaunchParams(
+        ref: MethodReference,
+        depth: Int = 0
+    ): List<ImplicitIntentLaunchInfo> {
+        if (depth > MAX_CALL_DEPTH) return emptyList()
+        val key = methodRefKey(ref)
+        implicitIntentLaunchCache[key]?.let { return it }
+        if (!implicitIntentLaunchInProgress.add(key)) return emptyList()
+
+        try {
+            val method = resolveMethod(ref.definingClass, ref.name, ref.parameterTypes)
+                ?: return emptyList<ImplicitIntentLaunchInfo>().also { implicitIntentLaunchCache[key] = it }
+            val impl = method.implementation
+                ?: return emptyList<ImplicitIntentLaunchInfo>().also { implicitIntentLaunchCache[key] = it }
+            val instrs = impl.instructions.toList()
+            if (instrs.isEmpty()) return emptyList<ImplicitIntentLaunchInfo>().also { implicitIntentLaunchCache[key] = it }
+
+            val localIntentIds = mutableSetOf<Int>()
+            var hasLaunch = false
+            for ((i, ins) in instrs.withIndex()) {
+                if (ins.opcode == Opcode.NEW_INSTANCE && ins is ReferenceInstruction &&
+                    (ins.reference as? TypeReference)?.type == "Landroid/content/Intent;"
+                ) {
+                    localIntentIds.add(i)
+                } else if (ins is ReferenceInstruction && ins.reference is MethodReference) {
+                    if ((ins.reference as MethodReference).name in INTENT_LAUNCH_METHODS) hasLaunch = true
+                }
+            }
+            if (localIntentIds.isEmpty() || !hasLaunch) {
+                return emptyList<ImplicitIntentLaunchInfo>().also { implicitIntentLaunchCache[key] = it }
+            }
+
+            val cfg = MethodCFG(instrs, impl.tryBlocks)
+            val cfgStrings = cfg.computeStringRegisters()
+            val regObjs = cfg.computeObjectIds(allocateUnknownCallResults = true) { _, prev, prevRef, pre ->
+                if (prevRef.definingClass == "Landroid/content/Intent;" && prevRef.returnType == "Landroid/content/Intent;") {
+                    DexUtils.getArgReg(prev, 0)?.let { pre[it] }
+                } else null
+            }
+
+            val wordToReg = parameterWordToReg(method, impl)
+            val mStatic = (method.accessFlags and 0x0008) != 0
+            val paramTaints = mutableMapOf<Int, Array<Set<Int>?>>()
+            for ((w, pReg) in wordToReg) {
+                if (!mStatic && w == 0) continue
+                paramTaints[w] = propagateTaint(instrs, cfg, listOf(0 to pReg), depth = depth)
+            }
+
+            val explicitIds = mutableSetOf<Int>()
+            val constActionById = mutableMapOf<Int, String>()
+            val actionParamById = mutableMapOf<Int, Int>()
+            val extrasById = mutableMapOf<Int, MutableList<Pair<Int, String>>>() // id -> (payloadParamWord, extraKey)
+
+            for ((i, ins) in instrs.withIndex()) {
+                val pre = regObjs[i] ?: continue
+                val mRef = (ins as? ReferenceInstruction)?.reference as? MethodReference ?: continue
+                if (mRef.definingClass != "Landroid/content/Intent;") continue
+                val ids = DexUtils.getArgReg(ins, 0)?.let { pre[it] } ?: continue
+                when (mRef.name) {
+                    "<init>" -> {
+                        val pts = mRef.parameterTypes.map { it.toString() }
+                        if ("Ljava/lang/Class;" in pts) {
+                            explicitIds.addAll(ids)
+                        } else if (pts.firstOrNull() == "Ljava/lang/String;") {
+                            val actReg = DexUtils.getArgReg(ins, 1)
+                            if (actReg != null) {
+                                val cAct = DexUtils.resolveStringOrStaticField(instrs, cfg, cfgStrings, i, actReg, ::resolveStaticStringField)
+                                if (!cAct.isNullOrEmpty()) {
+                                    for (id in ids) constActionById[id] = cAct
+                                } else {
+                                    val pWord = paramTaints.entries.firstOrNull { it.value[i]?.contains(actReg) == true }?.key
+                                    if (pWord != null) for (id in ids) actionParamById[id] = pWord
+                                }
+                            }
+                        }
+                    }
+                    "setAction" -> {
+                        val actReg = DexUtils.getArgReg(ins, 1)
+                        if (actReg != null) {
+                            val cAct = DexUtils.resolveStringOrStaticField(instrs, cfg, cfgStrings, i, actReg, ::resolveStaticStringField)
+                            if (!cAct.isNullOrEmpty()) {
+                                for (id in ids) constActionById[id] = cAct
+                            } else {
+                                val pWord = paramTaints.entries.firstOrNull { it.value[i]?.contains(actReg) == true }?.key
+                                if (pWord != null) for (id in ids) actionParamById[id] = pWord
+                            }
+                        }
+                    }
+                    "setClass", "setClassName", "setComponent", "setPackage", "setSelector" -> explicitIds.addAll(ids)
+                    "putExtra" -> {
+                        val keyReg = DexUtils.getArgReg(ins, 1)
+                        val valReg = DexUtils.getArgReg(ins, 2) ?: continue
+                        val ek = keyReg?.let {
+                            DexUtils.resolveStringOrStaticField(instrs, cfg, cfgStrings, i, it, ::resolveStaticStringField)
+                        } ?: "*"
+                        for ((pw, pAt) in paramTaints) {
+                            if (pAt[i]?.contains(valReg) == true) {
+                                for (id in ids) extrasById.getOrPut(id) { mutableListOf() }.add(pw to ek)
+                            }
+                        }
+                    }
+                }
+            }
+
+            val results = mutableListOf<ImplicitIntentLaunchInfo>()
+            for ((i, ins) in instrs.withIndex()) {
+                val pre = regObjs[i] ?: continue
+                val mRef = (ins as? ReferenceInstruction)?.reference as? MethodReference ?: continue
+                if (mRef.name !in INTENT_LAUNCH_METHODS) continue
+                val intentParamIdx = mRef.parameterTypes.indexOfFirst { it.toString() == "Landroid/content/Intent;" }
+                if (intentParamIdx < 0) continue
+                val isSt = ins.opcode == Opcode.INVOKE_STATIC || ins.opcode == Opcode.INVOKE_STATIC_RANGE
+                val word = DexUtils.paramIndexToWordPos(mRef.parameterTypes, isSt, intentParamIdx)
+                val intentReg = DexUtils.getArgReg(ins, word) ?: continue
+                val ids = pre[intentReg] ?: continue
+                for (id in ids) {
+                    if (id !in localIntentIds) continue
+                    val extras = extrasById[id] ?: continue
+                    val isExp = id in explicitIds
+                    for ((pw, ek) in extras) {
+                        results.add(
+                            ImplicitIntentLaunchInfo(
+                                payloadParamWord = pw,
+                                extraKey = ek,
+                                constAction = constActionById[id],
+                                actionParamWord = actionParamById[id],
+                                isExplicit = isExp
+                            )
+                        )
+                    }
+                }
+            }
+            return results.distinct().also { implicitIntentLaunchCache[key] = it }
+        } finally {
+            implicitIntentLaunchInProgress.remove(key)
         }
     }
 
@@ -2559,33 +3218,851 @@ class InterproceduralTaintEngine(
         return null
     }
 
+    /**
+     * Detect if [classType] is a leaf class with an immutable constructor-initialized primitive
+     * discriminant tag field (`B`/`S`/`I`) used for dispatch (`PACKED_SWITCH`/`SPARSE_SWITCH`, or
+     * 2-way `IF_EQZ`/`IF_NEZ` on a class with `Object`-typed capture fields — e.g. R8 horizontal
+     * class merging).
+     *
+     * Soundness guarantee: only returns a field written exclusively inside `<init>` of a leaf
+     * class (no app subclasses), so an instance's tag value is immutable for its entire lifetime.
+     */
+    fun getDiscriminantField(classType: String): DiscriminantFieldInfo? {
+        if (classType in discriminantFieldCache) return discriminantFieldCache[classType]
+        if (DexUtils.isFrameworkClass(classType) || classType in typesWithAppSubclasses) {
+            return null.also { discriminantFieldCache[classType] = null }
+        }
+        val cls = classIndex[classType] ?: return null.also { discriminantFieldCache[classType] = null }
+
+        val candidateIntFields = linkedSetOf<String>()
+        var hasObjectField = false
+        for (f in cls.fields) {
+            if ((f.accessFlags and 0x0008) != 0) continue // skip static
+            when (f.type) {
+                "B", "S", "I" -> candidateIntFields.add(f.name)
+                "Ljava/lang/Object;" -> hasObjectField = true
+            }
+        }
+        if (candidateIntFields.isEmpty()) {
+            return null.also { discriminantFieldCache[classType] = null }
+        }
+
+        val writtenInInit = hashSetOf<String>()
+        val readInSwitchDispatch = hashSetOf<String>()
+        val readInZeroBranchDispatch = hashSetOf<String>()
+        val dispatchMethods = mutableListOf<DexBackedMethod>()
+        val initMethods = mutableListOf<DexBackedMethod>()
+
+        for (m in cls.methods) {
+            val impl = m.implementation ?: continue
+            val isInit = m.name == "<init>"
+            var hasSwitch = false
+            var hasZeroBranch = false
+            var touchesCandidateRead = false
+            var touchesCandidateInitWrite = false
+            val readHere = hashSetOf<String>()
+
+            for (ins in impl.instructions) {
+                val op = ins.opcode
+                when {
+                    op == Opcode.PACKED_SWITCH || op == Opcode.SPARSE_SWITCH -> hasSwitch = true
+                    op == Opcode.IF_EQZ || op == Opcode.IF_NEZ -> hasZeroBranch = true
+                    (op == Opcode.IPUT || op == Opcode.IPUT_BYTE || op == Opcode.IPUT_SHORT) &&
+                        ins is ReferenceInstruction -> {
+                        val fRef = ins.reference as? FieldReference ?: continue
+                        if (fRef.definingClass == classType && fRef.name in candidateIntFields) {
+                            if (isInit) {
+                                writtenInInit.add(fRef.name)
+                                touchesCandidateInitWrite = true
+                            } else {
+                                // Mutated outside <init> -> not an immutable discriminant field
+                                candidateIntFields.remove(fRef.name)
+                            }
+                        }
+                    }
+                    (op == Opcode.IGET || op == Opcode.IGET_BYTE || op == Opcode.IGET_SHORT) &&
+                        ins is ReferenceInstruction -> {
+                        val fRef = ins.reference as? FieldReference ?: continue
+                        if (!isInit && fRef.definingClass == classType && fRef.name in candidateIntFields) {
+                            readHere.add(fRef.name)
+                            touchesCandidateRead = true
+                        }
+                    }
+                }
+            }
+            if (isInit && touchesCandidateInitWrite) initMethods.add(m)
+            if (!isInit && touchesCandidateRead && (hasSwitch || (hasZeroBranch && hasObjectField))) {
+                dispatchMethods.add(m)
+                if (hasSwitch) readInSwitchDispatch.addAll(readHere)
+                if (hasZeroBranch && hasObjectField) readInZeroBranchDispatch.addAll(readHere)
+            }
+        }
+
+        val survivingSwitch = candidateIntFields.filter { it in writtenInInit && it in readInSwitchDispatch }
+        val survivingZero = if (survivingSwitch.isEmpty()) {
+            candidateIntFields.filter { it in writtenInInit && it in readInZeroBranchDispatch }
+        } else emptyList()
+        val chosenCandidates = if (survivingSwitch.isNotEmpty()) survivingSwitch else survivingZero
+        if (chosenCandidates.isEmpty()) {
+            return null.also { discriminantFieldCache[classType] = null }
+        }
+
+        for (fName in chosenCandidates) {
+            val isSwitchBased = fName in readInSwitchDispatch
+            val knownTags = linkedSetOf<Int>()
+            for (initM in initMethods) {
+                val impl = initM.implementation ?: continue
+                val instrs = impl.instructions.toList()
+                val cfg = MethodCFG(instrs, impl.tryBlocks)
+                val cfgInts = cfg.computeIntRegisters()
+                for ((idx, ins) in instrs.withIndex()) {
+                    val op = ins.opcode
+                    if ((op == Opcode.IPUT || op == Opcode.IPUT_BYTE || op == Opcode.IPUT_SHORT) &&
+                        ins is TwoRegisterInstruction && ins is ReferenceInstruction
+                    ) {
+                        val fRef = ins.reference as? FieldReference ?: continue
+                        if (fRef.definingClass == classType && fRef.name == fName) {
+                            cfgInts[idx]?.get(ins.registerA)?.let { knownTags.add(it) }
+                        }
+                    }
+                }
+            }
+            // For 2-way IF_EQZ/IF_NEZ-only dispatch on Object-field classes, partition into {0, 1 (non-zero)}
+            val effectiveKnownTags = if (!isSwitchBased && knownTags.size < 2) setOf(0, 1) else knownTags
+
+            var verifiedDispatch = false
+            for (dm in dispatchMethods) {
+                val impl = dm.implementation ?: continue
+                if ((dm.accessFlags and 0x0008) != 0) continue
+                val thisReg = parameterWordToReg(dm, impl)[0] ?: continue
+                val instrs = impl.instructions.toList()
+                val cfg = MethodCFG(instrs, impl.tryBlocks)
+                val cfgInts = cfg.computeIntRegisters()
+                val tags = cfg.computeThisTagAtInstructions(thisReg, classType, fName, cfgInts, effectiveKnownTags)
+                val distinctTags = tags.filterNotNull().toSet()
+                if (distinctTags.size >= 2) {
+                    verifiedDispatch = true
+                    break
+                }
+            }
+            if (verifiedDispatch) {
+                val info = DiscriminantFieldInfo(
+                    definingClass = classType,
+                    fieldName = fName,
+                    fieldKey = canonicalFieldKey(classType, fName),
+                    knownTags = if (isSwitchBased) knownTags else setOf(0, 1)
+                )
+                return info.also { discriminantFieldCache[classType] = it }
+            }
+        }
+
+        return null.also { discriminantFieldCache[classType] = null }
+    }
+
+    /**
+     * Normalize a raw discriminant tag constant for [info]:
+     * - For switch-based discriminants, keeps the exact integer tag.
+     * - For 2-way zero/non-zero (`{0, 1}`) discriminants, maps `0 -> 0` and any non-zero `t -> 1`.
+     */
+    fun normalizeDiscriminantTag(info: DiscriminantFieldInfo, rawTag: Int): Int =
+        if (info.knownTags == setOf(0, 1)) {
+            if (rawTag == 0) 0 else 1
+        } else {
+            rawTag
+        }
+
+    /**
+     * Summarize how constructor [ref] initializes its class's immutable discriminant tag field
+     * (either via a compile-time constant inside `<init>` or via a constructor parameter word).
+     */
+    fun summarizeDiscriminantInit(ref: MethodReference): DiscriminantInitInfo? {
+        if (ref.name != "<init>") return null
+        val key = methodRefKey(ref)
+        if (key in discriminantInitCache) return discriminantInitCache[key]
+
+        val fieldInfo = getDiscriminantField(ref.definingClass)
+            ?: return null.also { discriminantInitCache[key] = null }
+        val method = resolveMethod(ref.definingClass, ref.name, ref.parameterTypes)
+            ?: return null.also { discriminantInitCache[key] = null }
+        val impl = method.implementation
+            ?: return null.also { discriminantInitCache[key] = null }
+        val instrs = impl.instructions.toList()
+        if (instrs.isEmpty()) return null.also { discriminantInitCache[key] = null }
+
+        val cfg = MethodCFG(instrs, impl.tryBlocks)
+        val cfgInts = cfg.computeIntRegisters()
+        val wordToReg = parameterWordToReg(method, impl)
+        val regToWord = HashMap<Int, Int>()
+        for ((w, r) in wordToReg) if (w > 0) regToWord[r] = w
+
+        for ((idx, ins) in instrs.withIndex()) {
+            val op = ins.opcode
+            if ((op == Opcode.IPUT || op == Opcode.IPUT_BYTE || op == Opcode.IPUT_SHORT) &&
+                ins is TwoRegisterInstruction && ins is ReferenceInstruction
+            ) {
+                val fRef = ins.reference as? FieldReference ?: continue
+                if (fRef.definingClass == fieldInfo.definingClass && fRef.name == fieldInfo.fieldName) {
+                    val constVal = cfgInts[idx]?.get(ins.registerA)
+                    if (constVal != null) {
+                        return DiscriminantInitInfo(fieldInfo, constTag = constVal, paramWord = null)
+                            .also { discriminantInitCache[key] = it }
+                    }
+                    // Trace back through moves to parameter word
+                    var paramW = regToWord[ins.registerA]
+                    if (paramW == null) {
+                        val defs = cfg.findReachingDefs(idx, ins.registerA)
+                        if (defs.size == 1) {
+                            val d = instrs[defs.first()]
+                            if (DexUtils.isMoveInt(d.opcode) && d is TwoRegisterInstruction) {
+                                paramW = regToWord[d.registerB]
+                            }
+                        }
+                    }
+                    if (paramW != null) {
+                        return DiscriminantInitInfo(fieldInfo, constTag = null, paramWord = paramW)
+                            .also { discriminantInitCache[key] = it }
+                    }
+                }
+            }
+        }
+        return null.also { discriminantInitCache[key] = null }
+    }
+
     fun resolveFieldReadsAt(
         instructions: List<Instruction>,
         cfg: MethodCFG,
         useIdx: Int,
-        reg: Int
+        reg: Int,
+        thisAliases: Array<Set<Int>?>? = null,
+        thisTagAtInstr: Array<Int?>? = null
     ): Set<String> {
         val result = linkedSetOf<String>()
-        for (defIdx in cfg.findReachingDefs(useIdx, reg)) {
-            val def = instructions[defIdx]
-            when {
-                (isIgetOpcode(def.opcode) || isSgetOpcode(def.opcode)) && def is ReferenceInstruction -> {
-                    val fRef = def.reference as? FieldReference ?: continue
-                    if (!DexUtils.isFrameworkClass(fRef.definingClass)) {
-                        result.add("${fRef.definingClass}->${fRef.name}")
+        val visited = HashSet<Long>()
+        val queue = ArrayDeque<Pair<Int, Int>>()
+        var sbObjIds: Array<Map<Int, Set<Int>>?>? = null
+        val visitedSbObjects = HashSet<Pair<Int, Int>>() // (callIdx, objId)
+
+        fun enqueue(idx: Int, r: Int) {
+            if (idx !in instructions.indices || r < 0) return
+            val key = (idx.toLong() shl 32) or (r.toLong() and 0xFFFFFFFFL)
+            if (visited.add(key)) queue.add(idx to r)
+        }
+
+        fun getSbObjIds(): Array<Map<Int, Set<Int>>?> {
+            sbObjIds?.let { return it }
+            val computed = cfg.computeObjectIds(allocateUnknownCallResults = true) { _, prev, prevRef, pre ->
+                if ((prevRef.definingClass == "Ljava/lang/StringBuilder;" ||
+                        prevRef.definingClass == "Ljava/lang/StringBuffer;") &&
+                    prevRef.returnType == prevRef.definingClass
+                ) {
+                    DexUtils.getArgReg(prev, 0)?.let { pre[it] }
+                } else null
+            }
+            sbObjIds = computed
+            return computed
+        }
+
+        fun collectSbMutationsBefore(callIdx: Int, targetIds: Set<Int>) {
+            val newIds = targetIds.filter { visitedSbObjects.add(callIdx to it) }
+            if (newIds.isEmpty()) return
+            val newIdSet = newIds.toSet()
+            val idsAt = getSbObjIds()
+            // Exact backward reachability over CFG predecessors from callIdx so post-toString appends never leak backward
+            val canReachCall = BooleanArray(instructions.size)
+            val bq = ArrayDeque<Int>()
+            canReachCall[callIdx] = true
+            bq.add(callIdx)
+            while (bq.isNotEmpty()) {
+                val u = bq.removeFirst()
+                for (p in cfg.predecessors[u]) {
+                    if (p in canReachCall.indices && !canReachCall[p]) {
+                        canReachCall[p] = true
+                        bq.add(p)
                     }
                 }
-                (def.opcode == Opcode.MOVE_RESULT_OBJECT || def.opcode == Opcode.MOVE_RESULT || def.opcode == Opcode.MOVE_RESULT_WIDE) &&
-                    defIdx > 0 -> {
-                    val prev = instructions[defIdx - 1]
-                    val mRef = (prev as? ReferenceInstruction)?.reference as? MethodReference ?: continue
-                    if (!DexUtils.isFrameworkClass(mRef.definingClass) && mRef.returnType != "V") {
-                        result.addAll(summarizeFieldGetter(mRef))
+            }
+            for (j in instructions.indices) {
+                if (j == callIdx || !canReachCall[j]) continue
+                val ins = instructions[j]
+                if (ins !is ReferenceInstruction) continue
+                val mRef = ins.reference as? MethodReference ?: continue
+                if (mRef.definingClass != "Ljava/lang/StringBuilder;" &&
+                    mRef.definingClass != "Ljava/lang/StringBuffer;"
+                ) continue
+                val mn = mRef.name
+                if (mn != "<init>" && mn != "append" && mn != "insert") continue
+                val recvReg = DexUtils.getArgReg(ins, 0) ?: continue
+                val recvIds = idsAt[j]?.get(recvReg) ?: continue
+                if (recvIds.none { it in newIdSet }) continue
+                val argCount = DexUtils.getArgCount(ins)
+                for (pos in 1 until argCount) {
+                    DexUtils.getArgReg(ins, pos)?.let { enqueue(j, it) }
+                }
+            }
+        }
+
+        enqueue(useIdx, reg)
+        while (queue.isNotEmpty()) {
+            val (curIdx, curReg) = queue.removeFirst()
+            for (defIdx in cfg.findReachingDefs(curIdx, curReg)) {
+                val def = instructions[defIdx]
+                when {
+                    (isIgetOpcode(def.opcode) || isSgetOpcode(def.opcode)) && def is ReferenceInstruction -> {
+                        val fRef = def.reference as? FieldReference ?: continue
+                        if (!DexUtils.isFrameworkClass(fRef.definingClass)) {
+                            var fKey = canonicalFieldKey(fRef.definingClass, fRef.name)
+                            if (isIgetOpcode(def.opcode) && def is TwoRegisterInstruction &&
+                                thisTagAtInstr != null && thisAliases?.get(defIdx)?.contains(def.registerB) == true
+                            ) {
+                                val tag = thisTagAtInstr[defIdx]
+                                if (tag != null && getDiscriminantField(fRef.definingClass) != null) {
+                                    fKey = "$fKey#$tag"
+                                }
+                            }
+                            result.add(fKey)
+                        }
+                    }
+                    (DexUtils.isMoveObject(def.opcode) || DexUtils.isMoveInt(def.opcode) || isMoveWide(def.opcode)) &&
+                        def is TwoRegisterInstruction -> {
+                        enqueue(defIdx, def.registerB)
+                    }
+                    (def.opcode == Opcode.MOVE_RESULT_OBJECT || def.opcode == Opcode.MOVE_RESULT || def.opcode == Opcode.MOVE_RESULT_WIDE) &&
+                        defIdx > 0 -> {
+                        val callIdx = defIdx - 1
+                        val prev = instructions[callIdx]
+                        val mRef = (prev as? ReferenceInstruction)?.reference as? MethodReference ?: continue
+                        val dc = mRef.definingClass
+                        val mn = mRef.name
+                        when {
+                            !DexUtils.isFrameworkClass(dc) && mRef.returnType != "V" -> {
+                                result.addAll(summarizeFieldGetter(mRef))
+                                for (pw in summarizeParamToReturn(mRef)) {
+                                    DexUtils.getArgReg(prev, pw)?.let { enqueue(callIdx, it) }
+                                }
+                            }
+                            (dc == "Ljava/lang/StringBuilder;" || dc == "Ljava/lang/StringBuffer;") &&
+                                (mn == "toString" || mn == "append" || mn == "insert" ||
+                                    mn == "substring" || mn == "subSequence" || mn == "reverse") -> {
+                                val sbReg = DexUtils.getArgReg(prev, 0)
+                                if (sbReg != null) {
+                                    val ids = getSbObjIds()[callIdx]?.get(sbReg)
+                                    if (!ids.isNullOrEmpty()) {
+                                        collectSbMutationsBefore(callIdx, ids)
+                                    }
+                                    if (mn == "append" || mn == "insert") {
+                                        val argCount = DexUtils.getArgCount(prev)
+                                        for (pos in 1 until argCount) {
+                                            DexUtils.getArgReg(prev, pos)?.let { enqueue(callIdx, it) }
+                                        }
+                                    }
+                                }
+                            }
+                            (dc == "Ljava/lang/String;" && mn in STRING_PROPAGATING_METHODS) ||
+                                (dc in BOXED_NUMBER_CLASSES &&
+                                    (mn == "toString" || mn == "valueOf" || mn.endsWith("Value"))) ||
+                                ((dc == "Ljava/lang/CharSequence;" || dc == "Landroid/text/Editable;" ||
+                                    dc == "Landroid/text/SpannableStringBuilder;" || dc == "Ljava/lang/Object;") &&
+                                    (mn == "toString" || mn == "subSequence")) -> {
+                                val argCount = DexUtils.getArgCount(prev)
+                                for (pos in 0 until argCount) {
+                                    DexUtils.getArgReg(prev, pos)?.let { enqueue(callIdx, it) }
+                                }
+                            }
+                        }
                     }
                 }
             }
         }
         return result
+    }
+
+    /**
+     * Compute feasible CFG with interval abstract interpretation, constant-branch/switch pruning,
+     * proven-in-bounds array checks, and interprocedural exception-type filtering.
+     */
+    fun computeFeasibleFlow(
+        instructions: List<Instruction>,
+        cfg: MethodCFG,
+        depth: Int = 0,
+        thisReg: Int = -1,
+        thisTagFieldOverride: Pair<String, Int>? = null
+    ): MethodCFG.FeasibleFlowResult {
+        return cfg.computeFeasibleFlow(
+            resolveStaticInt = ::resolveStaticIntField,
+            resolveIntCall = { _, _, ref, _ ->
+                if (!DexUtils.isFrameworkClass(ref.definingClass) && ref.returnType == "I" && depth < MAX_CALL_DEPTH) {
+                    summarizeConstantIntReturn(ref, depth + 1)
+                } else null
+            },
+            resolveAppCalleeThrows = { ref ->
+                if (!DexUtils.isFrameworkClass(ref.definingClass) && depth < MAX_CALL_DEPTH) {
+                    summarizeThrownExceptionTypes(ref, depth + 1)
+                } else null
+            },
+            resolveThrownType = { throwIdx, reg ->
+                resolveLocalNewInstanceTypeAt(instructions, cfg, throwIdx, reg)
+            },
+            isSubtype = ::isSubclassOf,
+            thisReg = thisReg,
+            resolveThisFieldInt = thisTagFieldOverride?.let { (tagFieldKey, tagVal) ->
+                { fRef ->
+                    if (!DexUtils.isFrameworkClass(fRef.definingClass) &&
+                        canonicalFieldKey(fRef.definingClass, fRef.name) == tagFieldKey
+                    ) tagVal else null
+                }
+            }
+        )
+    }
+
+    private fun resolveLocalNewInstanceTypeAt(
+        instructions: List<Instruction>,
+        cfg: MethodCFG,
+        useIdx: Int,
+        reg: Int
+    ): String? {
+        val defs = cfg.findReachingDefs(useIdx, reg)
+        if (defs.isEmpty()) return null
+        var singleType: String? = null
+        for (defIdx in defs) {
+            val def = instructions[defIdx]
+            if (def.opcode == Opcode.NEW_INSTANCE && def is ReferenceInstruction) {
+                val t = (def.reference as? TypeReference)?.type ?: return null
+                if (singleType == null) singleType = t else if (singleType != t) return null
+            } else {
+                return null
+            }
+        }
+        return singleType
+    }
+
+    /**
+     * Interprocedural interval summary for an `int`-returning app helper (e.g. `foo() -> [42, 42]`,
+     * `calculateIndex() -> [4, 4]`), returning the join across all reachable `RETURN` sites or null
+     * if any reachable return is unbounded.
+     */
+    fun summarizeConstantIntReturn(ref: MethodReference, depth: Int = 0): IntInterval? {
+        if (depth > MAX_CALL_DEPTH || ref.returnType != "I") return null
+        val key = methodRefKey(ref)
+        if (key in constIntReturnCache) return constIntReturnCache[key]
+        if (!constIntReturnInProgress.add(key)) return null
+
+        try {
+            val method = resolveMethod(ref.definingClass, ref.name, ref.parameterTypes)
+                ?: return null.also { constIntReturnCache[key] = null }
+            val impl = method.implementation ?: return null.also { constIntReturnCache[key] = null }
+            val instrs = impl.instructions.toList()
+            if (instrs.isEmpty()) return null.also { constIntReturnCache[key] = null }
+
+            val cfg = MethodCFG(instrs, impl.tryBlocks)
+            val flow = computeFeasibleFlow(instrs, cfg, depth)
+            var acc: IntInterval? = null
+            for ((i, ins) in instrs.withIndex()) {
+                if (!flow.reachable[i]) continue
+                if (ins.opcode == Opcode.RETURN && ins is OneRegisterInstruction) {
+                    val v = flow.intervals[i]?.get(ins.registerA) ?: return null.also { constIntReturnCache[key] = null }
+                    acc = if (acc == null) v else acc.join(v)
+                }
+            }
+            return acc.also { constIntReturnCache[key] = it }
+        } finally {
+            constIntReturnInProgress.remove(key)
+        }
+    }
+
+    /**
+     * Interprocedural summary of exception types that app method [ref] can throw uncaught to its caller.
+     * Distinguishes concrete JVM traps (`ArrayIndexOutOfBoundsException`, `ArithmeticException`,
+     * `NegativeArraySizeException`, `NullPointerException`, `ClassCastException`, explicit `THROW` types)
+     * from generic framework calls (`"<FRAMEWORK_CALL>"`).
+     */
+    fun summarizeThrownExceptionTypes(ref: MethodReference, depth: Int = 0): Set<String> {
+        if (depth > MAX_CALL_DEPTH) return setOf("*")
+        val key = methodRefKey(ref)
+        thrownExceptionsCache[key]?.let { return it }
+        if (!thrownExceptionsInProgress.add(key)) return emptySet()
+
+        try {
+            val method = resolveMethod(ref.definingClass, ref.name, ref.parameterTypes)
+                ?: return setOf("<FRAMEWORK_CALL>").also { thrownExceptionsCache[key] = it }
+            val impl = method.implementation
+                ?: return setOf("<FRAMEWORK_CALL>").also { thrownExceptionsCache[key] = it }
+            val instrs = impl.instructions.toList()
+            if (instrs.isEmpty()) return emptySet<String>().also { thrownExceptionsCache[key] = it }
+
+            val cfg = MethodCFG(instrs, impl.tryBlocks)
+            // Compute local intervals without recursive throws to avoid mutual recursion cycles
+            val flow = cfg.computeFeasibleFlow(
+                resolveStaticInt = ::resolveStaticIntField,
+                resolveIntCall = { _, _, r, _ ->
+                    if (!DexUtils.isFrameworkClass(r.definingClass) && r.returnType == "I" && depth < MAX_CALL_DEPTH) {
+                        summarizeConstantIntReturn(r, depth + 1)
+                    } else null
+                },
+                resolveThrownType = { tIdx, reg -> resolveLocalNewInstanceTypeAt(instrs, cfg, tIdx, reg) },
+                isSubtype = ::isSubclassOf
+            )
+
+            // Collect array lengths for bounds checks inside this callee
+            val arrLenByReg = HashMap<Int, IntInterval>()
+            val thrown = LinkedHashSet<String>()
+            for ((i, ins) in instrs.withIndex()) {
+                if (!flow.reachable[i]) continue
+                val op = ins.opcode
+                if (op == Opcode.NEW_ARRAY && ins is TwoRegisterInstruction) {
+                    val len = flow.intervals[i]?.get(ins.registerB)
+                    if (len != null && len.min >= 0) arrLenByReg[ins.registerA] = len
+                } else if (DexUtils.writesNewValue(op) && ins is OneRegisterInstruction) {
+                    arrLenByReg.remove(ins.registerA)
+                }
+
+                val candidates = mutableListOf<String>()
+                when {
+                    op == Opcode.THROW && ins is OneRegisterInstruction -> {
+                        candidates.add(resolveLocalNewInstanceTypeAt(instrs, cfg, i, ins.registerA) ?: "Ljava/lang/Throwable;")
+                    }
+                    isAgetOpcode(op) || isAputOpcode(op) -> {
+                        if (ins is ThreeRegisterInstruction) {
+                            val idxInt = flow.intervals[i]?.get(ins.registerC)
+                            val arrLen = arrLenByReg[ins.registerB]
+                            val provenInBounds = arrLen != null && idxInt != null &&
+                                idxInt.min >= 0 && idxInt.max < arrLen.min
+                            if (!provenInBounds) {
+                                candidates.add("Ljava/lang/ArrayIndexOutOfBoundsException;")
+                                if (arrLen == null) candidates.add("Ljava/lang/NullPointerException;")
+                            }
+                            if (op == Opcode.APUT_OBJECT) candidates.add("Ljava/lang/ArrayStoreException;")
+                        } else {
+                            candidates.add("Ljava/lang/ArrayIndexOutOfBoundsException;")
+                        }
+                    }
+                    op == Opcode.NEW_ARRAY && ins is TwoRegisterInstruction -> {
+                        val sz = flow.intervals[i]?.get(ins.registerB)
+                        if (sz == null || sz.min < 0) candidates.add("Ljava/lang/NegativeArraySizeException;")
+                    }
+                    op == Opcode.DIV_INT || op == Opcode.REM_INT || op == Opcode.DIV_INT_2ADDR || op == Opcode.REM_INT_2ADDR ||
+                        op == Opcode.DIV_INT_LIT16 || op == Opcode.REM_INT_LIT16 || op == Opcode.DIV_INT_LIT8 || op == Opcode.REM_INT_LIT8 ||
+                        op == Opcode.DIV_LONG || op == Opcode.REM_LONG || op == Opcode.DIV_LONG_2ADDR || op == Opcode.REM_LONG_2ADDR -> {
+                        candidates.add("Ljava/lang/ArithmeticException;")
+                    }
+                    op == Opcode.CHECK_CAST -> candidates.add("Ljava/lang/ClassCastException;")
+                    isIgetOpcode(op) || isIputOpcode(op) || op == Opcode.ARRAY_LENGTH -> {
+                        candidates.add("Ljava/lang/NullPointerException;")
+                    }
+                    ins is ReferenceInstruction && ins.reference is MethodReference -> {
+                        val mRef = ins.reference as MethodReference
+                        if (!DexUtils.isFrameworkClass(mRef.definingClass)) {
+                            if (depth < MAX_CALL_DEPTH) candidates.addAll(summarizeThrownExceptionTypes(mRef, depth + 1))
+                            else candidates.add("*")
+                        } else {
+                            if ((mRef.definingClass == "Ljava/lang/System;" && mRef.name == "arraycopy") ||
+                                mRef.definingClass == "Ljava/lang/reflect/Array;" ||
+                                mRef.definingClass == "Ljava/util/Arrays;"
+                            ) {
+                                candidates.add("Ljava/lang/ArrayIndexOutOfBoundsException;")
+                            }
+                            candidates.add("<FRAMEWORK_CALL>")
+                        }
+                    }
+                }
+
+                // Filter out any candidate exception caught by an enclosing handler in this method
+                val handlers = cfg.handlersAtInstruction[i]
+                for (c in candidates) {
+                    val caughtLocally = handlers.any { h ->
+                        h.exceptionType == null ||
+                            (c != "*" && MethodCFG.exceptionMatchesHandler(c, h.exceptionType, ::isSubclassOf))
+                    }
+                    if (!caughtLocally) thrown.add(c)
+                }
+            }
+            return thrown.also { thrownExceptionsCache[key] = it }
+        } finally {
+            thrownExceptionsInProgress.remove(key)
+        }
+    }
+
+    // ==================== Whole-APK Reachability & Dead-Code Analysis ====================
+
+    private data class WholeApkReachability(
+        val deadPrivateMethods: Set<String>,
+        val deadListenerClasses: Set<String>,
+        val singleShotInstanceMethods: Set<String>
+    )
+
+    private val wholeApkReachability: WholeApkReachability by lazy(LazyThreadSafetyMode.NONE) {
+        computeWholeApkReachability()
+    }
+
+    /** True when a non-synthetic, non-annotated `private` method has zero callers and no reflective references. */
+    fun isDeadPrivateMethod(classType: String, method: DexBackedMethod): Boolean =
+        "$classType->${MethodContext.keyFor(method)}" in wholeApkReachability.deadPrivateMethods
+
+    /**
+     * True when a UI listener class is only allocated once, never escapes, and its listener registration
+     * on that View is unconditionally overwritten (e.g. `setOnClickListener(null)`) before the method returns.
+     */
+    fun isDeadListenerClass(classType: String): Boolean =
+        classType in wholeApkReachability.deadListenerClasses
+
+    /**
+     * True when [method] executes at most once per instance (either `Activity.onCreate` or a `private`
+     * helper whose sole call site across the entire APK is a non-loop instruction inside `Activity.onCreate`).
+     */
+    fun isSingleShotInstanceMethod(classType: String, method: DexBackedMethod): Boolean =
+        "$classType->${MethodContext.keyFor(method)}" in wholeApkReachability.singleShotInstanceMethods
+
+    private fun computeWholeApkReachability(): WholeApkReachability {
+        val calledMethodKeys = HashSet<String>()
+        val callSitesByPrivateTarget = HashMap<String, MutableList<Triple<String, DexBackedMethod, Int>>>()
+        val allStringLiterals = HashSet<String>()
+        var hasDeclaredMethodReflection = false
+
+        // Track NEW_INSTANCE sites per class for dead-listener verification
+        val allocSitesByClass = HashMap<String, MutableList<Triple<String, DexBackedMethod, Int>>>()
+
+        for ((clsType, clsDef) in classIndex) {
+            if (DexUtils.isFrameworkClass(clsType)) continue
+            for (m in clsDef.methods) {
+                val impl = m.implementation ?: continue
+                var idx = 0
+                for (ins in impl.instructions) {
+                    val op = ins.opcode
+                    if ((op == Opcode.CONST_STRING || op == Opcode.CONST_STRING_JUMBO) && ins is ReferenceInstruction) {
+                        (ins.reference as? com.android.tools.smali.dexlib2.iface.reference.StringReference)
+                            ?.string?.let { allStringLiterals.add(it) }
+                    } else if (op == Opcode.NEW_INSTANCE && ins is ReferenceInstruction) {
+                        val t = (ins.reference as? TypeReference)?.type
+                        if (t != null && !DexUtils.isFrameworkClass(t)) {
+                            allocSitesByClass.getOrPut(t) { mutableListOf() }.add(Triple(clsType, m, idx))
+                        }
+                    } else if (ins is ReferenceInstruction && ins.reference is MethodReference) {
+                        val ref = ins.reference as MethodReference
+                        val mKey = methodRefKey(ref)
+                        calledMethodKeys.add(mKey)
+                        if (ref.definingClass == "Ljava/lang/Class;" &&
+                            (ref.name == "getDeclaredMethod" || ref.name == "getDeclaredMethods")
+                        ) {
+                            hasDeclaredMethodReflection = true
+                        }
+                        if (!DexUtils.isFrameworkClass(ref.definingClass)) {
+                            callSitesByPrivateTarget.getOrPut(mKey) { mutableListOf() }
+                                .add(Triple(clsType, m, idx))
+                        }
+                    }
+                    idx++
+                }
+            }
+        }
+
+        // 1. Dead private methods & single-shot instance methods (Activity.onCreate + sole non-loop private helpers)
+        val deadPrivates = HashSet<String>()
+        val singleShots = HashSet<String>()
+        for ((clsType, clsDef) in classIndex) {
+            if (DexUtils.isFrameworkClass(clsType)) continue
+            val isActivity = isSubclassOf(clsType, "Landroid/app/Activity;")
+            for (m in clsDef.methods) {
+                if (m.implementation == null) continue
+                val fullKey = "$clsType->${MethodContext.keyFor(m)}"
+                if (isActivity && m.name == "onCreate" &&
+                    m.parameterTypes.map { it.toString() } == listOf("Landroid/os/Bundle;")
+                ) {
+                    singleShots.add(fullKey)
+                }
+
+                val flags = m.accessFlags
+                val isPrivate = (flags and 0x0002) != 0
+                val isStatic = (flags and 0x0008) != 0
+                val isSyntheticOrBridge = (flags and 0x1040) != 0
+                if (!isPrivate || isSyntheticOrBridge || m.name == "<init>" || m.name == "<clinit>") continue
+                if (m.name in SERIALIZATION_PRIVATE_CALLBACKS) continue
+                if (m.annotations.isNotEmpty()) continue
+
+                if (!hasDeclaredMethodReflection && fullKey !in calledMethodKeys && m.name !in allStringLiterals) {
+                    deadPrivates.add(fullKey)
+                    continue
+                }
+
+                // Single-shot private instance helper called exactly once from Activity.onCreate (not in a loop)
+                if (!isStatic && isActivity) {
+                    val sites = callSitesByPrivateTarget[fullKey]
+                    if (sites != null && sites.size == 1) {
+                        val (callerCls, callerMethod, callIdx) = sites[0]
+                        if (callerCls == clsType && callerMethod.name == "onCreate" &&
+                            !isInstructionInLoop(callerMethod, callIdx)
+                        ) {
+                            singleShots.add(fullKey)
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Unconditionally overwritten UI listener classes (e.g. setOnClickListener(new ...); setOnClickListener(null);)
+        val deadListeners = HashSet<String>()
+        for ((clsType, clsDef) in classIndex) {
+            if (DexUtils.isFrameworkClass(clsType)) continue
+            val isUiListener = clsDef.interfaces.any { it in UI_LISTENER_INTERFACES }
+            if (!isUiListener) continue
+            val sites = allocSitesByClass[clsType] ?: continue
+            if (sites.size != 1) continue
+            val (_, ownerMethod, allocIdx) = sites[0]
+            if (isListenerUnconditionallyOverwritten(ownerMethod, allocIdx, clsType)) {
+                deadListeners.add(clsType)
+            }
+        }
+
+        return WholeApkReachability(deadPrivates, deadListeners, singleShots)
+    }
+
+    /** Returns true if instruction [fromIdx] can reach [toIdx] along CFG successors in [methodKey] of [classType]. */
+    fun canInstrReach(classType: String, methodKey: String, fromIdx: Int, toIdx: Int): Boolean {
+        if (fromIdx == toIdx) return true
+        val cls = classIndex[classType] ?: return true
+        val method = cls.methods.firstOrNull { MethodContext.keyFor(it) == methodKey } ?: return true
+        val impl = method.implementation ?: return true
+        val instrs = impl.instructions.toList()
+        if (fromIdx !in instrs.indices || toIdx !in instrs.indices) return true
+        val cfg = MethodCFG(instrs, impl.tryBlocks)
+        val visited = BooleanArray(instrs.size)
+        val q = ArrayDeque<Int>()
+        visited[fromIdx] = true
+        q.add(fromIdx)
+        while (q.isNotEmpty()) {
+            val cur = q.removeFirst()
+            for (s in cfg.successors[cur]) {
+                if (s == toIdx) return true
+                if (s in instrs.indices && !visited[s]) {
+                    visited[s] = true
+                    q.add(s)
+                }
+            }
+        }
+        return false
+    }
+
+    private fun isInstructionInLoop(method: DexBackedMethod, targetIdx: Int): Boolean {
+        val impl = method.implementation ?: return true
+        val instrs = impl.instructions.toList()
+        if (targetIdx !in instrs.indices) return true
+        val cfg = MethodCFG(instrs, impl.tryBlocks)
+        val visited = BooleanArray(instrs.size)
+        val q = ArrayDeque<Int>()
+        for (s in cfg.normalSuccessors[targetIdx]) {
+            if (s == targetIdx) return true
+            if (s in instrs.indices && !visited[s]) {
+                visited[s] = true
+                q.add(s)
+            }
+        }
+        while (q.isNotEmpty()) {
+            val cur = q.removeFirst()
+            for (s in cfg.normalSuccessors[cur]) {
+                if (s == targetIdx) return true
+                if (s in instrs.indices && !visited[s]) {
+                    visited[s] = true
+                    q.add(s)
+                }
+            }
+        }
+        return false
+    }
+
+    private fun isListenerUnconditionallyOverwritten(
+        ownerMethod: DexBackedMethod,
+        allocIdx: Int,
+        listenerClass: String
+    ): Boolean {
+        val impl = ownerMethod.implementation ?: return false
+        val instrs = impl.instructions.toList()
+        if (allocIdx !in instrs.indices) return false
+        val cfg = MethodCFG(instrs, impl.tryBlocks)
+        val flow = computeFeasibleFlow(instrs, cfg)
+        if (!flow.reachable[allocIdx]) return true
+        val regObjs = cfg.computeObjectIds(allocateUnknownCallResults = true)
+
+        var regSiteIdx = -1
+        var regSetterName: String? = null
+        var regViewObjId: Int? = null
+
+        for ((i, ins) in instrs.withIndex()) {
+            if (!flow.reachable[i]) continue
+            val pre = regObjs[i] ?: continue
+            val op = ins.opcode
+            when {
+                (isIputOpcode(op) || isSputOpcode(op)) && ins is OneRegisterInstruction -> {
+                    if (pre[ins.registerA]?.contains(allocIdx) == true) return false // Escapes to field
+                }
+                isAputOpcode(op) && ins is ThreeRegisterInstruction -> {
+                    if (pre[ins.registerA]?.contains(allocIdx) == true) return false // Escapes to array
+                }
+                op == Opcode.RETURN_OBJECT && ins is OneRegisterInstruction -> {
+                    if (pre[ins.registerA]?.contains(allocIdx) == true) return false // Escapes via return
+                }
+                ins is ReferenceInstruction && ins.reference is MethodReference -> {
+                    val ref = ins.reference as MethodReference
+                    val argCount = DexUtils.getArgCount(ins)
+                    var passedAtPos = -1
+                    for (pos in 0 until argCount) {
+                        if (DexUtils.getArgReg(ins, pos)?.let { pre[it]?.contains(allocIdx) } == true) {
+                            passedAtPos = pos
+                            break
+                        }
+                    }
+                    if (passedAtPos < 0) continue
+                    // Allow only the listener's own <init> and a single View.setOn*Listener(listener) call
+                    if (ref.name == "<init>" && ref.definingClass == listenerClass && passedAtPos == 0) continue
+                    if (ref.name in UI_LISTENER_SETTER_METHODS && passedAtPos == 1 && regSiteIdx == -1) {
+                        val viewIds = DexUtils.getArgReg(ins, 0)?.let { pre[it] } ?: return false
+                        if (viewIds.size != 1) return false
+                        regSiteIdx = i
+                        regSetterName = ref.name
+                        regViewObjId = viewIds.first()
+                    } else {
+                        return false // Escapes to another call or registered multiple times
+                    }
+                }
+            }
+        }
+        if (regSiteIdx < 0 || regSetterName == null || regViewObjId == null) return false
+
+        // Forward reachability from regSiteIdx along feasible normal edges, stopping at any call
+        // that overwrites the SAME listener slot on the SAME view object with a non-matching value.
+        val visited = BooleanArray(instrs.size)
+        val q = ArrayDeque<Int>()
+        for (s in flow.feasibleNormalSuccessors[regSiteIdx]) {
+            if (s in instrs.indices && !visited[s]) {
+                visited[s] = true
+                q.add(s)
+            }
+        }
+        while (q.isNotEmpty()) {
+            val cur = q.removeFirst()
+            val ins = instrs[cur]
+            val op = ins.opcode
+            if (op == Opcode.RETURN_VOID || isReturnValueOpcode(op)) {
+                return false // Reached method exit with listener still registered!
+            }
+            if (ins is ReferenceInstruction && ins.reference is MethodReference) {
+                val ref = ins.reference as MethodReference
+                if (ref.name == regSetterName) {
+                    val viewIds = DexUtils.getArgReg(ins, 0)?.let { regObjs[cur]?.get(it) }
+                    val argIds = DexUtils.getArgReg(ins, 1)?.let { regObjs[cur]?.get(it) }
+                    if (viewIds != null && viewIds.size == 1 && viewIds.first() == regViewObjId &&
+                        (argIds == null || allocIdx !in argIds)
+                    ) {
+                        // Unconditionally overwritten on this path! Do not continue past this kill.
+                        continue
+                    }
+                }
+            }
+            for (s in flow.feasibleNormalSuccessors[cur]) {
+                if (s in instrs.indices && !visited[s]) {
+                    visited[s] = true
+                    q.add(s)
+                }
+            }
+        }
+        return true
     }
 
     fun resolveMethod(
@@ -2658,19 +4135,83 @@ class InterproceduralTaintEngine(
         val classObjTypes: Array<Map<Int, String>?>
     )
 
+    /**
+     * Resolve the set of concrete runtime smali types stored into app field [fRef] by methods of
+     * its defining class (e.g., `LooperThread.<clinit>` storing `new LooperThread$1()` into static
+     * field `LooperThread.handler: Handler`).
+     *
+     * Fast-exits unless the field's declared type actually has at least one app subclass/implementor
+     * in [typesWithAppSubclasses], and caches results per canonical field key.
+     */
+    fun resolveFieldConcreteTypes(fRef: FieldReference): Set<String> {
+        if (DexUtils.isFrameworkClass(fRef.definingClass)) return emptySet()
+        val declaredType = fRef.type
+        if (!declaredType.startsWith("L") || declaredType !in typesWithAppSubclasses) return emptySet()
+        val fKey = canonicalFieldKey(fRef.definingClass, fRef.name)
+        fieldConcreteTypesCache[fKey]?.let { return it }
+        if (!fieldConcreteTypesInProgress.add(fKey)) return emptySet()
+
+        try {
+            val definingCls = classIndex[fRef.definingClass]
+                ?: return emptySet<String>().also { fieldConcreteTypesCache[fKey] = it }
+            val result = linkedSetOf<String>()
+            for (m in definingCls.methods) {
+                val mImpl = m.implementation ?: continue
+                val mInstrs = mImpl.instructions.toList()
+                if (mInstrs.isEmpty()) continue
+                var writesField = false
+                for (ins in mInstrs) {
+                    val op = ins.opcode
+                    if ((op == Opcode.SPUT_OBJECT || op == Opcode.IPUT_OBJECT) && ins is ReferenceInstruction) {
+                        val wf = ins.reference as? FieldReference ?: continue
+                        if (canonicalFieldKey(wf.definingClass, wf.name) == fKey) {
+                            writesField = true
+                            break
+                        }
+                    }
+                }
+                if (!writesField) continue
+
+                val mCfg = MethodCFG(mInstrs, mImpl.tryBlocks)
+                val mCfgStrings = mCfg.computeStringRegisters()
+                val initInst = if ((m.accessFlags and 0x0008) == 0) {
+                    parameterWordToReg(m, mImpl)[0]?.let { mapOf(it to definingCls.type) } ?: emptyMap()
+                } else emptyMap()
+                val cTypes = computeConcreteReceiverTypes(mInstrs, mCfg, mCfgStrings, initialInstanceTypes = initInst)
+                for ((i, ins) in mInstrs.withIndex()) {
+                    val op = ins.opcode
+                    if ((op == Opcode.SPUT_OBJECT || op == Opcode.IPUT_OBJECT) &&
+                        ins is OneRegisterInstruction && ins is ReferenceInstruction
+                    ) {
+                        val wf = ins.reference as? FieldReference ?: continue
+                        if (canonicalFieldKey(wf.definingClass, wf.name) == fKey) {
+                            cTypes.instanceTypes[i]?.get(ins.registerA)?.let { result.add(it) }
+                        }
+                    }
+                }
+            }
+            return result.also { fieldConcreteTypesCache[fKey] = it }
+        } finally {
+            fieldConcreteTypesInProgress.remove(fKey)
+        }
+    }
+
     fun computeConcreteReceiverTypes(
         instructions: List<Instruction>,
         cfg: MethodCFG,
-        cfgStrings: Array<Map<Int, String>?>
+        cfgStrings: Array<Map<Int, String>?>,
+        feasibleFlow: MethodCFG.FeasibleFlowResult? = null,
+        initialInstanceTypes: Map<Int, String> = emptyMap()
     ): ConcreteTypeInfo {
         val n = instructions.size
         if (n == 0) return ConcreteTypeInfo(emptyArray(), emptyArray())
+        val succs = feasibleFlow?.feasibleSuccessors ?: cfg.successors
 
         val instAt = arrayOfNulls<MutableMap<Int, String>>(n)
         val clsAt = arrayOfNulls<MutableMap<Int, String>>(n)
         val wl = ArrayDeque<Int>()
         val inWl = BooleanArray(n)
-        instAt[0] = mutableMapOf()
+        instAt[0] = initialInstanceTypes.toMutableMap()
         clsAt[0] = mutableMapOf()
         wl.add(0)
         inWl[0] = true
@@ -2746,6 +4287,20 @@ class InterproceduralTaintEngine(
                 op == Opcode.CHECK_CAST -> {
                     // Preserve known concrete runtime type across upcasts (e.g. ChildClass -> ParentClass)
                 }
+                (op == Opcode.SGET_OBJECT || op == Opcode.IGET_OBJECT) &&
+                    ins is OneRegisterInstruction && ins is ReferenceInstruction -> {
+                    val fRef = ins.reference as? FieldReference
+                    val resolved = if (fRef != null && !DexUtils.isFrameworkClass(fRef.definingClass)) {
+                        resolveFieldConcreteTypes(fRef).singleOrNull()
+                    } else null
+                    if (resolved != null && resolved != fRef?.type && resolved in classIndex) {
+                        postInst[ins.registerA] = resolved
+                        postCls.remove(ins.registerA)
+                    } else {
+                        postInst.remove(ins.registerA)
+                        postCls.remove(ins.registerA)
+                    }
+                }
                 op == Opcode.MOVE_RESULT_OBJECT && ins is OneRegisterInstruction && idx > 0 -> {
                     val prev = instructions[idx - 1]
                     val prevRef = (prev as? ReferenceInstruction)?.reference as? MethodReference
@@ -2810,7 +4365,7 @@ class InterproceduralTaintEngine(
                 }
             }
 
-            for (s in cfg.successors[idx]) {
+            for (s in succs[idx]) {
                 mergeMaps(s, postInst, postCls)
             }
         }
@@ -2897,6 +4452,21 @@ class InterproceduralTaintEngine(
         val visited = mutableSetOf<String>()
         while (cur != null && visited.add(cur)) {
             if (cur == ancestor) return true
+            cur = classHierarchy[cur]
+        }
+        return false
+    }
+
+    fun isThrowableClass(type: String): Boolean {
+        var cur: String? = type
+        val visited = mutableSetOf<String>()
+        while (cur != null && visited.add(cur)) {
+            if (cur == "Ljava/lang/Throwable;" || cur == "Ljava/lang/Exception;" ||
+                cur == "Ljava/lang/RuntimeException;" || cur == "Ljava/lang/Error;"
+            ) return true
+            if (DexUtils.isFrameworkClass(cur)) {
+                return cur.endsWith("Exception;") || cur.endsWith("Error;") || cur.endsWith("Throwable;")
+            }
             cur = classHierarchy[cur]
         }
         return false
@@ -3038,7 +4608,7 @@ class InterproceduralTaintEngine(
                     methodName.contains("GoogleSigned"))
 
         fun isSmsSendCall(definingClass: String, methodName: String): Boolean =
-            definingClass == "Landroid/telephony/SmsManager;" &&
+            (definingClass == "Landroid/telephony/SmsManager;" || definingClass == "Landroid/telephony/gsm/SmsManager;") &&
                 (methodName == "sendTextMessage" || methodName == "sendMultipartTextMessage" ||
                     methodName == "sendDataMessage")
 
@@ -3078,30 +4648,30 @@ class InterproceduralTaintEngine(
             "getLastPathSegment", "getEncodedPath", "getFragment"
         )
 
-        private val STRING_PROPAGATING_METHODS = setOf(
+        internal val STRING_PROPAGATING_METHODS = setOf(
             "concat", "trim", "replace", "replaceAll", "replaceFirst",
             "substring", "subSequence", "toLowerCase", "toUpperCase",
             "format", "valueOf", "toCharArray", "getBytes", "split", "toString"
         )
 
-        private val BOXED_NUMBER_CLASSES = setOf(
+        internal val BOXED_NUMBER_CLASSES = setOf(
             "Ljava/lang/Double;", "Ljava/lang/Float;", "Ljava/lang/Long;",
             "Ljava/lang/Integer;", "Ljava/lang/Short;", "Ljava/lang/Byte;",
             "Ljava/lang/Character;", "Ljava/lang/Boolean;"
         )
 
-        private val COLLECTION_CONTAINER_CLASSES = setOf(
+        internal val COLLECTION_CONTAINER_CLASSES = setOf(
             "Ljava/util/List;", "Ljava/util/ArrayList;", "Ljava/util/LinkedList;",
             "Ljava/util/Collection;", "Ljava/util/Set;", "Ljava/util/HashSet;",
             "Ljava/util/LinkedHashSet;", "Ljava/util/Queue;", "Ljava/util/Deque;",
             "Ljava/util/ArrayDeque;", "Ljava/util/Vector;", "Ljava/util/Stack;"
         )
 
-        private val COLLECTION_MUTATE_METHODS = setOf(
+        internal val COLLECTION_MUTATE_METHODS = setOf(
             "add", "addFirst", "addLast", "addAll", "set", "push", "offer", "offerFirst", "offerLast"
         )
 
-        private val COLLECTION_READ_METHODS = setOf(
+        internal val COLLECTION_READ_METHODS = setOf(
             "get", "getFirst", "getLast", "remove", "removeFirst", "removeLast",
             "pop", "poll", "pollFirst", "pollLast", "peek", "peekFirst", "peekLast",
             "iterator", "listIterator", "toArray", "toString"
@@ -3112,17 +4682,39 @@ class InterproceduralTaintEngine(
             "Ljava/util/TreeMap;", "Ljava/util/Hashtable;", "Ljava/util/concurrent/ConcurrentHashMap;"
         )
 
-        private val MAP_BUNDLE_CONTAINER_CLASSES = MAP_PUT_CLASSES + setOf(
+        internal val MAP_BUNDLE_CONTAINER_CLASSES = MAP_PUT_CLASSES + setOf(
             "Landroid/os/Bundle;", "Landroid/os/BaseBundle;", "Landroid/content/ContentValues;"
         )
 
-        private val MAP_MUTATE_METHODS = setOf(
+        internal val MAP_MUTATE_METHODS = setOf(
             "put", "putAll", "putString", "putCharSequence", "putSerializable", "putParcelable"
         )
 
-        private val MAP_READ_METHODS = setOf(
+        internal val MAP_READ_METHODS = setOf(
             "get", "getOrDefault", "remove", "getString", "getCharSequence",
             "getAsString", "getSerializable", "getParcelable", "values", "toString"
+        )
+
+        private val SERIALIZATION_PRIVATE_CALLBACKS = setOf(
+            "readObject", "writeObject", "readResolve", "writeReplace", "readObjectNoData"
+        )
+
+        private val UI_LISTENER_INTERFACES = setOf(
+            "Landroid/view/View\$OnClickListener;",
+            "Landroid/view/View\$OnLongClickListener;",
+            "Landroid/view/View\$OnTouchListener;",
+            "Landroid/view/View\$OnFocusChangeListener;",
+            "Landroid/view/View\$OnKeyListener;",
+            "Landroid/widget/CompoundButton\$OnCheckedChangeListener;"
+        )
+
+        private val UI_LISTENER_SETTER_METHODS = setOf(
+            "setOnClickListener",
+            "setOnLongClickListener",
+            "setOnTouchListener",
+            "setOnFocusChangeListener",
+            "setOnKeyListener",
+            "setOnCheckedChangeListener"
         )
 
         private val STREAM_WRAPPER_CLASSES = setOf(
@@ -3133,6 +4725,12 @@ class InterproceduralTaintEngine(
 
         private val STREAM_WRITE_CLASSES = STREAM_WRAPPER_CLASSES + setOf(
             "Ljava/io/Writer;", "Ljava/io/OutputStream;"
+        )
+
+        private val INTENT_LAUNCH_METHODS = setOf(
+            "startActivity", "startActivityForResult", "startActivities",
+            "startService", "startForegroundService", "bindService",
+            "sendBroadcast", "sendOrderedBroadcast", "sendStickyBroadcast"
         )
     }
 }

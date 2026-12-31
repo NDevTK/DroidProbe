@@ -8,11 +8,15 @@ import com.android.tools.smali.dexlib2.iface.Method
 import com.android.tools.smali.dexlib2.iface.MethodImplementation
 import com.android.tools.smali.dexlib2.iface.TryBlock
 import com.android.tools.smali.dexlib2.iface.instruction.Instruction
+import com.android.tools.smali.dexlib2.iface.instruction.NarrowLiteralInstruction
 import com.android.tools.smali.dexlib2.iface.instruction.OffsetInstruction
 import com.android.tools.smali.dexlib2.iface.instruction.OneRegisterInstruction
 import com.android.tools.smali.dexlib2.iface.instruction.ReferenceInstruction
 import com.android.tools.smali.dexlib2.iface.instruction.SwitchPayload
+import com.android.tools.smali.dexlib2.iface.instruction.ThreeRegisterInstruction
 import com.android.tools.smali.dexlib2.iface.instruction.TwoRegisterInstruction
+import com.android.tools.smali.dexlib2.iface.instruction.VariableRegisterInstruction
+import com.android.tools.smali.dexlib2.iface.instruction.WideLiteralInstruction
 import com.android.tools.smali.dexlib2.iface.reference.FieldReference
 import com.android.tools.smali.dexlib2.iface.reference.MethodReference
 import com.android.tools.smali.dexlib2.iface.reference.StringReference
@@ -63,6 +67,27 @@ class MethodContext(
 }
 
 /**
+ * Closed 32-bit signed integer interval `[min, max]` for abstract interpretation.
+ */
+data class IntInterval(val min: Long, val max: Long) {
+    fun isConst(): Boolean = min == max
+    fun constVal(): Int? = if (min == max && min in INT_MIN..INT_MAX) min.toInt() else null
+
+    fun join(other: IntInterval): IntInterval =
+        IntInterval(minOf(min, other.min), maxOf(max, other.max))
+
+    companion object {
+        const val INT_MIN: Long = Int.MIN_VALUE.toLong()
+        const val INT_MAX: Long = Int.MAX_VALUE.toLong()
+
+        fun exact(v: Int): IntInterval = IntInterval(v.toLong(), v.toLong())
+
+        fun bounded(lo: Long, hi: Long): IntInterval? =
+            if (lo <= hi && lo >= INT_MIN && hi <= INT_MAX) IntInterval(lo, hi) else null
+    }
+}
+
+/**
  * Lightweight control flow graph for a method's instruction list.
  *
  * Builds successor edges from branch/jump/switch/exception semantics,
@@ -76,6 +101,24 @@ class MethodCFG(
     private val instructions: List<Instruction>,
     tryBlocks: Iterable<TryBlock<out ExceptionHandler>>? = null
 ) {
+    /** Decoded catch handler `(exceptionType or null for catch-all, handlerInstructionIndex)`. */
+    data class CatchHandlerInfo(val exceptionType: String?, val handlerIdx: Int)
+
+    /** Decoded try block covering `[startIdx, endIdxExclusive)` with its catch handlers. */
+    data class TryBlockInfo(
+        val startIdx: Int,
+        val endIdxExclusive: Int,
+        val handlers: List<CatchHandlerInfo>
+    )
+
+    /** Result of integer-interval abstract interpretation + dead branch/switch/catch pruning. */
+    data class FeasibleFlowResult(
+        val intervals: Array<Map<Int, IntInterval>?>,
+        val reachable: BooleanArray,
+        val feasibleSuccessors: Array<IntArray>,
+        val feasibleNormalSuccessors: Array<IntArray>
+    )
+
     /** For each instruction index → array of successor indices (including implicit exception-handler edges). */
     val successors: Array<IntArray>
 
@@ -85,6 +128,12 @@ class MethodCFG(
      * `canThrow()` edges into `catch` blocks).
      */
     val normalSuccessors: Array<IntArray>
+
+    /** Decoded try/catch metadata indexed by instruction positions. */
+    val tryBlockInfos: List<TryBlockInfo>
+
+    /** Per-instruction catch handlers covering that instruction (empty if outside any try block). */
+    val handlersAtInstruction: Array<List<CatchHandlerInfo>>
 
     /** Code-unit address → instruction index. */
     private val addressToIndex: IntArray   // indexed by code-unit address
@@ -176,18 +225,24 @@ class MethodCFG(
 
         // Exception handler edges: every throwing instruction in a try range can jump
         // to each associated catch handler; normalSuccessors only wires explicit THROW.
+        val decodedTryBlocks = mutableListOf<TryBlockInfo>()
+        val handlersAt = Array<MutableList<CatchHandlerInfo>?>(n) { null }
         if (tryBlocks != null && n > 0) {
             for (tryBlock in tryBlocks) {
                 val startAddr = tryBlock.startCodeAddress
                 val endAddr = startAddr + tryBlock.codeUnitCount
 
                 // Collect handler target indices once per try block
+                val handlerInfos = mutableListOf<CatchHandlerInfo>()
                 val handlerIndices = mutableListOf<Int>()
                 for (handler in tryBlock.exceptionHandlers) {
                     val hAddr = handler.handlerCodeAddress
                     if (hAddr in addrToIdx.indices) {
                         val hIdx = addrToIdx[hAddr]
-                        if (hIdx >= 0) handlerIndices.add(hIdx)
+                        if (hIdx >= 0) {
+                            handlerInfos.add(CatchHandlerInfo(handler.exceptionType, hIdx))
+                            handlerIndices.add(hIdx)
+                        }
                     }
                 }
                 if (handlerIndices.isEmpty()) continue
@@ -199,20 +254,29 @@ class MethodCFG(
                     val bs = idxToAddr.binarySearch(startAddr)
                     if (bs >= 0) bs else -(bs + 1)
                 }
+                var endIdxExcl = startIdx
                 for (i in startIdx until n) {
                     val instrAddr = idxToAddr[i]
                     if (instrAddr >= endAddr) break
+                    endIdxExcl = i + 1
                     val op = instructions[i].opcode
                     if (op.canThrow()) {
                         succ[i].addAll(handlerIndices)
                         if (op == Opcode.THROW) {
                             normalSucc[i].addAll(handlerIndices)
                         }
+                        val list = handlersAt[i] ?: mutableListOf<CatchHandlerInfo>().also { handlersAt[i] = it }
+                        list.addAll(handlerInfos)
                     }
+                }
+                if (endIdxExcl > startIdx) {
+                    decodedTryBlocks.add(TryBlockInfo(startIdx, endIdxExcl, handlerInfos))
                 }
             }
         }
 
+        tryBlockInfos = decodedTryBlocks
+        handlersAtInstruction = Array(n) { handlersAt[it] ?: emptyList() }
         successors = Array(n) { succ[it].toIntArray() }
         normalSuccessors = Array(n) { normalSucc[it].toIntArray() }
     }
@@ -258,7 +322,7 @@ class MethodCFG(
 
             val oldPost = postState[i]
             if (oldPost != null && oldPost == post) continue
-            postState[i] = post
+            postState[i] = post.toMap()
 
             for (s in successors[i]) {
                 val oldPre = preState[s]
@@ -798,5 +862,1010 @@ class MethodCFG(
         }
 
         return defs.toList()
+    }
+
+    /**
+     * Forward integer-interval abstract interpretation with widening, constant-branch / switch-case
+     * pruning, proven-in-bounds array checks, and JVM exception-type handler pruning.
+     *
+     * Produces per-instruction intervals, a reachability mask, and pruned successor tables
+     * (`feasibleSuccessors` and `feasibleNormalSuccessors`) so downstream dataflow analyses
+     * automatically skip provably unreachable branches, switch cases, and impossible catch blocks.
+     */
+    fun computeFeasibleFlow(
+        resolveStaticInt: ((FieldReference) -> Int?)? = null,
+        resolveIntCall: ((invokeIdx: Int, invokeInstr: Instruction, ref: MethodReference, preIntervals: Map<Int, IntInterval>) -> IntInterval?)? = null,
+        resolveAppCalleeThrows: ((MethodReference) -> Set<String>?)? = null,
+        resolveThrownType: ((throwIdx: Int, reg: Int) -> String?)? = null,
+        isSubtype: ((String, String) -> Boolean)? = null,
+        thisReg: Int = -1,
+        resolveThisFieldInt: ((FieldReference) -> Int?)? = null
+    ): FeasibleFlowResult {
+        val n = instructions.size
+        if (n == 0) {
+            return FeasibleFlowResult(emptyArray(), BooleanArray(0), emptyArray(), emptyArray())
+        }
+
+        val thisAliasAt: Array<Set<Int>?>? = if (thisReg >= 0 && resolveThisFieldInt != null) {
+            computeRegisterMoveAliases(thisReg)
+        } else null
+
+        val intervalsAt = arrayOfNulls<MutableMap<Int, IntInterval>>(n)
+        val arrLenAt = arrayOfNulls<MutableMap<Int, IntInterval>>(n)
+        val joinCount = IntArray(n)
+        val reachable = BooleanArray(n)
+        val feasSucc = Array(n) { LinkedHashSet<Int>() }
+        val feasNormSucc = Array(n) { LinkedHashSet<Int>() }
+
+        intervalsAt[0] = HashMap()
+        arrLenAt[0] = HashMap()
+        reachable[0] = true
+
+        val wl = ArrayDeque<Int>(n)
+        val inWl = BooleanArray(n)
+        wl.add(0)
+        inWl[0] = true
+
+        fun mergeState(
+            target: Int,
+            inInts: Map<Int, IntInterval>,
+            inArrs: Map<Int, IntInterval>
+        ) {
+            if (target !in 0 until n) return
+            reachable[target] = true
+            val oldInts = intervalsAt[target]
+            val oldArrs = arrLenAt[target]
+            if (oldInts == null || oldArrs == null) {
+                intervalsAt[target] = HashMap(inInts)
+                arrLenAt[target] = HashMap(inArrs)
+                if (!inWl[target]) {
+                    wl.add(target)
+                    inWl[target] = true
+                }
+                return
+            }
+
+            joinCount[target]++
+            val widen = joinCount[target] > 4
+            var changed = false
+
+            val intIter = oldInts.entries.iterator()
+            while (intIter.hasNext()) {
+                val (r, prev) = intIter.next()
+                val cur = inInts[r]
+                if (cur == null) {
+                    intIter.remove()
+                    changed = true
+                } else {
+                    val joined = prev.join(cur)
+                    if (joined != prev) {
+                        if (widen) {
+                            intIter.remove()
+                        } else {
+                            oldInts[r] = joined
+                        }
+                        changed = true
+                    }
+                }
+            }
+
+            val arrIter = oldArrs.entries.iterator()
+            while (arrIter.hasNext()) {
+                val (r, prev) = arrIter.next()
+                val cur = inArrs[r]
+                if (cur == null) {
+                    arrIter.remove()
+                    changed = true
+                } else {
+                    val joined = prev.join(cur)
+                    if (joined != prev) {
+                        if (widen) {
+                            arrIter.remove()
+                        } else {
+                            oldArrs[r] = joined
+                        }
+                        changed = true
+                    }
+                }
+            }
+
+            if (changed && !inWl[target]) {
+                wl.add(target)
+                inWl[target] = true
+            }
+        }
+
+        while (wl.isNotEmpty()) {
+            val i = wl.removeFirst()
+            inWl[i] = false
+            val preInt = intervalsAt[i] ?: continue
+            val preArr = arrLenAt[i] ?: continue
+            val instr = instructions[i]
+            val op = instr.opcode
+
+            val postInt = HashMap(preInt)
+            val postArr = HashMap(preArr)
+            applyIntervalTransfer(
+                i = i,
+                instr = instr,
+                preInt = preInt,
+                preArr = preArr,
+                postInt = postInt,
+                postArr = postArr,
+                intervalsAt = intervalsAt,
+                resolveStaticInt = resolveStaticInt,
+                resolveIntCall = resolveIntCall,
+                thisAliasesHere = thisAliasAt?.get(i),
+                resolveThisFieldInt = resolveThisFieldInt
+            )
+
+            // 1. Feasible normal-flow edges (constant-branch & switch-case pruning)
+            val normalTargets = computeFeasibleNormalTargets(i, instr, preInt)
+            for (t in normalTargets) {
+                if (t in 0 until n) {
+                    feasSucc[i].add(t)
+                    feasNormSucc[i].add(t)
+                    mergeState(t, postInt, postArr)
+                }
+            }
+
+            // 2. Feasible exception-handler edges (bounds-checked & exception-type-filtered)
+            val handlers = handlersAtInstruction[i]
+            if (handlers.isNotEmpty()) {
+                for (h in handlers) {
+                    if (canInstructionThrowToHandler(
+                            i = i,
+                            instr = instr,
+                            handlerType = h.exceptionType,
+                            preInt = preInt,
+                            preArr = preArr,
+                            resolveAppCalleeThrows = resolveAppCalleeThrows,
+                            resolveThrownType = resolveThrownType,
+                            isSubtype = isSubtype
+                        )
+                    ) {
+                        feasSucc[i].add(h.handlerIdx)
+                        if (op == Opcode.THROW) {
+                            feasNormSucc[i].add(h.handlerIdx)
+                        }
+                        // On exception, the throwing instruction did not complete its normal destination write
+                        mergeState(h.handlerIdx, preInt, preArr)
+                    }
+                }
+            }
+        }
+
+        return FeasibleFlowResult(
+            intervals = Array(n) { intervalsAt[it] },
+            reachable = reachable,
+            feasibleSuccessors = Array(n) { feasSucc[it].toIntArray() },
+            feasibleNormalSuccessors = Array(n) { feasNormSucc[it].toIntArray() }
+        )
+    }
+
+    /**
+     * Lightweight forward move-object alias tracking for a single seed register (e.g. `this` -> `MOVE_OBJECT_FROM16`).
+     */
+    fun computeRegisterMoveAliases(seedReg: Int): Array<Set<Int>?> {
+        val n = instructions.size
+        if (n == 0 || seedReg < 0) return arrayOfNulls(n)
+        val at = arrayOfNulls<MutableSet<Int>>(n)
+        val wl = ArrayDeque<Int>()
+        val inWl = BooleanArray(n)
+        at[0] = hashSetOf(seedReg)
+        wl.add(0)
+        inWl[0] = true
+        while (wl.isNotEmpty()) {
+            val i = wl.removeFirst()
+            inWl[i] = false
+            val pre = at[i] ?: continue
+            val ins = instructions[i]
+            val op = ins.opcode
+            var post: MutableSet<Int>? = null
+            when {
+                DexUtils.isMoveObject(op) && ins is TwoRegisterInstruction -> {
+                    val hasSrc = ins.registerB in pre
+                    val hasDst = ins.registerA in pre
+                    if (hasSrc != hasDst) {
+                        post = HashSet(pre)
+                        if (hasSrc) post.add(ins.registerA) else post.remove(ins.registerA)
+                    }
+                }
+                op == Opcode.CHECK_CAST -> {}
+                DexUtils.writesNewValue(op) && ins is OneRegisterInstruction -> {
+                    if (ins.registerA in pre || (op.setsWideRegister() && (ins.registerA + 1) in pre)) {
+                        post = HashSet(pre)
+                        post.remove(ins.registerA)
+                        if (op.setsWideRegister()) post.remove(ins.registerA + 1)
+                    }
+                }
+            }
+            val nextSet: Set<Int> = post ?: pre
+            if (nextSet.isEmpty()) continue
+            for (s in successors[i]) {
+                val cur = at[s]
+                if (cur == null) {
+                    at[s] = HashSet(nextSet)
+                    if (!inWl[s]) {
+                        wl.add(s)
+                        inWl[s] = true
+                    }
+                } else if (cur.addAll(nextSet) && !inWl[s]) {
+                    wl.add(s)
+                    inWl[s] = true
+                }
+            }
+        }
+        return Array(n) { at[it] }
+    }
+
+    /**
+     * Must-agree forward CFG dataflow computing the exact constant value of an immutable
+     * constructor-initialized discriminant field (`this.<tagField>`) at every instruction inside
+     * switch/branch arms (e.g. R8 horizontally-merged Runnable/OnClickListener classes).
+     *
+     * Returns an array of nullable tag ints (`null` outside a uniquely determined tag arm).
+     */
+    fun computeThisTagAtInstructions(
+        thisReg: Int,
+        tagFieldDefiningClass: String,
+        tagFieldName: String,
+        cfgInts: Array<Map<Int, Int>?>,
+        knownTags: Set<Int> = emptySet()
+    ): Array<Int?> {
+        val n = instructions.size
+        if (n == 0 || thisReg < 0) return arrayOfNulls(n)
+
+        val thisAliases = computeRegisterMoveAliases(thisReg)
+
+        // 1. Track registers holding `this.<tagField>` across moves
+        val tagRegsAt = arrayOfNulls<MutableSet<Int>>(n)
+        val regWl = ArrayDeque<Int>()
+        val regInWl = BooleanArray(n)
+        for ((i, ins) in instructions.withIndex()) {
+            val op = ins.opcode
+            if ((op == Opcode.IGET || op == Opcode.IGET_BYTE || op == Opcode.IGET_SHORT) &&
+                ins is TwoRegisterInstruction && ins is ReferenceInstruction
+            ) {
+                val fRef = ins.reference as? FieldReference ?: continue
+                if (fRef.definingClass == tagFieldDefiningClass && fRef.name == tagFieldName &&
+                    thisAliases[i]?.contains(ins.registerB) == true
+                ) {
+                    for (s in normalSuccessors[i]) {
+                        val cur = tagRegsAt[s] ?: hashSetOf<Int>().also { tagRegsAt[s] = it }
+                        if (cur.add(ins.registerA) && !regInWl[s]) {
+                            regWl.add(s)
+                            regInWl[s] = true
+                        }
+                    }
+                }
+            }
+        }
+        if (regWl.isEmpty()) return arrayOfNulls(n)
+
+        while (regWl.isNotEmpty()) {
+            val i = regWl.removeFirst()
+            regInWl[i] = false
+            val pre = tagRegsAt[i] ?: continue
+            val ins = instructions[i]
+            val op = ins.opcode
+            var post: MutableSet<Int>? = null
+            when {
+                DexUtils.isMoveInt(op) && ins is TwoRegisterInstruction -> {
+                    val hasSrc = ins.registerB in pre
+                    val hasDst = ins.registerA in pre
+                    if (hasSrc != hasDst) {
+                        post = HashSet(pre)
+                        if (hasSrc) post.add(ins.registerA) else post.remove(ins.registerA)
+                    }
+                }
+                DexUtils.writesNewValue(op) && ins is OneRegisterInstruction -> {
+                    if (ins.registerA in pre) {
+                        post = HashSet(pre)
+                        post.remove(ins.registerA)
+                    }
+                }
+            }
+            val nextSet: Set<Int> = post ?: pre
+            if (nextSet.isEmpty()) continue
+            for (s in normalSuccessors[i]) {
+                val cur = tagRegsAt[s] ?: hashSetOf<Int>().also { tagRegsAt[s] = it }
+                if (cur.addAll(nextSet) && !regInWl[s]) {
+                    regWl.add(s)
+                    regInWl[s] = true
+                }
+            }
+        }
+
+        // 2. Must-agree propagation of exact discriminant tag values across switch & branch edges
+        val unknownTag = Int.MIN_VALUE
+        val tagAt = arrayOfNulls<Int>(n)
+        val wl = ArrayDeque<Int>(n)
+        val inWl = BooleanArray(n)
+        tagAt[0] = unknownTag
+        wl.add(0)
+        inWl[0] = true
+
+        fun pushTag(target: Int, incoming: Int) {
+            if (target !in 0 until n) return
+            val prev = tagAt[target]
+            val merged = when {
+                prev == null -> incoming
+                prev == incoming -> return
+                else -> unknownTag
+            }
+            if (merged == prev) return
+            tagAt[target] = merged
+            if (!inWl[target]) {
+                wl.add(target)
+                inWl[target] = true
+            }
+        }
+
+        while (wl.isNotEmpty()) {
+            val i = wl.removeFirst()
+            inWl[i] = false
+            val curTag = tagAt[i] ?: continue
+            val ins = instructions[i]
+            val op = ins.opcode
+            val tRegs = tagRegsAt[i]
+
+            var handledBranch = false
+            if (tRegs != null && tRegs.isNotEmpty()) {
+                when {
+                    (op == Opcode.PACKED_SWITCH || op == Opcode.SPARSE_SWITCH) &&
+                        ins is OneRegisterInstruction && ins is OffsetInstruction &&
+                        ins.registerA in tRegs -> {
+                        val payloadIdx = instructionIndex(indexToAddress[i] + ins.codeOffset)
+                        val payload = if (payloadIdx in 0 until n) instructions[payloadIdx] as? SwitchPayload else null
+                        if (payload != null) {
+                            handledBranch = true
+                            val switchedKeys = HashSet<Int>()
+                            for (elem in payload.switchElements) {
+                                switchedKeys.add(elem.key)
+                                val tIdx = instructionIndex(indexToAddress[i] + elem.offset)
+                                pushTag(tIdx, elem.key)
+                            }
+                            if (i + 1 < n) {
+                                val rem = if (knownTags.isNotEmpty()) (knownTags - switchedKeys).singleOrNull() else null
+                                pushTag(i + 1, rem ?: curTag)
+                            }
+                        }
+                    }
+                    (op == Opcode.IF_EQZ || op == Opcode.IF_NEZ) &&
+                        ins is OneRegisterInstruction && ins is OffsetInstruction &&
+                        ins.registerA in tRegs -> {
+                        handledBranch = true
+                        val tIdx = instructionIndex(indexToAddress[i] + ins.codeOffset)
+                        val otherTag = if (knownTags.isNotEmpty()) (knownTags - 0).singleOrNull() else null
+                        if (op == Opcode.IF_EQZ) {
+                            pushTag(tIdx, 0)
+                            if (i + 1 < n) pushTag(i + 1, otherTag ?: curTag)
+                        } else {
+                            pushTag(tIdx, otherTag ?: curTag)
+                            if (i + 1 < n) pushTag(i + 1, 0)
+                        }
+                    }
+                    (op == Opcode.IF_EQ || op == Opcode.IF_NE) &&
+                        ins is TwoRegisterInstruction && ins is OffsetInstruction -> {
+                        val aTag = ins.registerA in tRegs
+                        val bTag = ins.registerB in tRegs
+                        val cmpConst = when {
+                            aTag && !bTag -> cfgInts[i]?.get(ins.registerB)
+                            bTag && !aTag -> cfgInts[i]?.get(ins.registerA)
+                            else -> null
+                        }
+                        if (cmpConst != null) {
+                            handledBranch = true
+                            val tIdx = instructionIndex(indexToAddress[i] + ins.codeOffset)
+                            val otherTag = if (knownTags.isNotEmpty()) (knownTags - cmpConst).singleOrNull() else null
+                            if (op == Opcode.IF_EQ) {
+                                pushTag(tIdx, cmpConst)
+                                if (i + 1 < n) pushTag(i + 1, otherTag ?: curTag)
+                            } else {
+                                pushTag(tIdx, otherTag ?: curTag)
+                                if (i + 1 < n) pushTag(i + 1, cmpConst)
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (!handledBranch) {
+                for (s in successors[i]) pushTag(s, curTag)
+            } else {
+                for (h in handlersAtInstruction[i]) pushTag(h.handlerIdx, curTag)
+            }
+        }
+
+        return Array(n) { idx ->
+            val v = tagAt[idx]
+            if (v == null || v == unknownTag) null else v
+        }
+    }
+
+    private fun computeFeasibleNormalTargets(
+        i: Int,
+        instr: Instruction,
+        preInt: Map<Int, IntInterval>
+    ): List<Int> {
+        val op = instr.opcode
+        val n = instructions.size
+
+        // Two-register conditional branches: if-eq / if-ne / if-lt / if-ge / if-gt / if-le
+        if (instr is TwoRegisterInstruction && instr is OffsetInstruction && isTwoRegBranch(op)) {
+            val targetIdx = instructionIndex(indexToAddress[i] + instr.codeOffset)
+            val fallIdx = i + 1
+            val a = preInt[instr.registerA]
+            val b = preInt[instr.registerB]
+            val (canTrue, canFalse) = evaluateBranchFeasibility(op, a, b)
+            val out = ArrayList<Int>(2)
+            if (canTrue && targetIdx in 0 until n) out.add(targetIdx)
+            if (canFalse && fallIdx in 0 until n) out.add(fallIdx)
+            return out
+        }
+
+        // One-register zero-comparison branches: if-eqz / if-nez / if-ltz / if-gez / if-gtz / if-lez
+        if (instr is OneRegisterInstruction && instr is OffsetInstruction && isZeroBranch(op)) {
+            val targetIdx = instructionIndex(indexToAddress[i] + instr.codeOffset)
+            val fallIdx = i + 1
+            val a = preInt[instr.registerA]
+            val (canTrue, canFalse) = evaluateBranchFeasibility(op, a, IntInterval.exact(0))
+            val out = ArrayList<Int>(2)
+            if (canTrue && targetIdx in 0 until n) out.add(targetIdx)
+            if (canFalse && fallIdx in 0 until n) out.add(fallIdx)
+            return out
+        }
+
+        // Packed / sparse switch: prune cases outside key's interval
+        if ((op == Opcode.PACKED_SWITCH || op == Opcode.SPARSE_SWITCH) &&
+            instr is OneRegisterInstruction && instr is OffsetInstruction
+        ) {
+            val keyInt = preInt[instr.registerA]
+            val payloadIdx = instructionIndex(indexToAddress[i] + instr.codeOffset)
+            val payload = if (payloadIdx in 0 until n) instructions[payloadIdx] as? SwitchPayload else null
+            if (payload != null) {
+                val out = LinkedHashSet<Int>()
+                var exactCaseMatched = false
+                val exactKey = keyInt?.constVal()
+                for (elem in payload.switchElements) {
+                    val keyLong = elem.key.toLong()
+                    if (keyInt == null || keyLong in keyInt.min..keyInt.max) {
+                        val tIdx = instructionIndex(indexToAddress[i] + elem.offset)
+                        if (tIdx in 0 until n) out.add(tIdx)
+                        if (exactKey != null && elem.key == exactKey) exactCaseMatched = true
+                    }
+                }
+                // Default fall-through is feasible unless key is an exact constant matching a case
+                if (!exactCaseMatched && i + 1 < n) {
+                    out.add(i + 1)
+                }
+                return out.toList()
+            }
+        }
+
+        // Explicit THROW jumps only via exception handlers (handled in step 2)
+        if (op == Opcode.THROW) return emptyList()
+
+        return normalSuccessors[i].toList()
+    }
+
+    private fun applyIntervalTransfer(
+        i: Int,
+        instr: Instruction,
+        preInt: Map<Int, IntInterval>,
+        preArr: Map<Int, IntInterval>,
+        postInt: MutableMap<Int, IntInterval>,
+        postArr: MutableMap<Int, IntInterval>,
+        intervalsAt: Array<MutableMap<Int, IntInterval>?>,
+        resolveStaticInt: ((FieldReference) -> Int?)?,
+        resolveIntCall: ((Int, Instruction, MethodReference, Map<Int, IntInterval>) -> IntInterval?)?,
+        thisAliasesHere: Set<Int>? = null,
+        resolveThisFieldInt: ((FieldReference) -> Int?)? = null
+    ) {
+        val op = instr.opcode
+        when {
+            (op == Opcode.CONST_4 || op == Opcode.CONST_16 || op == Opcode.CONST || op == Opcode.CONST_HIGH16) &&
+                instr is NarrowLiteralInstruction && instr is OneRegisterInstruction -> {
+                postInt[instr.registerA] = IntInterval.exact(instr.narrowLiteral)
+                postArr.remove(instr.registerA)
+            }
+            (op == Opcode.CONST_WIDE_16 || op == Opcode.CONST_WIDE_32 || op == Opcode.CONST_WIDE || op == Opcode.CONST_WIDE_HIGH16) &&
+                instr is WideLiteralInstruction && instr is OneRegisterInstruction -> {
+                val lit = instr.wideLiteral
+                if (lit in IntInterval.INT_MIN..IntInterval.INT_MAX) {
+                    postInt[instr.registerA] = IntInterval(lit, lit)
+                } else {
+                    postInt.remove(instr.registerA)
+                }
+                postInt.remove(instr.registerA + 1)
+                postArr.remove(instr.registerA)
+                postArr.remove(instr.registerA + 1)
+            }
+            DexUtils.isMoveInt(op) && instr is TwoRegisterInstruction -> {
+                val v = preInt[instr.registerB]
+                if (v != null) postInt[instr.registerA] = v else postInt.remove(instr.registerA)
+                postArr.remove(instr.registerA)
+            }
+            DexUtils.isMoveObject(op) && instr is TwoRegisterInstruction -> {
+                val a = preArr[instr.registerB]
+                if (a != null) postArr[instr.registerA] = a else postArr.remove(instr.registerA)
+                val v = preInt[instr.registerB]
+                if (v != null) postInt[instr.registerA] = v else postInt.remove(instr.registerA)
+            }
+            op == Opcode.CHECK_CAST -> {
+                // Preserve array length knowledge across check-cast
+            }
+            op == Opcode.NEW_ARRAY && instr is TwoRegisterInstruction -> {
+                val len = preInt[instr.registerB]
+                if (len != null && len.min >= 0) {
+                    postArr[instr.registerA] = len
+                } else {
+                    postArr.remove(instr.registerA)
+                }
+                postInt.remove(instr.registerA)
+            }
+            op == Opcode.ARRAY_LENGTH && instr is TwoRegisterInstruction -> {
+                val len = preArr[instr.registerB]
+                if (len != null) postInt[instr.registerA] = len else postInt.remove(instr.registerA)
+                postArr.remove(instr.registerA)
+            }
+            op == Opcode.SGET && instr is OneRegisterInstruction && instr is ReferenceInstruction -> {
+                val fRef = instr.reference as? FieldReference
+                val v = fRef?.let { resolveStaticInt?.invoke(it) }
+                if (v != null) postInt[instr.registerA] = IntInterval.exact(v) else postInt.remove(instr.registerA)
+                postArr.remove(instr.registerA)
+            }
+            (op == Opcode.IGET || op == Opcode.IGET_BYTE || op == Opcode.IGET_SHORT) &&
+                instr is TwoRegisterInstruction && instr is ReferenceInstruction &&
+                resolveThisFieldInt != null && thisAliasesHere?.contains(instr.registerB) == true -> {
+                val fRef = instr.reference as? FieldReference
+                val v = fRef?.let { resolveThisFieldInt.invoke(it) }
+                if (v != null) postInt[instr.registerA] = IntInterval.exact(v) else postInt.remove(instr.registerA)
+                postArr.remove(instr.registerA)
+            }
+            op == Opcode.MOVE_RESULT_OBJECT && instr is OneRegisterInstruction -> {
+                postInt.remove(instr.registerA)
+                val prev = if (i > 0) instructions[i - 1] else null
+                if (prev != null &&
+                    (prev.opcode == Opcode.FILLED_NEW_ARRAY || prev.opcode == Opcode.FILLED_NEW_ARRAY_RANGE) &&
+                    prev is VariableRegisterInstruction
+                ) {
+                    postArr[instr.registerA] = IntInterval.exact(prev.registerCount)
+                } else {
+                    postArr.remove(instr.registerA)
+                }
+            }
+            op == Opcode.MOVE_RESULT && instr is OneRegisterInstruction -> {
+                postArr.remove(instr.registerA)
+                var computed: IntInterval? = null
+                if (i > 0) {
+                    val prev = instructions[i - 1]
+                    val prevRef = (prev as? ReferenceInstruction)?.reference as? MethodReference
+                    if (prevRef != null) {
+                        val callInts = intervalsAt[i - 1] ?: preInt
+                        computed = evaluateKnownIntCall(prev, prevRef, callInts)
+                            ?: resolveIntCall?.invoke(i - 1, prev, prevRef, callInts)
+                    }
+                }
+                if (computed != null) postInt[instr.registerA] = computed else postInt.remove(instr.registerA)
+            }
+            op == Opcode.NEG_INT && instr is TwoRegisterInstruction -> {
+                val b = preInt[instr.registerB]
+                val res = b?.let { IntInterval.bounded(-it.max, -it.min) }
+                if (res != null) postInt[instr.registerA] = res else postInt.remove(instr.registerA)
+                postArr.remove(instr.registerA)
+            }
+            op == Opcode.NOT_INT && instr is TwoRegisterInstruction -> {
+                val c = preInt[instr.registerB]?.constVal()
+                if (c != null) postInt[instr.registerA] = IntInterval.exact(c.inv()) else postInt.remove(instr.registerA)
+                postArr.remove(instr.registerA)
+            }
+            (op == Opcode.INT_TO_BYTE || op == Opcode.INT_TO_CHAR || op == Opcode.INT_TO_SHORT) &&
+                instr is TwoRegisterInstruction -> {
+                val c = preInt[instr.registerB]?.constVal()
+                if (c != null) {
+                    val v = when (op) {
+                        Opcode.INT_TO_BYTE -> c.toByte().toInt()
+                        Opcode.INT_TO_CHAR -> c.toChar().code
+                        else -> c.toShort().toInt()
+                    }
+                    postInt[instr.registerA] = IntInterval.exact(v)
+                } else {
+                    postInt.remove(instr.registerA)
+                }
+                postArr.remove(instr.registerA)
+            }
+            isBinaryInt3Reg(op) && instr is ThreeRegisterInstruction -> {
+                val res = evalBinaryIntOp(op, preInt[instr.registerB], preInt[instr.registerC])
+                if (res != null) postInt[instr.registerA] = res else postInt.remove(instr.registerA)
+                postArr.remove(instr.registerA)
+            }
+            isBinaryInt2Addr(op) && instr is TwoRegisterInstruction -> {
+                val res = evalBinaryIntOp(op, preInt[instr.registerA], preInt[instr.registerB])
+                if (res != null) postInt[instr.registerA] = res else postInt.remove(instr.registerA)
+                postArr.remove(instr.registerA)
+            }
+            isBinaryIntLit(op) && instr is TwoRegisterInstruction && instr is NarrowLiteralInstruction -> {
+                val lit = IntInterval.exact(instr.narrowLiteral)
+                val b = preInt[instr.registerB]
+                val res = if (op == Opcode.RSUB_INT || op == Opcode.RSUB_INT_LIT8) {
+                    evalBinaryIntOp(Opcode.SUB_INT, lit, b)
+                } else {
+                    evalBinaryIntOp(op, b, lit)
+                }
+                if (res != null) postInt[instr.registerA] = res else postInt.remove(instr.registerA)
+                postArr.remove(instr.registerA)
+            }
+            DexUtils.writesNewValue(op) && instr is OneRegisterInstruction -> {
+                postInt.remove(instr.registerA)
+                postArr.remove(instr.registerA)
+                if (op.setsWideRegister()) {
+                    postInt.remove(instr.registerA + 1)
+                    postArr.remove(instr.registerA + 1)
+                }
+            }
+        }
+    }
+
+    private fun evaluateKnownIntCall(
+        invokeInstr: Instruction,
+        ref: MethodReference,
+        callInts: Map<Int, IntInterval>
+    ): IntInterval? {
+        val dc = ref.definingClass
+        val mn = ref.name
+        return when {
+            (dc == "Ljava/util/Random;" || dc == "Ljava/security/SecureRandom;" ||
+                dc == "Ljava/util/concurrent/ThreadLocalRandom;") && mn == "nextInt" -> {
+                when (ref.parameterTypes.size) {
+                    1 -> {
+                        val bound = DexUtils.getArgReg(invokeInstr, 1)?.let { callInts[it] }
+                        if (bound != null && bound.min > 0) IntInterval(0, bound.max - 1) else null
+                    }
+                    2 -> {
+                        val origin = DexUtils.getArgReg(invokeInstr, 1)?.let { callInts[it] }
+                        val bound = DexUtils.getArgReg(invokeInstr, 2)?.let { callInts[it] }
+                        if (origin != null && bound != null && origin.max < bound.min) {
+                            IntInterval(origin.min, bound.max - 1)
+                        } else null
+                    }
+                    else -> null
+                }
+            }
+            dc == "Ljava/lang/Math;" && mn == "abs" && ref.parameterTypes.size == 1 &&
+                ref.parameterTypes[0].toString() == "I" -> {
+                val x = DexUtils.getArgReg(invokeInstr, 0)?.let { callInts[it] } ?: return null
+                if (x.min >= 0) x
+                else if (x.max <= 0) IntInterval.bounded(-x.max, -x.min)
+                else IntInterval.bounded(0, maxOf(-x.min, x.max))
+            }
+            dc == "Ljava/lang/Math;" && (mn == "min" || mn == "max") && ref.parameterTypes.size == 2 &&
+                ref.parameterTypes[0].toString() == "I" && ref.parameterTypes[1].toString() == "I" -> {
+                val a = DexUtils.getArgReg(invokeInstr, 0)?.let { callInts[it] } ?: return null
+                val b = DexUtils.getArgReg(invokeInstr, 1)?.let { callInts[it] } ?: return null
+                if (mn == "min") IntInterval(minOf(a.min, b.min), minOf(a.max, b.max))
+                else IntInterval(maxOf(a.min, b.min), maxOf(a.max, b.max))
+            }
+            else -> null
+        }
+    }
+
+    private fun canInstructionThrowToHandler(
+        i: Int,
+        instr: Instruction,
+        handlerType: String?,
+        preInt: Map<Int, IntInterval>,
+        preArr: Map<Int, IntInterval>,
+        resolveAppCalleeThrows: ((MethodReference) -> Set<String>?)?,
+        resolveThrownType: ((Int, Int) -> String?)?,
+        isSubtype: ((String, String) -> Boolean)?
+    ): Boolean {
+        val op = instr.opcode
+        return when {
+            op == Opcode.THROW -> {
+                val thrown = (instr as? OneRegisterInstruction)?.let { resolveThrownType?.invoke(i, it.registerA) }
+                if (thrown == null) true else exceptionMatchesHandler(thrown, handlerType, isSubtype)
+            }
+            op == Opcode.NEW_ARRAY && instr is TwoRegisterInstruction -> {
+                val size = preInt[instr.registerB]
+                if (size != null && size.min >= 0) {
+                    // Non-negative NEW_ARRAY cannot throw NegativeArraySizeException (only OutOfMemoryError)
+                    exceptionMatchesHandler("Ljava/lang/OutOfMemoryError;", handlerType, isSubtype)
+                } else {
+                    exceptionMatchesHandler("Ljava/lang/NegativeArraySizeException;", handlerType, isSubtype)
+                }
+            }
+            isArrayAccessOpcode(op) && instr is ThreeRegisterInstruction -> {
+                val arrLen = preArr[instr.registerB]
+                val idxInt = preInt[instr.registerC]
+                val provenInBounds = arrLen != null && idxInt != null &&
+                    idxInt.min >= 0 && idxInt.max < arrLen.min
+                if (provenInBounds) {
+                    // Non-null in-bounds access cannot throw AIOOBE or NPE (only APUT_OBJECT can throw ArrayStoreException)
+                    op == Opcode.APUT_OBJECT &&
+                        exceptionMatchesHandler("Ljava/lang/ArrayStoreException;", handlerType, isSubtype)
+                } else {
+                    exceptionMatchesHandler("Ljava/lang/ArrayIndexOutOfBoundsException;", handlerType, isSubtype) ||
+                        (arrLen == null && exceptionMatchesHandler("Ljava/lang/NullPointerException;", handlerType, isSubtype)) ||
+                        (op == Opcode.APUT_OBJECT && exceptionMatchesHandler("Ljava/lang/ArrayStoreException;", handlerType, isSubtype))
+                }
+            }
+            isDivOrRemIntOpcode(op) -> {
+                val divisor: IntInterval? = when {
+                    instr is ThreeRegisterInstruction -> preInt[instr.registerC]
+                    instr is TwoRegisterInstruction && instr is NarrowLiteralInstruction -> IntInterval.exact(instr.narrowLiteral)
+                    instr is TwoRegisterInstruction -> preInt[instr.registerB]
+                    else -> null
+                }
+                if (divisor != null && (divisor.min > 0 || divisor.max < 0)) {
+                    false
+                } else {
+                    exceptionMatchesHandler("Ljava/lang/ArithmeticException;", handlerType, isSubtype)
+                }
+            }
+            op == Opcode.ARRAY_LENGTH && instr is TwoRegisterInstruction -> {
+                if (preArr[instr.registerB] != null) false
+                else exceptionMatchesHandler("Ljava/lang/NullPointerException;", handlerType, isSubtype)
+            }
+            op == Opcode.CHECK_CAST -> {
+                exceptionMatchesHandler("Ljava/lang/ClassCastException;", handlerType, isSubtype)
+            }
+            op == Opcode.MONITOR_ENTER || op == Opcode.MONITOR_EXIT || isInstanceFieldAccess(op) -> {
+                exceptionMatchesHandler("Ljava/lang/NullPointerException;", handlerType, isSubtype)
+            }
+            op == Opcode.CONST_STRING || op == Opcode.CONST_STRING_JUMBO || op == Opcode.CONST_CLASS ||
+                op == Opcode.NEW_INSTANCE || op == Opcode.FILLED_NEW_ARRAY || op == Opcode.FILLED_NEW_ARRAY_RANGE ||
+                isStaticFieldAccess(op) -> {
+                exceptionMatchesHandler("Ljava/lang/LinkageError;", handlerType, isSubtype)
+            }
+            instr is ReferenceInstruction && instr.reference is MethodReference -> {
+                val ref = instr.reference as MethodReference
+                if (!DexUtils.isFrameworkClass(ref.definingClass) && resolveAppCalleeThrows != null) {
+                    val thrownSet = resolveAppCalleeThrows(ref)
+                    if (thrownSet != null) {
+                        return thrownSet.any { t ->
+                            if (t == "*") true else exceptionMatchesHandler(t, handlerType, isSubtype)
+                        }
+                    }
+                }
+                frameworkCallCanThrowHandler(ref, handlerType)
+            }
+            else -> true
+        }
+    }
+
+    companion object {
+        private fun isTwoRegBranch(op: Opcode): Boolean =
+            op == Opcode.IF_EQ || op == Opcode.IF_NE || op == Opcode.IF_LT ||
+                op == Opcode.IF_GE || op == Opcode.IF_GT || op == Opcode.IF_LE
+
+        private fun isZeroBranch(op: Opcode): Boolean =
+            op == Opcode.IF_EQZ || op == Opcode.IF_NEZ || op == Opcode.IF_LTZ ||
+                op == Opcode.IF_GEZ || op == Opcode.IF_GTZ || op == Opcode.IF_LEZ
+
+        private fun evaluateBranchFeasibility(
+            op: Opcode,
+            a: IntInterval?,
+            b: IntInterval?
+        ): Pair<Boolean, Boolean> {
+            if (a == null || b == null) return true to true
+            return when (op) {
+                Opcode.IF_EQ, Opcode.IF_EQZ -> {
+                    val canEq = a.min <= b.max && b.min <= a.max
+                    val mustEq = a.isConst() && b.isConst() && a.min == b.min
+                    canEq to !mustEq
+                }
+                Opcode.IF_NE, Opcode.IF_NEZ -> {
+                    val mustEq = a.isConst() && b.isConst() && a.min == b.min
+                    val canEq = a.min <= b.max && b.min <= a.max
+                    !mustEq to canEq
+                }
+                Opcode.IF_LT, Opcode.IF_LTZ -> (a.min < b.max) to (a.max >= b.min)
+                Opcode.IF_GE, Opcode.IF_GEZ -> (a.max >= b.min) to (a.min < b.max)
+                Opcode.IF_GT, Opcode.IF_GTZ -> (a.max > b.min) to (a.min <= b.max)
+                Opcode.IF_LE, Opcode.IF_LEZ -> (a.min <= b.max) to (a.max > b.min)
+                else -> true to true
+            }
+        }
+
+        private fun isBinaryInt3Reg(op: Opcode): Boolean =
+            op == Opcode.ADD_INT || op == Opcode.SUB_INT || op == Opcode.MUL_INT ||
+                op == Opcode.DIV_INT || op == Opcode.REM_INT || op == Opcode.AND_INT ||
+                op == Opcode.OR_INT || op == Opcode.XOR_INT || op == Opcode.SHL_INT ||
+                op == Opcode.SHR_INT || op == Opcode.USHR_INT
+
+        private fun isBinaryInt2Addr(op: Opcode): Boolean =
+            op == Opcode.ADD_INT_2ADDR || op == Opcode.SUB_INT_2ADDR || op == Opcode.MUL_INT_2ADDR ||
+                op == Opcode.DIV_INT_2ADDR || op == Opcode.REM_INT_2ADDR || op == Opcode.AND_INT_2ADDR ||
+                op == Opcode.OR_INT_2ADDR || op == Opcode.XOR_INT_2ADDR || op == Opcode.SHL_INT_2ADDR ||
+                op == Opcode.SHR_INT_2ADDR || op == Opcode.USHR_INT_2ADDR
+
+        private fun isBinaryIntLit(op: Opcode): Boolean =
+            op == Opcode.ADD_INT_LIT16 || op == Opcode.RSUB_INT || op == Opcode.MUL_INT_LIT16 ||
+                op == Opcode.DIV_INT_LIT16 || op == Opcode.REM_INT_LIT16 || op == Opcode.AND_INT_LIT16 ||
+                op == Opcode.OR_INT_LIT16 || op == Opcode.XOR_INT_LIT16 ||
+                op == Opcode.ADD_INT_LIT8 || op == Opcode.RSUB_INT_LIT8 || op == Opcode.MUL_INT_LIT8 ||
+                op == Opcode.DIV_INT_LIT8 || op == Opcode.REM_INT_LIT8 || op == Opcode.AND_INT_LIT8 ||
+                op == Opcode.OR_INT_LIT8 || op == Opcode.XOR_INT_LIT8 ||
+                op == Opcode.SHL_INT_LIT8 || op == Opcode.SHR_INT_LIT8 || op == Opcode.USHR_INT_LIT8
+
+        private fun evalBinaryIntOp(op: Opcode, a: IntInterval?, b: IntInterval?): IntInterval? {
+            if (a == null || b == null) return null
+            return when (op) {
+                Opcode.ADD_INT, Opcode.ADD_INT_2ADDR, Opcode.ADD_INT_LIT16, Opcode.ADD_INT_LIT8 ->
+                    IntInterval.bounded(a.min + b.min, a.max + b.max)
+                Opcode.SUB_INT, Opcode.SUB_INT_2ADDR ->
+                    IntInterval.bounded(a.min - b.max, a.max - b.min)
+                Opcode.MUL_INT, Opcode.MUL_INT_2ADDR, Opcode.MUL_INT_LIT16, Opcode.MUL_INT_LIT8 -> {
+                    val p1 = a.min * b.min
+                    val p2 = a.min * b.max
+                    val p3 = a.max * b.min
+                    val p4 = a.max * b.max
+                    IntInterval.bounded(minOf(p1, p2, p3, p4), maxOf(p1, p2, p3, p4))
+                }
+                Opcode.DIV_INT, Opcode.DIV_INT_2ADDR, Opcode.DIV_INT_LIT16, Opcode.DIV_INT_LIT8 -> {
+                    if (b.min <= 0 && b.max >= 0) return null
+                    val q1 = a.min / b.min
+                    val q2 = a.min / b.max
+                    val q3 = a.max / b.min
+                    val q4 = a.max / b.max
+                    IntInterval.bounded(minOf(q1, q2, q3, q4), maxOf(q1, q2, q3, q4))
+                }
+                Opcode.REM_INT, Opcode.REM_INT_2ADDR, Opcode.REM_INT_LIT16, Opcode.REM_INT_LIT8 -> {
+                    if (b.min <= 0 && b.max >= 0) return null
+                    val ac = a.constVal()
+                    val bc = b.constVal()
+                    if (ac != null && bc != null && bc != 0) {
+                        IntInterval.exact(ac % bc)
+                    } else if (bc != null && bc > 0) {
+                        if (a.min >= 0) IntInterval(0, (bc - 1).toLong())
+                        else IntInterval(-(bc - 1).toLong(), (bc - 1).toLong())
+                    } else null
+                }
+                Opcode.AND_INT, Opcode.AND_INT_2ADDR, Opcode.AND_INT_LIT16, Opcode.AND_INT_LIT8 -> {
+                    val ac = a.constVal()
+                    val bc = b.constVal()
+                    if (ac != null && bc != null) IntInterval.exact(ac and bc) else null
+                }
+                Opcode.OR_INT, Opcode.OR_INT_2ADDR, Opcode.OR_INT_LIT16, Opcode.OR_INT_LIT8 -> {
+                    val ac = a.constVal()
+                    val bc = b.constVal()
+                    if (ac != null && bc != null) IntInterval.exact(ac or bc) else null
+                }
+                Opcode.XOR_INT, Opcode.XOR_INT_2ADDR, Opcode.XOR_INT_LIT16, Opcode.XOR_INT_LIT8 -> {
+                    val ac = a.constVal()
+                    val bc = b.constVal()
+                    if (ac != null && bc != null) IntInterval.exact(ac xor bc) else null
+                }
+                Opcode.SHL_INT, Opcode.SHL_INT_2ADDR, Opcode.SHL_INT_LIT8 -> {
+                    val ac = a.constVal()
+                    val bc = b.constVal()
+                    if (ac != null && bc != null) IntInterval.exact(ac shl bc) else null
+                }
+                Opcode.SHR_INT, Opcode.SHR_INT_2ADDR, Opcode.SHR_INT_LIT8 -> {
+                    val ac = a.constVal()
+                    val bc = b.constVal()
+                    if (ac != null && bc != null) IntInterval.exact(ac shr bc) else null
+                }
+                Opcode.USHR_INT, Opcode.USHR_INT_2ADDR, Opcode.USHR_INT_LIT8 -> {
+                    val ac = a.constVal()
+                    val bc = b.constVal()
+                    if (ac != null && bc != null) IntInterval.exact(ac ushr bc) else null
+                }
+                else -> null
+            }
+        }
+
+        private fun isArrayAccessOpcode(op: Opcode): Boolean =
+            op == Opcode.AGET || op == Opcode.AGET_WIDE || op == Opcode.AGET_OBJECT ||
+                op == Opcode.AGET_BOOLEAN || op == Opcode.AGET_BYTE || op == Opcode.AGET_CHAR || op == Opcode.AGET_SHORT ||
+                op == Opcode.APUT || op == Opcode.APUT_WIDE || op == Opcode.APUT_OBJECT ||
+                op == Opcode.APUT_BOOLEAN || op == Opcode.APUT_BYTE || op == Opcode.APUT_CHAR || op == Opcode.APUT_SHORT
+
+        private fun isDivOrRemIntOpcode(op: Opcode): Boolean =
+            op == Opcode.DIV_INT || op == Opcode.REM_INT || op == Opcode.DIV_INT_2ADDR || op == Opcode.REM_INT_2ADDR ||
+                op == Opcode.DIV_INT_LIT16 || op == Opcode.REM_INT_LIT16 || op == Opcode.DIV_INT_LIT8 || op == Opcode.REM_INT_LIT8
+
+        private fun isInstanceFieldAccess(op: Opcode): Boolean =
+            op == Opcode.IGET || op == Opcode.IGET_WIDE || op == Opcode.IGET_OBJECT ||
+                op == Opcode.IGET_BOOLEAN || op == Opcode.IGET_BYTE || op == Opcode.IGET_CHAR || op == Opcode.IGET_SHORT ||
+                op == Opcode.IPUT || op == Opcode.IPUT_WIDE || op == Opcode.IPUT_OBJECT ||
+                op == Opcode.IPUT_BOOLEAN || op == Opcode.IPUT_BYTE || op == Opcode.IPUT_CHAR || op == Opcode.IPUT_SHORT
+
+        private fun isStaticFieldAccess(op: Opcode): Boolean =
+            op == Opcode.SGET || op == Opcode.SGET_WIDE || op == Opcode.SGET_OBJECT ||
+                op == Opcode.SGET_BOOLEAN || op == Opcode.SGET_BYTE || op == Opcode.SGET_CHAR || op == Opcode.SGET_SHORT ||
+                op == Opcode.SPUT || op == Opcode.SPUT_WIDE || op == Opcode.SPUT_OBJECT ||
+                op == Opcode.SPUT_BOOLEAN || op == Opcode.SPUT_BYTE || op == Opcode.SPUT_CHAR || op == Opcode.SPUT_SHORT
+
+        private val JDK_EXCEPTION_SUPER = mapOf(
+            "Ljava/lang/ArrayIndexOutOfBoundsException;" to "Ljava/lang/IndexOutOfBoundsException;",
+            "Ljava/lang/StringIndexOutOfBoundsException;" to "Ljava/lang/IndexOutOfBoundsException;",
+            "Ljava/lang/IndexOutOfBoundsException;" to "Ljava/lang/RuntimeException;",
+            "Ljava/lang/NullPointerException;" to "Ljava/lang/RuntimeException;",
+            "Ljava/lang/ArithmeticException;" to "Ljava/lang/RuntimeException;",
+            "Ljava/lang/NegativeArraySizeException;" to "Ljava/lang/RuntimeException;",
+            "Ljava/lang/ArrayStoreException;" to "Ljava/lang/RuntimeException;",
+            "Ljava/lang/ClassCastException;" to "Ljava/lang/RuntimeException;",
+            "Ljava/lang/IllegalArgumentException;" to "Ljava/lang/RuntimeException;",
+            "Ljava/lang/NumberFormatException;" to "Ljava/lang/IllegalArgumentException;",
+            "Ljava/lang/IllegalStateException;" to "Ljava/lang/RuntimeException;",
+            "Ljava/lang/SecurityException;" to "Ljava/lang/RuntimeException;",
+            "Ljava/lang/UnsupportedOperationException;" to "Ljava/lang/RuntimeException;",
+            "Ljava/lang/RuntimeException;" to "Ljava/lang/Exception;",
+            "Ljava/io/IOException;" to "Ljava/lang/Exception;",
+            "Ljava/io/FileNotFoundException;" to "Ljava/io/IOException;",
+            "Ljava/lang/ReflectiveOperationException;" to "Ljava/lang/Exception;",
+            "Ljava/lang/ClassNotFoundException;" to "Ljava/lang/ReflectiveOperationException;",
+            "Ljava/lang/NoSuchMethodException;" to "Ljava/lang/ReflectiveOperationException;",
+            "Ljava/lang/IllegalAccessException;" to "Ljava/lang/ReflectiveOperationException;",
+            "Ljava/lang/InstantiationException;" to "Ljava/lang/ReflectiveOperationException;",
+            "Ljava/lang/reflect/InvocationTargetException;" to "Ljava/lang/ReflectiveOperationException;",
+            "Ljava/lang/Exception;" to "Ljava/lang/Throwable;",
+            "Ljava/lang/OutOfMemoryError;" to "Ljava/lang/VirtualMachineError;",
+            "Ljava/lang/VirtualMachineError;" to "Ljava/lang/Error;",
+            "Ljava/lang/LinkageError;" to "Ljava/lang/Error;",
+            "Ljava/lang/Error;" to "Ljava/lang/Throwable;"
+        )
+
+        fun exceptionMatchesHandler(
+            thrownType: String,
+            handlerType: String?,
+            isSubtype: ((String, String) -> Boolean)? = null
+        ): Boolean {
+            if (thrownType == "<FRAMEWORK_CALL>") {
+                return handlerType != "Ljava/lang/ArrayIndexOutOfBoundsException;" &&
+                    handlerType != "Ljava/lang/ArithmeticException;" &&
+                    handlerType != "Ljava/lang/NegativeArraySizeException;"
+            }
+            if (handlerType == null || handlerType == "Ljava/lang/Throwable;") return true
+            if (thrownType == handlerType) return true
+            // Walk known JDK exception hierarchy
+            var cur: String? = thrownType
+            var hops = 0
+            while (cur != null && hops < 12) {
+                if (cur == handlerType) return true
+                cur = JDK_EXCEPTION_SUPER[cur]
+                hops++
+            }
+            if (isSubtype != null && isSubtype(thrownType, handlerType)) return true
+            // Conservatively handle catch of subclass when thrownType is an abstract supertype
+            // (e.g., throwing an unknown Exception variable could match catch (IOException))
+            if (thrownType == "Ljava/lang/Throwable;" || thrownType == "Ljava/lang/Exception;") return true
+            if (thrownType == "Ljava/lang/RuntimeException;") {
+                // Only match if handlerType is itself a RuntimeException subclass
+                var hCur: String? = handlerType
+                var hHops = 0
+                while (hCur != null && hHops < 12) {
+                    if (hCur == "Ljava/lang/RuntimeException;") return true
+                    hCur = JDK_EXCEPTION_SUPER[hCur]
+                    hHops++
+                }
+            }
+            return false
+        }
+
+        private fun frameworkCallCanThrowHandler(ref: MethodReference, handlerType: String?): Boolean {
+            if (handlerType == null || handlerType == "Ljava/lang/Throwable;" ||
+                handlerType == "Ljava/lang/Exception;" || handlerType == "Ljava/lang/RuntimeException;"
+            ) {
+                return true
+            }
+            if (handlerType == "Ljava/lang/ArrayIndexOutOfBoundsException;") {
+                val dc = ref.definingClass
+                val mn = ref.name
+                return (dc == "Ljava/lang/System;" && mn == "arraycopy") ||
+                    dc == "Ljava/lang/reflect/Array;" ||
+                    dc == "Ljava/util/Arrays;"
+            }
+            if (handlerType == "Ljava/lang/ArithmeticException;") {
+                return ref.definingClass == "Ljava/lang/Math;" && ref.name.endsWith("Exact")
+            }
+            if (handlerType == "Ljava/lang/NegativeArraySizeException;") {
+                return ref.definingClass == "Ljava/lang/reflect/Array;" && ref.name == "newInstance"
+            }
+            return true
+        }
     }
 }

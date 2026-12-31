@@ -27,7 +27,7 @@ class AnalysisRepository(
         private const val TAG = "AnalysisRepository"
 
         // Bump whenever analysis logic or serialized models change.
-        const val ANALYSIS_VERSION = 10
+        const val ANALYSIS_VERSION = 11
     }
 
     private val json = Json { ignoreUnknownKeys = true }
