@@ -144,10 +144,12 @@ object DexUtils {
         cfgStrings: Array<Map<Int, String>?>,
         targetIdx: Int,
         arrayReg: Int,
-        staticStringArrays: Map<String, List<String>> = emptyMap()
+        staticStringArrays: Map<String, List<String>> = emptyMap(),
+        cfgInts: Array<Map<Int, Int>?>? = null
     ): List<String> {
         val defs = cfg.findReachingDefs(targetIdx, arrayReg)
         val collected = linkedSetOf<String>()
+        var lazyInts: Array<Map<Int, Int>?>? = cfgInts
 
         for (defIdx in defs) {
             val def = instructions[defIdx]
@@ -183,29 +185,74 @@ object DexUtils {
                 (def.reference as? TypeReference)?.type == "[Ljava/lang/String;"
             ) {
                 val arrReg = def.registerA
-                // Collect APUT_OBJECT writes to arrReg along CFG paths from defIdx to targetIdx
-                val visited = mutableSetOf<Int>()
-                val queue = ArrayDeque<Int>()
+                // Collect APUT_OBJECT writes to arrReg (and move-object aliases) along CFG paths to targetIdx
+                val visited = HashSet<Long>()
+                val queue = ArrayDeque<Long>()
+                fun pack(idx: Int, reg: Int): Long = (idx.toLong() shl 32) or (reg.toLong() and 0xFFFFFFFFL)
                 for (s in cfg.successors[defIdx]) {
-                    if (s != targetIdx && visited.add(s)) queue.add(s)
+                    if (s != targetIdx) {
+                        val st = pack(s, arrReg)
+                        if (visited.add(st)) queue.add(st)
+                    }
                 }
-                val aputIndices = mutableListOf<Int>()
+                val aputIndices = mutableSetOf<Int>()
                 while (queue.isNotEmpty()) {
-                    val cur = queue.removeFirst()
+                    val st = queue.removeFirst()
+                    val cur = (st ushr 32).toInt()
+                    val reg = st.toInt()
                     val ins = instructions[cur]
-                    if (ins.opcode == Opcode.APUT_OBJECT && ins is Instruction23x && ins.registerB == arrReg) {
+
+                    if (isMoveObject(ins.opcode) && ins is TwoRegisterInstruction) {
+                        when {
+                            ins.registerB == reg -> {
+                                for (s in cfg.successors[cur]) {
+                                    if (s == targetIdx) continue
+                                    val a = pack(s, ins.registerA)
+                                    if (visited.add(a)) queue.add(a)
+                                    if (ins.registerA != reg) {
+                                        val b = pack(s, reg)
+                                        if (visited.add(b)) queue.add(b)
+                                    }
+                                }
+                            }
+                            ins.registerA == reg -> {
+                                // Tracked alias overwritten — stop along this path
+                            }
+                            else -> {
+                                for (s in cfg.successors[cur]) {
+                                    if (s == targetIdx) continue
+                                    val next = pack(s, reg)
+                                    if (visited.add(next)) queue.add(next)
+                                }
+                            }
+                        }
+                        continue
+                    }
+
+                    if (ins.opcode == Opcode.APUT_OBJECT && ins is Instruction23x && ins.registerB == reg) {
                         aputIndices.add(cur)
-                    } else if (overwritesRegister(ins, arrReg)) {
+                    } else if (overwritesRegister(ins, reg)) {
                         continue
                     }
                     for (s in cfg.successors[cur]) {
-                        if (s != targetIdx && visited.add(s)) queue.add(s)
+                        if (s == targetIdx) continue
+                        val next = pack(s, reg)
+                        if (visited.add(next)) queue.add(next)
                     }
                 }
-                aputIndices.sort()
-                for (k in aputIndices) {
-                    val i23x = instructions[k] as Instruction23x
-                    cfgStrings[k]?.get(i23x.registerA)?.let { collected.add(it) }
+
+                if (aputIndices.isNotEmpty()) {
+                    val ints = lazyInts ?: cfg.computeIntRegisters().also { lazyInts = it }
+                    val ordered = aputIndices.sortedWith(
+                        compareBy<Int> { k ->
+                            val i23x = instructions[k] as Instruction23x
+                            ints[k]?.get(i23x.registerC) ?: Int.MAX_VALUE
+                        }.thenBy { it }
+                    )
+                    for (k in ordered) {
+                        val i23x = instructions[k] as Instruction23x
+                        cfgStrings[k]?.get(i23x.registerA)?.let { collected.add(it) }
+                    }
                 }
             }
         }

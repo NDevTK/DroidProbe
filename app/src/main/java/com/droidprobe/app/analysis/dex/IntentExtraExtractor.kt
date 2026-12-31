@@ -41,7 +41,7 @@ class IntentExtraExtractor(
         val intentParamWordOffset: Int? = null
     )
 
-    private data class IntentTargetInfo(
+    internal data class IntentTargetInfo(
         val targetComponentSmali: String? = null,
         val action: String? = null
     )
@@ -525,277 +525,223 @@ class IntentExtraExtractor(
     }
 
     /**
-     * Forward CFG dataflow tracking outgoing `Intent` and `ComponentName` target metadata
-     * (`targetComponentSmali` and `action`) per logical allocation ID across branches, merges,
-     * `move-object`, `check-cast`, and fluent `Intent` methods returning `this`.
+     * Forward CFG object-identity tracking for outgoing `Intent` and `ComponentName` instances
+     * via [MethodCFG.computeObjectIds].
+     *
+     * Collects target components and actions in commutative per-object sets so diamond branches
+     * setting different actions/targets are never dropped, `putExtra()` before or after
+     * `setClass()`/`setAction()` on the same `Intent` links cleanly, and `Intent(Intent)` copy
+     * constructors propagate target metadata.
      */
-    private fun computeIntentTargets(
+    internal fun computeIntentTargets(
         instructions: List<Instruction>,
         cfg: MethodCFG,
         cfgStrings: Array<Map<Int, String>?>,
         cfgClasses: Array<Map<Int, String>?>
     ): Array<Map<Int, Set<IntentTargetInfo>>?> {
         val n = instructions.size
-        // Instruction index -> (register -> (allocId -> IntentTargetInfo))
-        val intentStateAt = arrayOfNulls<MutableMap<Int, MutableMap<Int, IntentTargetInfo>>>(n)
-        // Instruction index -> (register -> (allocId -> targetSmali)) for ComponentName instances
-        val compNameStateAt = arrayOfNulls<MutableMap<Int, MutableMap<Int, String>>>(n)
-
-        val initIntents = mutableMapOf<Int, MutableMap<Int, IntentTargetInfo>>()
+        val seedRegs = mutableSetOf<Int>()
         for (instr in instructions) {
-            if (instr is ReferenceInstruction) {
-                val ref = instr.reference as? MethodReference ?: continue
-                if (ref.definingClass == "Landroid/content/Intent;") {
-                    DexUtils.getArgReg(instr, 0)?.let { r ->
-                        initIntents.getOrPut(r) { mutableMapOf(-(r + 1) to IntentTargetInfo()) }
-                    }
-                }
-            }
-        }
-        intentStateAt[0] = initIntents
-        compNameStateAt[0] = mutableMapOf()
-
-        fun joinIntentInfo(a: IntentTargetInfo, b: IntentTargetInfo): IntentTargetInfo {
-            if (a == b) return a
-            return IntentTargetInfo(
-                targetComponentSmali = if (a.targetComponentSmali == b.targetComponentSmali) a.targetComponentSmali else a.targetComponentSmali ?: b.targetComponentSmali,
-                action = if (a.action == b.action) a.action else a.action ?: b.action
-            )
-        }
-
-        val worklist = ArrayDeque<Int>(n)
-        worklist.add(0)
-        val inWorklist = BooleanArray(n)
-        inWorklist[0] = true
-
-        while (worklist.isNotEmpty()) {
-            val i = worklist.removeFirst()
-            inWorklist[i] = false
-            val preInt = intentStateAt[i] ?: continue
-            val preCn = compNameStateAt[i] ?: emptyMap()
-            val instr = instructions[i]
-            val op = instr.opcode
-
-            val postInt = mutableMapOf<Int, MutableMap<Int, IntentTargetInfo>>()
-            for ((r, map) in preInt) postInt[r] = map.toMutableMap()
-            val postCn = mutableMapOf<Int, MutableMap<Int, String>>()
-            for ((r, map) in preCn) postCn[r] = map.toMutableMap()
-
-            fun updateIntentIds(ids: Set<Int>, transform: (IntentTargetInfo) -> IntentTargetInfo) {
-                for ((_, regMap) in postInt) {
-                    for (id in ids) {
-                        val cur = regMap[id] ?: continue
-                        regMap[id] = transform(cur)
-                    }
-                }
-            }
-
             when {
-                op == Opcode.NEW_INSTANCE && instr is OneRegisterInstruction && instr is ReferenceInstruction -> {
-                    val typeName = instr.reference.toString()
-                    postInt.remove(instr.registerA)
-                    postCn.remove(instr.registerA)
-                    if (typeName == "Landroid/content/Intent;") {
-                        postInt[instr.registerA] = mutableMapOf(i to IntentTargetInfo())
-                    }
-                }
-                DexUtils.isMoveObject(op) && instr is TwoRegisterInstruction -> {
-                    val srcInt = preInt[instr.registerB]
-                    if (!srcInt.isNullOrEmpty()) postInt[instr.registerA] = srcInt.toMutableMap()
-                    else postInt.remove(instr.registerA)
-                    val srcCn = preCn[instr.registerB]
-                    if (!srcCn.isNullOrEmpty()) postCn[instr.registerA] = srcCn.toMutableMap()
-                    else postCn.remove(instr.registerA)
-                }
-                op == Opcode.MOVE_RESULT_OBJECT && instr is OneRegisterInstruction -> {
-                    var propagated: Map<Int, IntentTargetInfo>? = null
-                    if (i > 0) {
-                        val prev = instructions[i - 1]
-                        val prevRef = (prev as? ReferenceInstruction)?.reference as? MethodReference
-                        if (prevRef != null &&
-                            prevRef.definingClass == "Landroid/content/Intent;" &&
-                            prevRef.returnType == "Landroid/content/Intent;"
-                        ) {
-                            val recvReg = DexUtils.getArgReg(prev, 0)
-                            propagated = recvReg?.let { preInt[it] }
-                        }
-                    }
-                    postCn.remove(instr.registerA)
-                    if (!propagated.isNullOrEmpty()) postInt[instr.registerA] = propagated.toMutableMap()
-                    else postInt.remove(instr.registerA)
+                DexUtils.isMoveObject(instr.opcode) && instr is TwoRegisterInstruction -> {
+                    seedRegs.add(instr.registerB)
                 }
                 instr is ReferenceInstruction && instr.reference is MethodReference -> {
                     val ref = instr.reference as MethodReference
-                    when {
-                        ref.definingClass == "Landroid/content/ComponentName;" && ref.name == "<init>" -> {
-                            val thisReg = DexUtils.getArgReg(instr, 0)
-                            val arg2 = DexUtils.getArgReg(instr, 2)
-                            if (thisReg != null && arg2 != null && ref.parameterTypes.size == 2) {
-                                val targetSmali = when (ref.parameterTypes[1].toString()) {
-                                    "Ljava/lang/Class;" -> cfgClasses[i]?.get(arg2)
-                                    "Ljava/lang/String;" -> cfgStrings[i]?.get(arg2)?.let { javaToSmali(it) }
-                                    else -> null
-                                }
-                                if (targetSmali != null) {
-                                    postCn[thisReg] = mutableMapOf(i to targetSmali)
-                                }
-                            }
-                        }
-                        ref.definingClass == "Landroid/content/Intent;" -> {
-                            val thisReg = DexUtils.getArgReg(instr, 0)
-                            if (thisReg != null) {
-                                when (ref.name) {
-                                    "<init>" -> {
-                                        val params = ref.parameterTypes.map { it.toString() }
-                                        when (params) {
-                                            listOf("Ljava/lang/String;") -> {
-                                                val action = DexUtils.getArgReg(instr, 1)?.let { cfgStrings[i]?.get(it) }
-                                                if (action != null) {
-                                                    discoveredActions.add(action)
-                                                    val ids = postInt.getOrPut(thisReg) { mutableMapOf(i to IntentTargetInfo()) }.keys.toSet()
-                                                    updateIntentIds(ids) { it.copy(action = action) }
-                                                }
-                                            }
-                                            listOf("Ljava/lang/String;", "Landroid/net/Uri;") -> {
-                                                val action = DexUtils.getArgReg(instr, 1)?.let { cfgStrings[i]?.get(it) }
-                                                val uriReg = DexUtils.getArgReg(instr, 2)
-                                                if (action != null) {
-                                                    discoveredActions.add(action)
-                                                    val ids = postInt.getOrPut(thisReg) { mutableMapOf(i to IntentTargetInfo()) }.keys.toSet()
-                                                    updateIntentIds(ids) { it.copy(action = action) }
-                                                }
-                                                if (uriReg != null) {
-                                                    DexUtils.resolveUriString(instructions, cfg, cfgStrings, i, uriReg, staticUriFields)
-                                                        ?.let { discoveredDataUris.add(it) }
-                                                }
-                                            }
-                                            listOf("Landroid/content/Context;", "Ljava/lang/Class;") -> {
-                                                val targetSmali = DexUtils.getArgReg(instr, 2)?.let { cfgClasses[i]?.get(it) }
-                                                if (targetSmali != null) {
-                                                    val ids = postInt.getOrPut(thisReg) { mutableMapOf(i to IntentTargetInfo()) }.keys.toSet()
-                                                    updateIntentIds(ids) { it.copy(targetComponentSmali = targetSmali) }
-                                                }
-                                            }
-                                            listOf("Ljava/lang/String;", "Landroid/net/Uri;", "Landroid/content/Context;", "Ljava/lang/Class;") -> {
-                                                val action = DexUtils.getArgReg(instr, 1)?.let { cfgStrings[i]?.get(it) }
-                                                val targetSmali = DexUtils.getArgReg(instr, 4)?.let { cfgClasses[i]?.get(it) }
-                                                if (action != null) discoveredActions.add(action)
-                                                if (action != null || targetSmali != null) {
-                                                    val ids = postInt.getOrPut(thisReg) { mutableMapOf(i to IntentTargetInfo()) }.keys.toSet()
-                                                    updateIntentIds(ids) {
-                                                        IntentTargetInfo(
-                                                            targetComponentSmali = targetSmali ?: it.targetComponentSmali,
-                                                            action = action ?: it.action
-                                                        )
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                    "setClass" -> {
-                                        val targetSmali = DexUtils.getArgReg(instr, 2)?.let { cfgClasses[i]?.get(it) }
-                                        if (targetSmali != null) {
-                                            val ids = postInt.getOrPut(thisReg) { mutableMapOf(i to IntentTargetInfo()) }.keys.toSet()
-                                            updateIntentIds(ids) { it.copy(targetComponentSmali = targetSmali) }
-                                        }
-                                    }
-                                    "setClassName" -> {
-                                        val clsName = DexUtils.getArgReg(instr, 2)?.let { cfgStrings[i]?.get(it) }
-                                        if (!clsName.isNullOrEmpty()) {
-                                            val targetSmali = javaToSmali(clsName)
-                                            val ids = postInt.getOrPut(thisReg) { mutableMapOf(i to IntentTargetInfo()) }.keys.toSet()
-                                            updateIntentIds(ids) { it.copy(targetComponentSmali = targetSmali) }
-                                        }
-                                    }
-                                    "setComponent" -> {
-                                        val cnReg = DexUtils.getArgReg(instr, 1)
-                                        val targetSmali = cnReg?.let { preCn[it]?.values?.firstOrNull() }
-                                        if (targetSmali != null) {
-                                            val ids = postInt.getOrPut(thisReg) { mutableMapOf(i to IntentTargetInfo()) }.keys.toSet()
-                                            updateIntentIds(ids) { it.copy(targetComponentSmali = targetSmali) }
-                                        }
-                                    }
-                                    "setAction" -> {
-                                        val action = DexUtils.getArgReg(instr, 1)?.let { cfgStrings[i]?.get(it) }
-                                        if (action != null) {
-                                            val ids = postInt.getOrPut(thisReg) { mutableMapOf(i to IntentTargetInfo()) }.keys.toSet()
-                                            updateIntentIds(ids) { it.copy(action = action) }
-                                        }
-                                    }
-                                }
-                            }
-                        }
+                    if (ref.definingClass == "Landroid/content/Intent;" ||
+                        ref.definingClass == "Landroid/content/ComponentName;"
+                    ) {
+                        DexUtils.getArgReg(instr, 0)?.let { seedRegs.add(it) }
+                        DexUtils.getArgReg(instr, 1)?.let { seedRegs.add(it) }
                     }
-                }
-                DexUtils.writesNewValue(op) && instr is OneRegisterInstruction -> {
-                    val a = instr.registerA
-                    postInt.remove(a)
-                    postCn.remove(a)
-                    if (op.setsWideRegister()) {
-                        postInt.remove(a + 1)
-                        postCn.remove(a + 1)
-                    }
-                }
-            }
-
-            for (s in cfg.successors[i]) {
-                var changed = false
-                val targetInt = intentStateAt[s]
-                if (targetInt == null) {
-                    val copy = mutableMapOf<Int, MutableMap<Int, IntentTargetInfo>>()
-                    for ((r, map) in postInt) if (map.isNotEmpty()) copy[r] = map.toMutableMap()
-                    intentStateAt[s] = copy
-                    changed = true
-                } else {
-                    for ((r, map) in postInt) {
-                        if (map.isEmpty()) continue
-                        val existing = targetInt.getOrPut(r) { mutableMapOf() }
-                        for ((id, info) in map) {
-                            val prev = existing[id]
-                            if (prev == null) {
-                                existing[id] = info
-                                changed = true
-                            } else {
-                                val joined = joinIntentInfo(prev, info)
-                                if (joined != prev) {
-                                    existing[id] = joined
-                                    changed = true
-                                }
-                            }
-                        }
-                    }
-                }
-
-                val targetCn = compNameStateAt[s]
-                if (targetCn == null) {
-                    val copy = mutableMapOf<Int, MutableMap<Int, String>>()
-                    for ((r, map) in postCn) if (map.isNotEmpty()) copy[r] = map.toMutableMap()
-                    compNameStateAt[s] = copy
-                    changed = true
-                } else {
-                    for ((r, map) in postCn) {
-                        if (map.isEmpty()) continue
-                        val existing = targetCn.getOrPut(r) { mutableMapOf() }
-                        for ((id, smali) in map) {
-                            if (existing[id] != smali) {
-                                existing[id] = smali
-                                changed = true
-                            }
-                        }
-                    }
-                }
-
-                if (changed && !inWorklist[s]) {
-                    worklist.add(s)
-                    inWorklist[s] = true
                 }
             }
         }
 
+        val regObjectsAt = cfg.computeObjectIds(
+            initialSeedRegs = seedRegs,
+            allocateUnknownCallResults = true
+        ) { _, prev, prevRef, pre ->
+            if (prevRef.definingClass == "Landroid/content/Intent;" &&
+                prevRef.returnType == "Landroid/content/Intent;"
+            ) {
+                DexUtils.getArgReg(prev, 0)?.let { pre[it] }
+            } else null
+        }
+
+        val cnTargetsById = mutableMapOf<Int, MutableSet<String>>()
+        val componentsByIntentId = mutableMapOf<Int, MutableSet<String>>()
+        val actionsByIntentId = mutableMapOf<Int, MutableSet<String>>()
+        val intentCopyEdges = mutableMapOf<Int, MutableSet<Int>>() // srcIntentId -> dstIntentIds
+
+        // Pass 1: Collect ComponentName targets and direct Intent target/action mutations
+        for ((i, instr) in instructions.withIndex()) {
+            val pre = regObjectsAt[i] ?: continue
+            val ref = (instr as? ReferenceInstruction)?.reference as? MethodReference ?: continue
+            when {
+                ref.definingClass == "Landroid/content/ComponentName;" && ref.name == "<init>" -> {
+                    val cnIds = DexUtils.getArgReg(instr, 0)?.let { pre[it] } ?: continue
+                    val arg2 = DexUtils.getArgReg(instr, 2) ?: continue
+                    if (ref.parameterTypes.size == 2) {
+                        val targetSmali = when (ref.parameterTypes[1].toString()) {
+                            "Ljava/lang/Class;" -> cfgClasses[i]?.get(arg2)
+                            "Ljava/lang/String;" -> cfgStrings[i]?.get(arg2)?.let { javaToSmali(it) }
+                            else -> null
+                        }
+                        if (targetSmali != null) {
+                            for (id in cnIds) cnTargetsById.getOrPut(id) { linkedSetOf() }.add(targetSmali)
+                        }
+                    }
+                }
+                ref.definingClass == "Landroid/content/Intent;" -> {
+                    val intentIds = DexUtils.getArgReg(instr, 0)?.let { pre[it] } ?: continue
+                    when (ref.name) {
+                        "<init>" -> {
+                            val params = ref.parameterTypes.map { it.toString() }
+                            when (params) {
+                                listOf("Landroid/content/Intent;") -> {
+                                    val srcIds = DexUtils.getArgReg(instr, 1)?.let { pre[it] }
+                                    if (!srcIds.isNullOrEmpty()) {
+                                        for (srcId in srcIds) {
+                                            intentCopyEdges.getOrPut(srcId) { mutableSetOf() }.addAll(intentIds)
+                                        }
+                                    }
+                                }
+                                listOf("Ljava/lang/String;") -> {
+                                    val action = DexUtils.getArgReg(instr, 1)?.let { cfgStrings[i]?.get(it) }
+                                    if (action != null) {
+                                        discoveredActions.add(action)
+                                        for (id in intentIds) actionsByIntentId.getOrPut(id) { linkedSetOf() }.add(action)
+                                    }
+                                }
+                                listOf("Ljava/lang/String;", "Landroid/net/Uri;") -> {
+                                    val action = DexUtils.getArgReg(instr, 1)?.let { cfgStrings[i]?.get(it) }
+                                    val uriReg = DexUtils.getArgReg(instr, 2)
+                                    if (action != null) {
+                                        discoveredActions.add(action)
+                                        for (id in intentIds) actionsByIntentId.getOrPut(id) { linkedSetOf() }.add(action)
+                                    }
+                                    if (uriReg != null) {
+                                        DexUtils.resolveUriString(instructions, cfg, cfgStrings, i, uriReg, staticUriFields)
+                                            ?.let { discoveredDataUris.add(it) }
+                                    }
+                                }
+                                listOf("Landroid/content/Context;", "Ljava/lang/Class;") -> {
+                                    val targetSmali = DexUtils.getArgReg(instr, 2)?.let { cfgClasses[i]?.get(it) }
+                                    if (targetSmali != null) {
+                                        for (id in intentIds) componentsByIntentId.getOrPut(id) { linkedSetOf() }.add(targetSmali)
+                                    }
+                                }
+                                listOf("Ljava/lang/String;", "Landroid/net/Uri;", "Landroid/content/Context;", "Ljava/lang/Class;") -> {
+                                    val action = DexUtils.getArgReg(instr, 1)?.let { cfgStrings[i]?.get(it) }
+                                    val targetSmali = DexUtils.getArgReg(instr, 4)?.let { cfgClasses[i]?.get(it) }
+                                    if (action != null) {
+                                        discoveredActions.add(action)
+                                        for (id in intentIds) actionsByIntentId.getOrPut(id) { linkedSetOf() }.add(action)
+                                    }
+                                    if (targetSmali != null) {
+                                        for (id in intentIds) componentsByIntentId.getOrPut(id) { linkedSetOf() }.add(targetSmali)
+                                    }
+                                }
+                            }
+                        }
+                        "setClass" -> {
+                            val targetSmali = DexUtils.getArgReg(instr, 2)?.let { cfgClasses[i]?.get(it) }
+                            if (targetSmali != null) {
+                                for (id in intentIds) componentsByIntentId.getOrPut(id) { linkedSetOf() }.add(targetSmali)
+                            }
+                        }
+                        "setClassName" -> {
+                            val clsName = DexUtils.getArgReg(instr, 2)?.let { cfgStrings[i]?.get(it) }
+                            if (!clsName.isNullOrEmpty()) {
+                                val targetSmali = javaToSmali(clsName)
+                                for (id in intentIds) componentsByIntentId.getOrPut(id) { linkedSetOf() }.add(targetSmali)
+                            }
+                        }
+                        "setAction" -> {
+                            val action = DexUtils.getArgReg(instr, 1)?.let { cfgStrings[i]?.get(it) }
+                            if (action != null) {
+                                for (id in intentIds) actionsByIntentId.getOrPut(id) { linkedSetOf() }.add(action)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Pass 2: Link Intent.setComponent(ComponentName) independently of instruction order
+        if (cnTargetsById.isNotEmpty()) {
+            for ((i, instr) in instructions.withIndex()) {
+                val pre = regObjectsAt[i] ?: continue
+                val ref = (instr as? ReferenceInstruction)?.reference as? MethodReference ?: continue
+                if (ref.definingClass == "Landroid/content/Intent;" && ref.name == "setComponent") {
+                    val intentIds = DexUtils.getArgReg(instr, 0)?.let { pre[it] } ?: continue
+                    val cnIds = DexUtils.getArgReg(instr, 1)?.let { pre[it] } ?: continue
+                    for (cnId in cnIds) {
+                        val targets = cnTargetsById[cnId] ?: continue
+                        for (intentId in intentIds) {
+                            componentsByIntentId.getOrPut(intentId) { linkedSetOf() }.addAll(targets)
+                        }
+                    }
+                }
+            }
+        }
+
+        // Propagate target metadata across Intent(Intent) copy constructors
+        if (intentCopyEdges.isNotEmpty()) {
+            val queue = ArrayDeque<Int>(componentsByIntentId.keys + actionsByIntentId.keys)
+            val queued = queue.toMutableSet()
+            while (queue.isNotEmpty()) {
+                val srcId = queue.removeFirst()
+                queued.remove(srcId)
+                val srcComps = componentsByIntentId[srcId]
+                val srcActs = actionsByIntentId[srcId]
+                for (dstId in intentCopyEdges[srcId].orEmpty()) {
+                    var changed = false
+                    if (!srcComps.isNullOrEmpty() && componentsByIntentId.getOrPut(dstId) { linkedSetOf() }.addAll(srcComps)) {
+                        changed = true
+                    }
+                    if (!srcActs.isNullOrEmpty() && actionsByIntentId.getOrPut(dstId) { linkedSetOf() }.addAll(srcActs)) {
+                        changed = true
+                    }
+                    if (changed && queued.add(dstId)) queue.add(dstId)
+                }
+            }
+        }
+
+        if (componentsByIntentId.isEmpty() && actionsByIntentId.isEmpty()) {
+            return arrayOfNulls(n)
+        }
+
+        // Build per-object resolved IntentTargetInfo sets once
+        val infoByIntentId = HashMap<Int, Set<IntentTargetInfo>>()
+        for (id in componentsByIntentId.keys + actionsByIntentId.keys) {
+            val comps = componentsByIntentId[id].orEmpty()
+            val acts = actionsByIntentId[id].orEmpty()
+            val infos = linkedSetOf<IntentTargetInfo>()
+            when {
+                comps.isNotEmpty() && acts.isNotEmpty() -> {
+                    for (c in comps) for (a in acts) infos.add(IntentTargetInfo(c, a))
+                }
+                comps.isNotEmpty() -> {
+                    for (c in comps) infos.add(IntentTargetInfo(c, null))
+                }
+                acts.isNotEmpty() -> {
+                    for (a in acts) infos.add(IntentTargetInfo(null, a))
+                }
+            }
+            if (infos.isNotEmpty()) infoByIntentId[id] = infos
+        }
+
         return Array(n) { idx ->
-            intentStateAt[idx]?.mapValues { (_, idMap) ->
-                idMap.values.filterTo(linkedSetOf()) { it.targetComponentSmali != null || it.action != null }
-            }?.filterValues { it.isNotEmpty() }
+            val pre = regObjectsAt[idx] ?: return@Array null
+            val resolved = HashMap<Int, Set<IntentTargetInfo>>()
+            for ((r, ids) in pre) {
+                val combined = linkedSetOf<IntentTargetInfo>()
+                for (id in ids) infoByIntentId[id]?.let { combined.addAll(it) }
+                if (combined.isNotEmpty()) resolved[r] = combined
+            }
+            if (resolved.isEmpty()) null else resolved
         }
     }
 

@@ -12,6 +12,7 @@ import com.android.tools.smali.dexlib2.immutable.instruction.ImmutableInstructio
 import com.android.tools.smali.dexlib2.immutable.instruction.ImmutableInstruction21t
 import com.android.tools.smali.dexlib2.immutable.instruction.ImmutableInstruction22c
 import com.android.tools.smali.dexlib2.immutable.instruction.ImmutableInstruction22t
+import com.android.tools.smali.dexlib2.immutable.instruction.ImmutableInstruction23x
 import com.android.tools.smali.dexlib2.immutable.instruction.ImmutableInstruction35c
 import com.android.tools.smali.dexlib2.immutable.instruction.ImmutableInstruction51l
 import com.android.tools.smali.dexlib2.immutable.reference.ImmutableFieldReference
@@ -20,6 +21,7 @@ import com.android.tools.smali.dexlib2.immutable.reference.ImmutableStringRefere
 import com.android.tools.smali.dexlib2.immutable.reference.ImmutableTypeReference
 import com.droidprobe.app.analysis.dex.DexUtils
 import com.droidprobe.app.analysis.dex.FileProviderExtractor
+import com.droidprobe.app.analysis.dex.IntentExtraExtractor
 import com.droidprobe.app.analysis.dex.MethodCFG
 import com.droidprobe.app.analysis.dex.OrderedBroadcastExtractor
 import com.droidprobe.app.analysis.dex.SecurityPatternDetector
@@ -1137,6 +1139,136 @@ class LearningUpgradesUnitTest {
         fallbackExtractor.processApkResources(listOf(synthApk.absolutePath), emptyArsc, unresolvedManifest)
         assertThat(fallbackExtractor.getResults()).isNotEmpty()
         assertThat(fallbackExtractor.getResults().all { it.authority == "com.example.fp.provider" }).isTrue()
+    }
+
+    @Test
+    fun `IntentExtraExtractor computeIntentTargets preserves diamond actions and links putExtra before setClass`() {
+        val intentInit = ImmutableMethodReference("Landroid/content/Intent;", "<init>", emptyList(), "V")
+        val putExtra = ImmutableMethodReference(
+            "Landroid/content/Intent;", "putExtra", listOf("Ljava/lang/String;", "Ljava/lang/String;"), "Landroid/content/Intent;"
+        )
+        val setAction = ImmutableMethodReference(
+            "Landroid/content/Intent;", "setAction", listOf("Ljava/lang/String;"), "Landroid/content/Intent;"
+        )
+        val setClass = ImmutableMethodReference(
+            "Landroid/content/Intent;", "setClass", listOf("Landroid/content/Context;", "Ljava/lang/Class;"), "Landroid/content/Intent;"
+        )
+
+        val instructions = listOf(
+            // idx 0 (addr 0, 2u): new-instance v0, Intent
+            ImmutableInstruction21c(Opcode.NEW_INSTANCE, 0, ImmutableTypeReference("Landroid/content/Intent;")),
+            // idx 1 (addr 2, 3u): invoke-direct {v0}, Intent.<init>()V
+            ImmutableInstruction35c(Opcode.INVOKE_DIRECT, 1, 0, 0, 0, 0, 0, intentInit),
+            // idx 2 (addr 5, 2u): const-string v2, "k"
+            ImmutableInstruction21c(Opcode.CONST_STRING, 2, ImmutableStringReference("k")),
+            // idx 3 (addr 7, 3u): putExtra BEFORE setAction / setClass
+            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 3, 0, 2, 2, 0, 0, putExtra),
+            // idx 4 (addr 10, 2u): if-eqz v5, +8 -> addr 18 (idx 8)
+            ImmutableInstruction21t(Opcode.IF_EQZ, 5, 8),
+            // idx 5 (addr 12, 2u): const-string v3, "ACTION_A"
+            ImmutableInstruction21c(Opcode.CONST_STRING, 3, ImmutableStringReference("ACTION_A")),
+            // idx 6 (addr 14, 3u): invoke-virtual {v0, v3}, setAction
+            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 2, 0, 3, 0, 0, 0, setAction),
+            // idx 7 (addr 17, 1u): goto +6 -> addr 23 (idx 10)
+            ImmutableInstruction10t(Opcode.GOTO, 6),
+            // idx 8 (addr 18, 2u): const-string v3, "ACTION_B"
+            ImmutableInstruction21c(Opcode.CONST_STRING, 3, ImmutableStringReference("ACTION_B")),
+            // idx 9 (addr 20, 3u): invoke-virtual {v0, v3}, setAction
+            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 2, 0, 3, 0, 0, 0, setAction),
+            // idx 10 (addr 23, 2u): const-class v4, Lpkg/DestActivity;
+            ImmutableInstruction21c(Opcode.CONST_CLASS, 4, ImmutableTypeReference("Lpkg/DestActivity;")),
+            // idx 11 (addr 25, 3u): invoke-virtual {v0, v6, v4}, setClass
+            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 3, 0, 6, 4, 0, 0, setClass),
+            // idx 12 (addr 28, 1u): return-void
+            ImmutableInstruction10x(Opcode.RETURN_VOID)
+        )
+
+        val cfg = MethodCFG(instructions)
+        val extractor = IntentExtraExtractor(emptyMap(), emptySet())
+        val targets = extractor.computeIntentTargets(
+            instructions, cfg, cfg.computeStringRegisters(), cfg.computeClassRegisters()
+        )
+
+        assertThat(targets[3]?.get(0)).containsExactly(
+            IntentExtraExtractor.IntentTargetInfo("Lpkg/DestActivity;", "ACTION_A"),
+            IntentExtraExtractor.IntentTargetInfo("Lpkg/DestActivity;", "ACTION_B")
+        )
+    }
+
+    @Test
+    fun `FileProviderExtractor assembleStringBuilder tracks fluent append aliases and rejects conflicting branches`() {
+        val sbInit = ImmutableMethodReference("Ljava/lang/StringBuilder;", "<init>", emptyList(), "V")
+        val sbAppend = ImmutableMethodReference(
+            "Ljava/lang/StringBuilder;", "append", listOf("Ljava/lang/String;"), "Ljava/lang/StringBuilder;"
+        )
+        val sbToString = ImmutableMethodReference("Ljava/lang/StringBuilder;", "toString", emptyList(), "Ljava/lang/String;")
+        val getPkg = ImmutableMethodReference("Landroid/content/Context;", "getPackageName", emptyList(), "Ljava/lang/String;")
+
+        val extractor = FileProviderExtractor(
+            ManifestAnalysis("com.example.app", emptyList(), emptyList(), emptyList(), emptyList(), emptyList())
+        )
+
+        // Case A: fluent append() returns reassigned across v0 -> v1 -> v2
+        val fluentInstrs = listOf(
+            ImmutableInstruction21c(Opcode.NEW_INSTANCE, 0, ImmutableTypeReference("Ljava/lang/StringBuilder;")),
+            ImmutableInstruction35c(Opcode.INVOKE_DIRECT, 1, 0, 0, 0, 0, 0, sbInit),
+            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 1, 5, 0, 0, 0, 0, getPkg),
+            ImmutableInstruction11x(Opcode.MOVE_RESULT_OBJECT, 3),
+            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 2, 0, 3, 0, 0, 0, sbAppend),
+            ImmutableInstruction11x(Opcode.MOVE_RESULT_OBJECT, 1),
+            ImmutableInstruction21c(Opcode.CONST_STRING, 4, ImmutableStringReference(".fileprovider")),
+            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 2, 1, 4, 0, 0, 0, sbAppend),
+            ImmutableInstruction11x(Opcode.MOVE_RESULT_OBJECT, 2),
+            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 1, 2, 0, 0, 0, 0, sbToString),
+            ImmutableInstruction10x(Opcode.RETURN_VOID)
+        )
+        val fluentCfg = MethodCFG(fluentInstrs)
+        assertThat(
+            extractor.assembleStringBuilder(fluentInstrs, fluentCfg, fluentCfg.computeStringRegisters(), 9, 2, "com.example.app")
+        ).isEqualTo("com.example.app.fileprovider")
+
+        // Case B: mutually exclusive branches append different suffixes -> must return null, never ".debug.release"
+        val branchInstrs = listOf(
+            ImmutableInstruction21c(Opcode.NEW_INSTANCE, 0, ImmutableTypeReference("Ljava/lang/StringBuilder;")),
+            ImmutableInstruction35c(Opcode.INVOKE_DIRECT, 1, 0, 0, 0, 0, 0, sbInit),
+            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 1, 5, 0, 0, 0, 0, getPkg),
+            ImmutableInstruction11x(Opcode.MOVE_RESULT_OBJECT, 3),
+            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 2, 0, 3, 0, 0, 0, sbAppend),
+            ImmutableInstruction21t(Opcode.IF_EQZ, 6, 8),
+            ImmutableInstruction21c(Opcode.CONST_STRING, 4, ImmutableStringReference(".debug")),
+            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 2, 0, 4, 0, 0, 0, sbAppend),
+            ImmutableInstruction10t(Opcode.GOTO, 6),
+            ImmutableInstruction21c(Opcode.CONST_STRING, 4, ImmutableStringReference(".release")),
+            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 2, 0, 4, 0, 0, 0, sbAppend),
+            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 1, 0, 0, 0, 0, 0, sbToString),
+            ImmutableInstruction10x(Opcode.RETURN_VOID)
+        )
+        val branchCfg = MethodCFG(branchInstrs)
+        assertThat(
+            extractor.assembleStringBuilder(branchInstrs, branchCfg, branchCfg.computeStringRegisters(), 11, 0, "com.example.app")
+        ).isNull()
+    }
+
+    @Test
+    fun `DexUtils extractStringArray follows move-object aliases and orders by array slot index`() {
+        val instructions = listOf(
+            ImmutableInstruction11n(Opcode.CONST_4, 5, 2),
+            ImmutableInstruction22c(Opcode.NEW_ARRAY, 0, 5, ImmutableTypeReference("[Ljava/lang/String;")),
+            ImmutableInstruction12x(Opcode.MOVE_OBJECT, 1, 0),
+            // Write slot 1 first via alias v1
+            ImmutableInstruction11n(Opcode.CONST_4, 2, 1),
+            ImmutableInstruction21c(Opcode.CONST_STRING, 3, ImmutableStringReference("second")),
+            ImmutableInstruction23x(Opcode.APUT_OBJECT, 3, 1, 2),
+            // Write slot 0 second via original v0
+            ImmutableInstruction11n(Opcode.CONST_4, 2, 0),
+            ImmutableInstruction21c(Opcode.CONST_STRING, 3, ImmutableStringReference("first")),
+            ImmutableInstruction23x(Opcode.APUT_OBJECT, 3, 0, 2),
+            ImmutableInstruction10x(Opcode.RETURN_VOID)
+        )
+
+        val cfg = MethodCFG(instructions)
+        val elems = DexUtils.extractStringArray(instructions, cfg, cfg.computeStringRegisters(), 9, 1)
+        assertThat(elems).containsExactly("first", "second").inOrder()
     }
 
     // ==================== Synthetic resources.arsc builder ====================
