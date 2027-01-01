@@ -50,6 +50,7 @@ class UnifiedEngine(
     private val scheduledStandaloneSnaps = HashSet<Long>(512)
 
     private val arrayOobClassId = source.classIdOf("Ljava/lang/ArrayIndexOutOfBoundsException;")
+    private val npeClassId = source.classIdOf("Ljava/lang/NullPointerException;")
     private val noSuchFieldErrorClassId = source.classIdOf("Ljava/lang/NoSuchFieldError;")
     private val noSuchMethodErrorClassId = source.classIdOf("Ljava/lang/NoSuchMethodError;")
 
@@ -164,7 +165,8 @@ class UnifiedEngine(
         for (cid in dexClasses) {
             val meta = source.classMeta(cid)
             var hasMain = false
-            var hasJsOrRetrofit = false
+            var hasJs = false
+            var hasRetrofit = false
             for (mid in meta.methodIds) {
                 val mm = source.methodMeta(mid)
                 if (mm.name == "main" && mm.isStatic &&
@@ -173,21 +175,26 @@ class UnifiedEngine(
                     hasMain = true
                     hasMainMethod = true
                 }
-                if (!hasJsOrRetrofit) {
+                if (!hasJs || !hasRetrofit) {
                     for (a in mm.annotations) {
-                        if (a.typeDescriptor == "Landroid/webkit/JavascriptInterface;" ||
-                            a.typeDescriptor.startsWith("Lretrofit2/http/")
-                        ) {
-                            hasJsOrRetrofit = true
-                            break
-                        }
+                        if (a.typeDescriptor == "Landroid/webkit/JavascriptInterface;") hasJs = true
+                        else if (a.typeDescriptor.startsWith("Lretrofit2/http/")) hasRetrofit = true
+                    }
+                }
+            }
+            if (hasJs) {
+                val desc = meta.descriptor
+                if ('$' in desc) {
+                    val outerCid = source.classIdOf(desc.substringBefore('$') + ";")
+                    if (outerCid >= 0 && source.isDefinedInDex(outerCid)) {
+                        enqueueClassScan(outerCid, depth = 1, priorityRank = 1)
                     }
                 }
             }
             when {
                 (!resources.hasManifestComponents && hasMain) || source.isSubclassOf(cid, "Landroid/app/Application;") ->
                     enqueueClassScan(cid, depth = 0, priorityRank = 0)
-                hasJsOrRetrofit || isSecurityOrCallbackType(cid) ->
+                hasJs || hasRetrofit || isSecurityOrCallbackType(cid) ->
                     enqueueClassScan(cid, depth = 1, priorityRank = 1)
                 else ->
                     enqueueClassScan(cid, depth = 2, priorityRank = 3)
@@ -297,9 +304,11 @@ class UnifiedEngine(
             }
         }
 
-        // For concrete registered components, also schedule non-overridden inherited lifecycle methods
-        // from DEX superclasses (e.g. BaseActivity.onResume inherited by MainActivity) with `this = classId`.
-        if (isRegisteredComp) {
+        // For concrete registered components and concrete Binder stubs, also schedule non-overridden
+        // inherited lifecycle/RPC methods (e.g. BaseActivity.onResume, IRemoteService$Stub.onTransact).
+        val isConcreteBinderStub = !isManifestSuper && (clsMeta.accessFlags and 0x0600) == 0 &&
+            source.isSubclassOf(classId, "Landroid/os/Binder;")
+        if (isRegisteredComp || isConcreteBinderStub) {
             val seenSigs = HashSet<Int>(declaredSigs)
             var curSuper = clsMeta.superClassId
             val visitedSupers = HashSet<Int>(8)
@@ -310,9 +319,11 @@ class UnifiedEngine(
                     if (!seenSigs.add(sig)) continue
                     val smm = source.methodMeta(smid)
                     if (!smm.hasImplementation || smm.isStatic || smm.isConstructor || smm.isClinit) continue
-                    val isXmlClick = smm.name in resources.xmlOnClickMethods &&
+                    val isXmlClick = isRegisteredComp && smm.name in resources.xmlOnClickMethods &&
                         smm.paramDescriptors.size == 1 && smm.paramDescriptors[0] == "Landroid/view/View;"
-                    if (isXmlClick || isEntrypointMethodName(smm.name)) {
+                    if (isXmlClick || (isRegisteredComp && isEntrypointMethodName(smm.name)) ||
+                        (isConcreteBinderStub && smm.name == "onTransact")
+                    ) {
                         enqueueEntrypoint(smid, depth = 1, priorityRank = 2, emitSinks = true, receiverClassId = classId)
                     }
                 }
@@ -381,7 +392,20 @@ class UnifiedEngine(
             nextAlloc = maxOf(nextAlloc, snapshot.nextAllocId)
         } else if (!meta.isStatic) {
             entryThisId = alloc()
-            initHeap = initHeap.put(entryThisId, HeapObj(concreteClassId = classId))
+            var thisFields = emptyMap<String, SymVal>()
+            if (source.isDefinedInDex(classId)) {
+                val this0Fid = source.classMeta(classId).fieldIds.firstOrNull {
+                    val fm = source.fieldMeta(it)
+                    !fm.isStatic && fm.name == "this\$0" && source.isDefinedInDex(fm.typeId)
+                }
+                if (this0Fid != null) {
+                    val outerCid = source.fieldMeta(this0Fid).typeId
+                    val outerOid = alloc()
+                    initHeap = initHeap.put(outerOid, HeapObj(concreteClassId = outerCid))
+                    thisFields = mapOf("this\$0" to SymVal.obj(outerOid))
+                }
+            }
+            initHeap = initHeap.put(entryThisId, HeapObj(concreteClassId = classId, fields = thisFields))
         } else {
             entryThisId = -1
         }
@@ -968,6 +992,9 @@ class UnifiedEngine(
 
             IrOp.ARRAY_LENGTH -> {
                 val arrVal = path.regs.getOrUnknown(ins.regB)
+                if (arrVal.isDefNull) {
+                    return throwBootException(ep, path, pc, npeClassId)
+                }
                 val knownLen = if (arrVal.objId >= 0) path.heap[arrVal.objId]?.arrayLength else null
                 val lenSym = if (knownLen != null) SymVal.intConst(knownLen.toLong()) else SymVal.INT_UNKNOWN
                 fallthrough(
@@ -1193,10 +1220,18 @@ class UnifiedEngine(
 
             IrOp.AGET -> {
                 val arrVal = path.regs.getOrUnknown(ins.regB)
+                if (arrVal.isDefNull) {
+                    return throwBootException(ep, path, pc, npeClassId)
+                }
                 val idxVal = path.regs.getOrUnknown(ins.regC)
                 val safeBounds = isProvenSafeArrayAccess(arrVal, idxVal, path.heap)
                 val arrObj = if (arrVal.objId >= 0) path.heap[arrVal.objId] else null
                 val exactIdx = idxVal.intVal?.toInt()
+                if (arrObj != null && exactIdx != null && arrObj.arrayLength != null &&
+                    (exactIdx < 0 || exactIdx >= arrObj.arrayLength)
+                ) {
+                    return throwBootException(ep, path, pc, arrayOobClassId)
+                }
                 if (arrObj == null) {
                     val out = SymVal(taint = arrVal.taint, sourceTags = arrVal.sourceTags)
                     fallthrough(
@@ -1236,6 +1271,9 @@ class UnifiedEngine(
             IrOp.APUT -> {
                 val elemVal = path.regs.getOrUnknown(ins.regA)
                 val arrVal = path.regs.getOrUnknown(ins.regB)
+                if (arrVal.isDefNull) {
+                    return throwBootException(ep, path, pc, npeClassId)
+                }
                 val idxVal = path.regs.getOrUnknown(ins.regC)
                 val safeBounds = isProvenSafeArrayAccess(arrVal, idxVal, path.heap)
                 var nextHeap = path.heap
@@ -1244,6 +1282,11 @@ class UnifiedEngine(
                     val obj = path.heap[arrVal.objId]
                     if (obj != null) {
                         val exactIdx = idxVal.intVal?.toInt()
+                        if (exactIdx != null && obj.arrayLength != null &&
+                            (exactIdx < 0 || exactIdx >= obj.arrayLength)
+                        ) {
+                            return throwBootException(ep, path, pc, arrayOobClassId)
+                        }
                         val elemTaint = DomainOps.combinedTaint(elemVal, path.heap)
                         val elemOrigin = if (elemVal.intVal != null) TaintBits.BYTE_CONSTANT else TaintBits.byteOriginOf(elemTaint)
                         val elemTags = DomainOps.combinedSourceTags(elemVal, path.heap)
@@ -1274,6 +1317,9 @@ class UnifiedEngine(
 
             IrOp.IGET -> {
                 val objVal = path.regs.getOrUnknown(ins.regB)
+                if (objVal.isDefNull) {
+                    return throwBootException(ep, path, pc, npeClassId)
+                }
                 val fid = source.resolveField(ins.refId)
                 val fMeta = source.fieldMeta(fid)
                 val obj = if (objVal.objId >= 0) path.heap[objVal.objId] else null
@@ -1313,13 +1359,17 @@ class UnifiedEngine(
                     )
                     val facts = channels.registerReader(ChannelStore.fieldKey(fid, recvCid), cont)
                     val concreteTypes = channels.registerFieldTypeReader(fid, recvCid, cont)
-                    val baseOut = localVal ?: if (objVal.objId == path.entryThisObjId && ep.preInitRan &&
+                    val rawBaseOut = localVal ?: if (objVal.objId == path.entryThisObjId && ep.preInitRan &&
                         source.isDefinedInDex(fMeta.definingClassId)
                     ) {
                         defaultFieldValue(fMeta.typeDescriptor)
                     } else {
                         SymVal.UNKNOWN
                     }
+                    // On non-fresh lifecycle/escaped objects (needChannelFallback == true), an uninitialized
+                    // null field from <init> may have been initialized by an earlier callback (e.g. onCreate),
+                    // so its fallback nullness is MAYBE_NULL rather than provably NULL.
+                    val baseOut = if (rawBaseOut.isDefNull) SymVal.UNKNOWN else rawBaseOut
                     var spawned = false
                     if (facts.isNotEmpty()) {
                         deliverNextFromList(cont, facts, 0)
@@ -1355,6 +1405,9 @@ class UnifiedEngine(
             IrOp.IPUT -> {
                 val valReg = path.regs.getOrUnknown(ins.regA)
                 val objVal = path.regs.getOrUnknown(ins.regB)
+                if (objVal.isDefNull) {
+                    return throwBootException(ep, path, pc, npeClassId)
+                }
                 val fid = source.resolveField(ins.refId)
                 val fMeta = source.fieldMeta(fid)
                 var nextHeap = path.heap
@@ -1501,6 +1554,9 @@ class UnifiedEngine(
         }
 
         val logicalArgs = extractLogicalArgs(ins.args ?: EMPTY_INTS, isStatic, mMeta.paramDescriptors, p0.regs)
+        if (!isStatic && logicalArgs.firstOrNull()?.isDefNull == true) {
+            return throwBootException(ep, p0, pc, npeClassId)
+        }
         var allocCounter = p0.nextAllocId
         val allocFn = { allocCounter++ }
 
@@ -2645,6 +2701,19 @@ class UnifiedEngine(
         return null
     }
 
+    private fun throwBootException(
+        ep: OuterItem.EntrypointQueue,
+        path: ExecPath,
+        pc: Int,
+        exClassId: Int
+    ): StepResult {
+        val exOid = path.nextAllocId
+        val exHeap = path.heap.put(exOid, HeapObj(concreteClassId = exClassId))
+        val exPath = path.copy(heap = exHeap, nextAllocId = exOid + 1)
+        unwindException(ep, exPath, pc, SymVal.obj(exOid))
+        return StepResult.YieldedOrTerminated
+    }
+
     private fun isBootExceptionSubtype(exCid: Int, handlerCid: Int): Boolean {
         if (source.isDefinedInDex(exCid)) return false
         val hDesc = source.classDescriptor(handlerCid)
@@ -2652,6 +2721,26 @@ class UnifiedEngine(
         val eDesc = source.classDescriptor(exCid)
         if (hDesc == "Ljava/lang/Exception;") {
             return eDesc.endsWith("Exception;")
+        }
+        if (hDesc == "Ljava/lang/RuntimeException;") {
+            return eDesc == "Ljava/lang/NullPointerException;" ||
+                eDesc == "Ljava/lang/ArrayIndexOutOfBoundsException;" ||
+                eDesc == "Ljava/lang/StringIndexOutOfBoundsException;" ||
+                eDesc == "Ljava/lang/IndexOutOfBoundsException;" ||
+                eDesc == "Ljava/lang/ClassCastException;" ||
+                eDesc == "Ljava/lang/IllegalArgumentException;" ||
+                eDesc == "Ljava/lang/NumberFormatException;" ||
+                eDesc == "Ljava/lang/IllegalStateException;" ||
+                eDesc == "Ljava/lang/ArithmeticException;" ||
+                eDesc == "Ljava/lang/SecurityException;" ||
+                eDesc == "Ljava/lang/UnsupportedOperationException;" ||
+                eDesc == "Ljava/lang/NegativeArraySizeException;" ||
+                eDesc == "Ljava/util/NoSuchElementException;" ||
+                eDesc == "Ljava/util/ConcurrentModificationException;"
+        }
+        if (hDesc == "Ljava/lang/IndexOutOfBoundsException;") {
+            return eDesc == "Ljava/lang/ArrayIndexOutOfBoundsException;" ||
+                eDesc == "Ljava/lang/StringIndexOutOfBoundsException;"
         }
         if (hDesc == "Ljava/lang/Error;") {
             return eDesc.endsWith("Error;")
@@ -3288,6 +3377,8 @@ class UnifiedEngine(
             source.isSubclassOf(cid, "Landroid/view/View\$OnClickListener;") ||
             source.isSubclassOf(cid, "Landroid/app/Application\$ActivityLifecycleCallbacks;") ||
             source.isSubclassOf(cid, "Landroid/content/ComponentCallbacks;") ||
+            source.isSubclassOf(cid, "Landroid/content/ComponentCallbacks2;") ||
+            source.isSubclassOf(cid, "Landroid/os/Binder;") ||
             source.isSubclassOf(cid, "Landroid/os/Handler;") ||
             source.isSubclassOf(cid, "Landroid/os/AsyncTask;") ||
             source.isSubclassOf(cid, "Landroid/content/ServiceConnection;") ||
@@ -3729,7 +3820,7 @@ class UnifiedEngine(
             "onDraw", "onMeasure", "onLayout", "onTouchEvent", "onFinishInflate", "onAttachedToWindow",
             "onClick", "onLongClick", "onCheckedChanged", "onItemClick", "onListItemClick", "onOptionsItemSelected",
             "onLocationChanged", "onStatusChanged", "onServiceConnected", "onMessageReceived",
-            "handleMessage", "doInBackground", "onPostExecute", "run", "call",
+            "handleMessage", "onTransact", "doInBackground", "onPostExecute", "run", "call",
             "query", "insert", "update", "delete", "getType", "openFile", "openAssetFile",
             "checkServerTrusted", "checkClientTrusted", "verify", "shouldOverrideUrlLoading",
             "main", "attachBaseContext", "onLowMemory", "onTrimMemory", "onConfigurationChanged",

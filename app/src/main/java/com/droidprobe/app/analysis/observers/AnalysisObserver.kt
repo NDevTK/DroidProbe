@@ -155,57 +155,80 @@ class ApkResourceContext(
                             }
                         }
 
-                        // Scan res/layout/*.xml for password EditTexts, android:onClick handlers, and custom Views/Fragments
+                        // Scan res/*.xml for FileProvider paths (including R8-shrunk res/XX.xml) and layouts
                         val entries = zip.entries()
                         while (entries.hasMoreElements()) {
                             val entry = entries.nextElement()
                             val name = entry.name
                             if (entry.isDirectory || !name.endsWith(".xml")) continue
-                            when {
-                                name.startsWith("res/layout") || (name.startsWith("res/") && !name.startsWith("res/xml") && !name.startsWith("res/drawable") && !name.startsWith("res/anim") && !name.startsWith("res/color") && !name.startsWith("res/menu")) -> {
-                                    val bytes = zip.getInputStream(entry).use { it.readBytes() }
-                                    val events = axml.parse(bytes) ?: continue
-                                    for (ev in events) {
-                                        if (ev !is AxmlParser.XmlEvent.StartElement) continue
-                                        if (isPasswordInputAttributes(ev.attributes)) {
-                                            ev.attributes["id"]?.let { parseResId(it) }?.let { passwordViewIds.add(it) }
-                                        }
-                                        ev.attributes["onClick"]?.trim()?.takeIf { it.isNotEmpty() }?.let {
-                                            arsc.resolveReference(it)?.let { resolved -> xmlOnClickMethods.add(resolved) }
-                                                ?: xmlOnClickMethods.add(it)
-                                        }
-                                        if ('.' in ev.name) {
-                                            val cid = source.classIdOf(DexBytecodeSource.javaToSmali(ev.name))
-                                            if (cid >= 0 && source.isDefinedInDex(cid)) xmlLayoutClassIds.add(cid)
-                                        }
-                                        if (ev.name == "fragment" || ev.name.endsWith("FragmentContainerView")) {
-                                            val fragCls = ev.attributes["name"] ?: ev.attributes["class"]
-                                            if (!fragCls.isNullOrEmpty() && '.' in fragCls) {
-                                                val cid = source.classIdOf(DexBytecodeSource.javaToSmali(fragCls))
-                                                if (cid >= 0 && source.isDefinedInDex(cid)) xmlLayoutClassIds.add(cid)
-                                            }
-                                        }
+                            val isExplicitFpXml = name.startsWith("res/xml") || name in fpXmlPathsByResource
+                            val isPotentialLayoutOrShrunk = name.startsWith("res/layout") ||
+                                (name.startsWith("res/") && !name.startsWith("res/xml") && !name.startsWith("res/drawable") &&
+                                    !name.startsWith("res/anim") && !name.startsWith("res/color") && !name.startsWith("res/menu"))
+                            if (!isExplicitFpXml && !isPotentialLayoutOrShrunk) continue
+
+                            val bytes = zip.getInputStream(entry).use { it.readBytes() }
+                            if (isExplicitFpXml) {
+                                val events = axml.parseIfContainsAny(bytes, FILE_PROVIDER_STRINGS) ?: continue
+                                val authorities = fpXmlPathsByResource[name]
+                                    ?: allFileProviderAuthorities.toList().ifEmpty { listOf(manifest.packageName) }
+                                for (ev in events) {
+                                    if (ev !is AxmlParser.XmlEvent.StartElement) continue
+                                    if (ev.name !in FILE_PROVIDER_TAGS) continue
+                                    val pName = arsc.resolveReference(ev.attributes["name"]) ?: ""
+                                    val pPath = arsc.resolveReference(ev.attributes["path"]) ?: ""
+                                    for (auth in authorities) {
+                                        xmlFpPaths.add(
+                                            FileProviderInfo(
+                                                authority = auth,
+                                                pathType = ev.name,
+                                                path = pPath,
+                                                name = pName
+                                            )
+                                        )
                                     }
                                 }
-                                name.startsWith("res/xml") || name in fpXmlPathsByResource -> {
-                                    val bytes = zip.getInputStream(entry).use { it.readBytes() }
-                                    val events = axml.parseIfContainsAny(bytes, FILE_PROVIDER_STRINGS) ?: continue
-                                    val authorities = fpXmlPathsByResource[name]
-                                        ?: allFileProviderAuthorities.toList().ifEmpty { listOf(manifest.packageName) }
-                                    for (ev in events) {
-                                        if (ev !is AxmlParser.XmlEvent.StartElement) continue
-                                        if (ev.name !in FILE_PROVIDER_TAGS) continue
-                                        val pName = arsc.resolveReference(ev.attributes["name"]) ?: ""
-                                        val pPath = arsc.resolveReference(ev.attributes["path"]) ?: ""
-                                        for (auth in authorities) {
-                                            xmlFpPaths.add(
-                                                FileProviderInfo(
-                                                    authority = auth,
-                                                    pathType = ev.name,
-                                                    path = pPath,
-                                                    name = pName
+                            } else {
+                                val events = axml.parse(bytes) ?: continue
+                                var isFpFile = false
+                                for (ev in events) {
+                                    if (ev !is AxmlParser.XmlEvent.StartElement) continue
+                                    if (ev.name == "paths" || ev.name in FILE_PROVIDER_TAGS) {
+                                        if (ev.name in FILE_PROVIDER_TAGS) {
+                                            isFpFile = true
+                                            val authorities = allFileProviderAuthorities.toList().ifEmpty { listOf(manifest.packageName) }
+                                            val pName = arsc.resolveReference(ev.attributes["name"]) ?: ""
+                                            val pPath = arsc.resolveReference(ev.attributes["path"]) ?: ""
+                                            for (auth in authorities) {
+                                                xmlFpPaths.add(
+                                                    FileProviderInfo(
+                                                        authority = auth,
+                                                        pathType = ev.name,
+                                                        path = pPath,
+                                                        name = pName
+                                                    )
                                                 )
-                                            )
+                                            }
+                                        }
+                                        continue
+                                    }
+                                    if (isFpFile) continue
+                                    if (isPasswordInputAttributes(ev.attributes)) {
+                                        ev.attributes["id"]?.let { parseResId(it) }?.let { passwordViewIds.add(it) }
+                                    }
+                                    ev.attributes["onClick"]?.trim()?.takeIf { it.isNotEmpty() }?.let {
+                                        arsc.resolveReference(it)?.let { resolved -> xmlOnClickMethods.add(resolved) }
+                                            ?: xmlOnClickMethods.add(it)
+                                    }
+                                    if ('.' in ev.name) {
+                                        val cid = source.classIdOf(DexBytecodeSource.javaToSmali(ev.name))
+                                        if (cid >= 0 && source.isDefinedInDex(cid)) xmlLayoutClassIds.add(cid)
+                                    }
+                                    if (ev.name == "fragment" || ev.name.endsWith("FragmentContainerView")) {
+                                        val fragCls = ev.attributes["name"] ?: ev.attributes["class"]
+                                        if (!fragCls.isNullOrEmpty() && '.' in fragCls) {
+                                            val cid = source.classIdOf(DexBytecodeSource.javaToSmali(fragCls))
+                                            if (cid >= 0 && source.isDefinedInDex(cid)) xmlLayoutClassIds.add(cid)
                                         }
                                     }
                                 }

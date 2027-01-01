@@ -402,7 +402,9 @@ class SecurityFindingObserver(
         }
 
         // 3. SMS sinks
-        if (dc == "Landroid/telephony/SmsManager;" && (mn == "sendTextMessage" || mn == "sendMultipartTextMessage" || mn == "sendDataMessage")) {
+        if ((dc == "Landroid/telephony/SmsManager;" || dc == "Landroid/telephony/gsm/SmsManager;") &&
+            (mn == "sendTextMessage" || mn == "sendMultipartTextMessage" || mn == "sendDataMessage")
+        ) {
             val msgArg = ev.args.getOrNull(3) ?: ev.args.getOrNull(4)
             val t = DomainOps.combinedTaint(msgArg, ev.heap)
             if (TaintBits.hasSensitiveData(t)) {
@@ -536,19 +538,29 @@ class SecurityFindingObserver(
             val intentVal = if (mn == "setResult") ev.args.lastOrNull() else ev.args.getOrNull(1)
             val intentObj = intentVal?.let { if (it.objId >= 0) ev.heap[it.objId] else null }
             val intentTaint = DomainOps.combinedTaint(intentVal, ev.heap)
-            val isExplicit = intentObj != null && (
-                (intentObj.flags and ObjFlags.INTENT_EXPLICIT) != 0 ||
-                    intentObj.fields.containsKey("\$pkg") ||
-                    intentObj.fields.containsKey("\$compClass")
+            val compField = intentObj?.fields?.get("\$compClass")
+            val pkgField = intentObj?.fields?.get("\$pkg")
+            val compTaint = DomainOps.combinedTaint(compField, ev.heap)
+            val pkgTaint = DomainOps.combinedTaint(pkgField, ev.heap)
+            val compTainted = TaintBits.hasAttackerInput(compTaint)
+            val pkgTainted = TaintBits.hasAttackerInput(pkgTaint)
+            val compDynamic = compTainted || (compTaint and TaintBits.EDIT_TEXT_INPUT) != 0L
+            val pkgDynamic = pkgTainted || (pkgTaint and TaintBits.EDIT_TEXT_INPUT) != 0L
+            val compClassKnown = compField != null && !compDynamic && (compField.classId >= 0 || DomainOps.stringOf(compField, ev.heap) != null)
+            val pkgKnown = pkgField != null && !pkgDynamic && (pkgField.classId >= 0 || DomainOps.stringOf(pkgField, ev.heap) != null)
+            val isExplicitPinned = intentObj != null && (
+                compClassKnown ||
+                    (compField == null && pkgKnown) ||
+                    (compField == null && pkgField == null && (intentObj.flags and ObjFlags.INTENT_EXPLICIT) != 0)
                 )
 
-            if (mn != "setResult" && !isExplicit && TaintBits.hasSensitiveData(intentTaint)) {
+            if (mn != "setResult" && !isExplicitPinned && TaintBits.hasSensitiveData(intentTaint)) {
                 val tags = DomainOps.combinedSourceTags(intentVal, ev.heap).joinToString(", ")
                 recordFinding(
                     DetectedFinding(
                         category = "SENSITIVE_DATA_IN_IMPLICIT_INTENT",
                         title = "Sensitive Data Sent via Implicit Intent",
-                        description = "Sensitive data ($tags) is broadcast/sent in an implicit Intent via $mn().",
+                        description = "Sensitive data ($tags) is broadcast/sent in an implicit or dynamically-targeted Intent via $mn().",
                         sourceClass = clsDesc,
                         sourceMethod = mName,
                         componentName = comp,
@@ -562,10 +574,12 @@ class SecurityFindingObserver(
             val flags = intentObj?.fields?.get("\$flags")?.intVal ?: 0L
             val grantsUri = (flags and 0x3L) != 0L
             val dataTainted = TaintBits.hasAttackerInput(DomainOps.combinedTaint(intentObj?.fields?.get("\$data"), ev.heap))
+            val actionTainted = TaintBits.hasAttackerInput(DomainOps.combinedTaint(intentObj?.fields?.get("\$action"), ev.heap))
+            val hasSanitizedComponent = compField != null && !compField.isDefNull && !compTainted && !pkgTainted
             val hasAttackerTarget = intentObj != null && (
-                TaintBits.hasAttackerInput(DomainOps.combinedTaint(intentObj.fields["\$compClass"], ev.heap)) ||
-                    TaintBits.hasAttackerInput(DomainOps.combinedTaint(intentObj.fields["\$pkg"], ev.heap)) ||
-                    TaintBits.hasAttackerInput(DomainOps.combinedTaint(intentObj.fields["\$action"], ev.heap)) ||
+                compTainted ||
+                    pkgTainted ||
+                    (!hasSanitizedComponent && actionTainted) ||
                     (grantsUri && dataTainted)
                 )
             if (isIncomingIntentObj || hasAttackerTarget) {
@@ -580,7 +594,7 @@ class SecurityFindingObserver(
                             DetectedFinding("INTENT_RESULT_PROXY", "Attacker-Controlled Intent Returned via setResult", "Incoming Intent flows directly into setResult().", clsDesc, mName, comp, "setResult($tags)")
                         )
                     }
-                } else {
+                } else if (hasAttackerTarget || !hasSanitizedComponent) {
                     recordFinding(
                         DetectedFinding("INTENT_REDIRECTION", "Intent Redirection via $mn", "Attacker-controlled Intent ($tags) flows into $mn(), allowing launch of arbitrary internal components.", clsDesc, mName, comp, "$mn($tags)")
                     )

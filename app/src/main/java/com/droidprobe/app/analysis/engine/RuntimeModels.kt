@@ -317,6 +317,20 @@ class RuntimeModels(
             }
             return emitOne(if (cid >= 0) SymVal.classConst(cid) else SymVal.NON_NULL_UNKNOWN)
         }
+        if (dc == "Ljava/lang/Object;" && mn == "toString" && !isStaticInvoke && args.isNotEmpty()) {
+            val recv = args[0]
+            val recvCid = if (recv.objId >= 0) ctx.heap[recv.objId]?.concreteClassId ?: -1 else -1
+            if (recvCid >= 0 && source.isDefinedInDex(recvCid) && !isBootClassLoaderOwner(source.classDescriptor(recvCid))) {
+                val dexImpl = source.resolveConcreteMethod(recvCid, source.internSignature("toString", emptyList(), "Ljava/lang/String;"))
+                if (dexImpl >= 0) return ModelOutcome.NotModeled
+            }
+            val t = DomainOps.combinedTaint(recv, ctx.heap)
+            val tags = DomainOps.combinedSourceTags(recv, ctx.heap)
+            val s = DomainOps.stringOf(recv, ctx.heap)
+            val out = if (s != null) SymVal.strConst(s, t).copy(sourceTags = tags)
+            else SymVal(nullness = Nullness.NON_NULL, taint = t, sourceTags = tags)
+            return emitOne(out.withExtraProvenance(recv.extraKeyTag, recv.extraOwnerClassId))
+        }
         if (dc == "Ljava/lang/Object;" && mn == "equals" && args.size >= 2) {
             val a0 = args[0]
             val a1 = args[1]
@@ -403,18 +417,22 @@ class RuntimeModels(
                 else SymVal(nullness = Nullness.NON_NULL, taint = eff.taint, sourceTags = eff.sourceTags)
                 return emitOne(out.withExtraProvenance(eff.extraKeyTag, eff.extraOwnerClassId))
             }
-            if (mn == "parseInt" || mn == "parseLong" || mn == "parseBoolean" || mn == "parseFloat" || mn == "parseDouble") {
+            if (mn == "parseInt" || mn == "parseLong" || mn == "parseShort" || mn == "parseByte" ||
+                mn == "parseBoolean" || mn == "parseFloat" || mn == "parseDouble"
+            ) {
                 val a0 = args.getOrNull(0)
                 val s = DomainOps.exactStringOf(a0, ctx.heap)
+                val t = DomainOps.combinedTaint(a0, ctx.heap)
+                val tags = DomainOps.combinedSourceTags(a0, ctx.heap)
                 val parsed = when (mn) {
                     "parseBoolean" -> s?.let { if (it.equals("true", ignoreCase = true)) 1L else 0L }
-                    "parseInt", "parseLong" -> s?.toLongOrNull()
+                    "parseInt", "parseLong", "parseShort", "parseByte" -> s?.toLongOrNull()
                     else -> null
                 }
-                val base = if (parsed != null && a0 != null) {
-                    SymVal.intConst(parsed, a0.taint, a0.sourceTags)
+                val base = if (parsed != null) {
+                    SymVal.intConst(parsed, t, tags)
                 } else {
-                    SymVal(nullness = Nullness.NON_NULL, taint = a0?.taint ?: 0L, sourceTags = a0?.sourceTags.orEmpty())
+                    SymVal(nullness = Nullness.NON_NULL, taint = t, sourceTags = tags)
                 }
                 return emitOne(base.withExtraProvenance(a0?.extraKeyTag, a0?.extraOwnerClassId ?: -1))
             }
@@ -1147,6 +1165,38 @@ class RuntimeModels(
             }
         }
 
+        if (dc == "Landroid/os/IBinder;" && mn == "queryLocalInterface" && args.size >= 2) {
+            val ifaceName = DomainOps.stringOf(args[1], ctx.heap)
+            if (!ifaceName.isNullOrEmpty()) {
+                val ifaceCid = source.classIdOf(DexBytecodeSource.javaToSmali(ifaceName))
+                if (ifaceCid >= 0 && source.isDefinedInDex(ifaceCid)) {
+                    val implVals = ArrayList<SymVal>(2)
+                    for (cid in source.dexClassIds) {
+                        val meta = source.classMeta(cid)
+                        if ((meta.accessFlags and 0x0600) != 0) continue
+                        if (!source.isSubclassOfId(cid, ifaceCid)) continue
+                        if (!source.isSubclassOf(cid, "Landroid/os/Binder;")) continue
+                        val oid = allocSiteId()
+                        var fields = emptyMap<String, SymVal>()
+                        val this0Fid = meta.fieldIds.firstOrNull {
+                            val fm = source.fieldMeta(it)
+                            !fm.isStatic && fm.name == "this\$0" && source.isDefinedInDex(fm.typeId)
+                        }
+                        if (this0Fid != null) {
+                            val outerCid = source.fieldMeta(this0Fid).typeId
+                            val outerOid = allocSiteId()
+                            ctx.heap = ctx.heap.put(outerOid, HeapObj(concreteClassId = outerCid))
+                            fields = mapOf("this\$0" to SymVal.obj(outerOid))
+                        }
+                        ctx.heap = ctx.heap.put(oid, HeapObj(concreteClassId = cid, fields = fields))
+                        implVals.add(SymVal.obj(oid))
+                    }
+                    if (implVals.isNotEmpty()) return emitMany(implVals)
+                }
+            }
+            return emitOne(SymVal.NULL)
+        }
+
         // ==================== 8. Android Intent & Bundle ====================
         if (dc == "Landroid/content/Intent;") {
             val res = modelIntent(rootClassId, callerClassId, mn, params, retDesc, args, ctx, allocSiteId)
@@ -1172,6 +1222,9 @@ class RuntimeModels(
         // ==================== 10. Android Context / Activity / BroadcastReceiver ====================
         if (dc in CONTEXT_OR_ACTIVITY_CLASSES && mn == "registerActivityLifecycleCallbacks" && args.size >= 2) {
             val cb = args[1]
+            if (cb.objId >= 0) {
+                ctx.updateObj(cb.objId) { it.copy(flags = it.flags and ObjFlags.FRESH_LOCAL_NEW.inv()) }
+            }
             val targets = ArrayList<Int>(7)
             for (cbMethod in ACTIVITY_LIFECYCLE_CALLBACK_METHODS) {
                 for (mid in resolveDexTargetsOnReceiver(cb, cbMethod, ctx.heap)) {
@@ -1195,6 +1248,9 @@ class RuntimeModels(
         }
         if (dc in CONTEXT_OR_ACTIVITY_CLASSES && mn == "registerComponentCallbacks" && args.size >= 2) {
             val cb = args[1]
+            if (cb.objId >= 0) {
+                ctx.updateObj(cb.objId) { it.copy(flags = it.flags and ObjFlags.FRESH_LOCAL_NEW.inv()) }
+            }
             val targets = ArrayList<Int>(3)
             for (cbMethod in COMPONENT_CALLBACK_METHODS) {
                 for (mid in resolveDexTargetsOnReceiver(cb, cbMethod, ctx.heap)) {
@@ -2134,6 +2190,12 @@ class RuntimeModels(
                 ctx.updateOrCreateObj(recv.objId, source.classIdOf(dc)) { obj ->
                     val nextStr = if (obj.stringContent != null && appStr != null) obj.stringContent + appStr else null
                     obj.copy(stringContent = nextStr, taint = obj.taint or t, sourceTags = obj.sourceTags + tags)
+                }
+                recv
+            }
+            "reverse" -> {
+                ctx.updateOrCreateObj(recv.objId, source.classIdOf(dc)) { obj ->
+                    obj.copy(stringContent = obj.stringContent?.reversed())
                 }
                 recv
             }
@@ -3131,12 +3193,11 @@ class RuntimeModels(
             }
             mn == "setComponent" -> {
                 val cnArg = args.getOrNull(1)
-                val cnObj = cnArg?.let { if (it.objId >= 0) ctx.heap[it.objId] else null }
-                if (cnObj != null) {
-                    cnObj.fields["\$pkg"]?.let { updateIntentField(recv, "\$pkg", it, ctx, ObjFlags.INTENT_EXPLICIT) }
-                    cnObj.fields["\$cls"]?.let { updateIntentField(recv, "\$compClass", it, ctx, ObjFlags.INTENT_EXPLICIT) }
-                } else {
-                    updateIntentField(recv, "\$compClass", cnArg, ctx, ObjFlags.INTENT_EXPLICIT)
+                if (cnArg != null && !cnArg.isDefNull) {
+                    val cnObj = if (cnArg.objId >= 0) ctx.heap[cnArg.objId] else null
+                    cnObj?.fields?.get("\$pkg")?.let { updateIntentField(recv, "\$pkg", it, ctx, ObjFlags.INTENT_EXPLICIT) }
+                    val clsVal = cnObj?.fields?.get("\$cls") ?: cnArg
+                    updateIntentField(recv, "\$compClass", clsVal, ctx, ObjFlags.INTENT_EXPLICIT)
                 }
                 recv
             }
