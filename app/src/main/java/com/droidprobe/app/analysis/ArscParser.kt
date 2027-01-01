@@ -143,15 +143,14 @@ object ArscParser {
         for ((resId, targetId) in idToRef) {
             if (resId in idToString) continue
             var cur = targetId
-            var hops = 0
-            while (hops < 4) {
+            val visited = HashSet<Int>()
+            while (visited.add(cur)) {
                 val direct = idToString[cur]
                 if (direct != null) {
                     idToString[resId] = direct
                     break
                 }
                 cur = idToRef[cur] ?: break
-                hops++
             }
         }
 

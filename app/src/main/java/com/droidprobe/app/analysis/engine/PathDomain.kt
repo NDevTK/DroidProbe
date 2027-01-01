@@ -1,0 +1,859 @@
+package com.droidprobe.app.analysis.engine
+
+import com.droidprobe.app.analysis.ir.ArithOp
+import com.droidprobe.app.analysis.ir.CmpCond
+import com.droidprobe.app.analysis.ir.DexBytecodeSource
+
+/**
+ * 64-bit taint & cryptographic byte-origin bitmask carried along every exact BFS path.
+ */
+object TaintBits {
+    const val NONE: Long = 0L
+
+    // --- Attacker-controlled IPC / external input (bits 0..7) ---
+    const val INTENT_EXTRA: Long = 1L shl 0
+    const val URI_INPUT: Long = 1L shl 1
+    const val PROVIDER_PARAM: Long = 1L shl 2
+    const val WEBVIEW_JS_INPUT: Long = 1L shl 3
+    const val NETWORK_INPUT: Long = 1L shl 4
+    const val CLIPBOARD_INPUT: Long = 1L shl 5
+    const val EDIT_TEXT_INPUT: Long = 1L shl 6
+    const val EXTERNAL_STORAGE_DATA: Long = 1L shl 7
+    const val ATTACKER_MASK: Long =
+        INTENT_EXTRA or URI_INPUT or PROVIDER_PARAM or WEBVIEW_JS_INPUT or NETWORK_INPUT or CLIPBOARD_INPUT
+
+    // --- Sensitive device / user data sources (bits 8..15) ---
+    const val SENSITIVE_DEVICE_ID: Long = 1L shl 8
+    const val SENSITIVE_LOCATION: Long = 1L shl 9
+    const val SENSITIVE_CONTACTS: Long = 1L shl 10
+    const val SENSITIVE_CREDENTIAL: Long = 1L shl 11
+    const val SENSITIVE_SMS_CALL_LOG: Long = 1L shl 12
+    const val SENSITIVE_ACCOUNT: Long = 1L shl 13
+    const val SENSITIVE_DATA_MASK: Long =
+        SENSITIVE_DEVICE_ID or SENSITIVE_LOCATION or SENSITIVE_CONTACTS or
+            SENSITIVE_CREDENTIAL or SENSITIVE_SMS_CALL_LOG or SENSITIVE_ACCOUNT
+
+    // --- Sanitization / validation provenance (bits 16..23) ---
+    const val CANONICAL_PATH_CHECKED: Long = 1L shl 16
+    const val URL_HOST_VALIDATED: Long = 1L shl 17
+    const val SQL_PARAMETERIZED: Long = 1L shl 18
+
+    // --- Cryptographic byte-array / key / IV / salt / seed origin (bits 24..31) ---
+    const val BYTE_CONSTANT: Long = 1L shl 24
+    const val BYTE_ZERO_INIT: Long = 1L shl 25
+    const val BYTE_INSECURE_RANDOM: Long = 1L shl 26
+    const val BYTE_PREDICTABLE_SEED: Long = 1L shl 27
+    const val BYTE_SECURE_RANDOM: Long = 1L shl 28
+    const val BYTE_UNKNOWN: Long = 1L shl 29
+    const val BYTE_ORIGIN_MASK: Long =
+        BYTE_CONSTANT or BYTE_ZERO_INIT or BYTE_INSECURE_RANDOM or
+            BYTE_PREDICTABLE_SEED or BYTE_SECURE_RANDOM or BYTE_UNKNOWN
+
+    // --- Sensitive literal / API key marker (bit 32) ---
+    const val SENSITIVE_KEY_LITERAL: Long = 1L shl 32
+
+    fun hasAttackerInput(bits: Long): Boolean = (bits and ATTACKER_MASK) != 0L
+    fun hasSensitiveData(bits: Long): Boolean = (bits and SENSITIVE_DATA_MASK) != 0L
+    fun byteOriginOf(bits: Long): Long = bits and BYTE_ORIGIN_MASK
+
+    fun highestSensitivityTier(bits: Long): Int = when {
+        (bits and (SENSITIVE_CREDENTIAL or SENSITIVE_ACCOUNT)) != 0L -> 0
+        (bits and (SENSITIVE_SMS_CALL_LOG or SENSITIVE_CONTACTS)) != 0L -> 1
+        (bits and (SENSITIVE_DEVICE_ID or SENSITIVE_LOCATION)) != 0L -> 2
+        else -> 3
+    }
+}
+
+/** Semantic object role flags attached to exact [HeapObj] instances. */
+object ObjFlags {
+    const val NONE: Int = 0
+    const val INTENT_INCOMING: Int = 1 shl 0
+    const val INTENT_EXPLICIT: Int = 1 shl 1
+    const val URI_INCOMING: Int = 1 shl 2
+    const val SHARED_PREFS: Int = 1 shl 3
+    const val FILE_EXTERNAL: Int = 1 shl 4
+    const val PASSWORD_VIEW: Int = 1 shl 5
+    const val EDIT_TEXT_VIEW: Int = 1 shl 6
+    const val WEBVIEW_JS_ENABLED: Int = 1 shl 7
+    const val WEBVIEW_FILE_ACCESS: Int = 1 shl 8
+    const val WEBVIEW_UNIVERSAL_FILE: Int = 1 shl 9
+    const val PRNG_SECURE: Int = 1 shl 10
+    const val PRNG_INSECURE: Int = 1 shl 11
+    const val PRNG_PREDICTABLE: Int = 1 shl 12
+    const val HTTP_CONNECTION: Int = 1 shl 13
+    const val FRESH_LOCAL_NEW: Int = 1 shl 14
+    const val CARRY_FIELDS: Int = 1 shl 15
+}
+
+enum class Nullness {
+    NULL,
+    NON_NULL,
+    MAYBE_NULL
+}
+
+/**
+ * Exact symbolic/concrete value held by a register, field, or array/collection slot along a
+ * single fair-BFS execution path.
+ *
+ * Zero widening, zero finite-set smashing, zero lossy joins across branches.
+ */
+data class SymVal(
+    val nullness: Nullness = Nullness.MAYBE_NULL,
+    val intVal: Long? = null,
+    val intMin: Long = Long.MIN_VALUE,
+    val intMax: Long = Long.MAX_VALUE,
+    val strVal: String? = null,
+    val objId: Int = -1,
+    val classId: Int = -1,
+    val taint: Long = TaintBits.NONE,
+    val sourceTags: Set<String> = emptySet(),
+    val extraKeyTag: String? = null,
+    val extraOwnerClassId: Int = -1
+) : Fingerprint128 {
+    private var cachedHash: Int = 0
+    private var fpComputed: Boolean = false
+    private var _fpHi: Long = 0L
+    private var _fpLo: Long = 0L
+
+    override val fpHi: Long
+        get() {
+            if (!fpComputed) computeFp()
+            return _fpHi
+        }
+
+    override val fpLo: Long
+        get() {
+            if (!fpComputed) computeFp()
+            return _fpLo
+        }
+
+    private fun computeFp() {
+        var h1 = Hash128.SEED_HI
+        var h2 = Hash128.SEED_LO
+        val pack = (nullness.ordinal.toLong()) or
+            ((if (intVal != null) 1L else 0L) shl 4) or
+            (objId.toLong() shl 8) or
+            (classId.toLong() shl 36)
+        h1 = Hash128.combineHi(h1, pack)
+        h2 = Hash128.combineLo(h2, pack)
+        if (intVal != null) {
+            h1 = Hash128.combineHi(h1, intVal)
+            h2 = Hash128.combineLo(h2, intVal)
+        }
+        if (intMin != Long.MIN_VALUE || intMax != Long.MAX_VALUE) {
+            h1 = Hash128.combineHi(h1, intMin)
+            h2 = Hash128.combineLo(h2, intMax)
+        }
+        if (strVal != null) {
+            h1 = Hash128.combineHi(h1, Hash128.stringHi(strVal))
+            h2 = Hash128.combineLo(h2, Hash128.stringLo(strVal))
+        }
+        if (taint != 0L) {
+            h1 = Hash128.combineHi(h1, taint)
+            h2 = Hash128.combineLo(h2, taint)
+        }
+        if (extraKeyTag != null) {
+            h1 = Hash128.combineHi(h1, Hash128.stringHi(extraKeyTag) xor extraOwnerClassId.toLong())
+            h2 = Hash128.combineLo(h2, Hash128.stringLo(extraKeyTag))
+        }
+        if (sourceTags.isNotEmpty()) {
+            var t1 = 0L
+            var t2 = 0L
+            for (tag in sourceTags) {
+                t1 += Hash128.stringHi(tag)
+                t2 += Hash128.stringLo(tag)
+            }
+            h1 = Hash128.combineHi(h1, t1)
+            h2 = Hash128.combineLo(h2, t2)
+        }
+        _fpHi = h1
+        _fpLo = h2
+        fpComputed = true
+    }
+
+    val isDefNull: Boolean get() = nullness == Nullness.NULL
+    val isDefNonNull: Boolean get() = nullness == Nullness.NON_NULL
+    val hasBoundedRange: Boolean get() = intMin != Long.MIN_VALUE || intMax != Long.MAX_VALUE
+
+    fun withTaint(extraTaint: Long, extraTags: Set<String> = emptySet()): SymVal {
+        if (extraTaint == 0L && extraTags.isEmpty()) return this
+        val nextTaint = taint or extraTaint
+        val nextTags = if (extraTags.isEmpty()) sourceTags else if (sourceTags.isEmpty()) extraTags else (sourceTags + extraTags)
+        return copy(taint = nextTaint, sourceTags = nextTags)
+    }
+
+    fun withExtraProvenance(key: String?, ownerClassId: Int): SymVal =
+        if (key == null) this else copy(extraKeyTag = key, extraOwnerClassId = ownerClassId)
+
+    override fun hashCode(): Int {
+        var h = cachedHash
+        if (h == 0) {
+            h = nullness.ordinal
+            h = 31 * h + (intVal?.hashCode() ?: 0)
+            h = 31 * h + intMin.hashCode()
+            h = 31 * h + intMax.hashCode()
+            h = 31 * h + (strVal?.hashCode() ?: 0)
+            h = 31 * h + objId
+            h = 31 * h + classId
+            h = 31 * h + taint.hashCode()
+            h = 31 * h + sourceTags.hashCode()
+            h = 31 * h + (extraKeyTag?.hashCode() ?: 0)
+            h = 31 * h + extraOwnerClassId
+            if (h == 0) h = 1
+            cachedHash = h
+        }
+        return h
+    }
+
+    companion object {
+        val UNKNOWN = SymVal()
+        val NULL = SymVal(nullness = Nullness.NULL)
+        val NON_NULL_UNKNOWN = SymVal(nullness = Nullness.NON_NULL)
+        val INT_UNKNOWN = SymVal(nullness = Nullness.NON_NULL)
+
+        fun intConst(v: Long, taint: Long = TaintBits.NONE, tags: Set<String> = emptySet()): SymVal =
+            SymVal(
+                nullness = Nullness.NON_NULL,
+                intVal = v,
+                intMin = v,
+                intMax = v,
+                taint = taint,
+                sourceTags = tags
+            )
+
+        fun intRange(min: Long, max: Long, taint: Long = TaintBits.NONE, tags: Set<String> = emptySet()): SymVal =
+            if (min == max) intConst(min, taint, tags)
+            else SymVal(
+                nullness = Nullness.NON_NULL,
+                intMin = min,
+                intMax = max,
+                taint = taint,
+                sourceTags = tags
+            )
+
+        fun strConst(s: String, taint: Long = TaintBits.NONE, tag: String? = null): SymVal =
+            SymVal(
+                nullness = Nullness.NON_NULL,
+                strVal = s,
+                taint = taint or TaintBits.BYTE_CONSTANT,
+                sourceTags = if (tag != null) setOf(tag) else emptySet()
+            )
+
+        fun classConst(classId: Int): SymVal =
+            SymVal(nullness = Nullness.NON_NULL, classId = classId)
+
+        fun obj(id: Int, taint: Long = TaintBits.NONE, tag: String? = null): SymVal =
+            SymVal(
+                nullness = Nullness.NON_NULL,
+                objId = id,
+                taint = taint,
+                sourceTags = if (tag != null) setOf(tag) else emptySet()
+            )
+
+        fun tainted(
+            bits: Long,
+            tag: String? = null,
+            extraKey: String? = null,
+            ownerClassId: Int = -1,
+            nullness: Nullness = Nullness.MAYBE_NULL
+        ): SymVal = SymVal(
+            nullness = nullness,
+            taint = bits,
+            sourceTags = if (tag != null) setOf(tag) else emptySet(),
+            extraKeyTag = extraKey,
+            extraOwnerClassId = ownerClassId
+        )
+    }
+}
+
+/**
+ * Exact per-object heap state along a single fair-BFS execution path.
+ *
+ * Arrays (`arrayElems`), lists (`listEntries`), and maps (`mapEntries`) are unbounded and exact
+ * with zero artificial index/entry caps.
+ */
+data class HeapObj(
+    val concreteClassId: Int,
+    val fields: Map<String, SymVal> = emptyMap(),
+    val arrayElems: PersistentIntMap<SymVal> = PersistentIntMap.empty(),
+    val arrayUnknown: SymVal? = null,
+    val arrayLength: Int? = null,
+    val mapEntries: Map<String, SymVal> = emptyMap(),
+    val mapUnknown: SymVal? = null,
+    val listEntries: List<SymVal> = emptyList(),
+    val listUnknown: SymVal? = null,
+    val taint: Long = TaintBits.NONE,
+    val sourceTags: Set<String> = emptySet(),
+    val stringContent: String? = null,
+    val flags: Int = ObjFlags.NONE,
+    val cryptoAlgo: String? = null
+) : Fingerprint128 {
+    private var cachedHash: Int = 0
+    private var fpComputed: Boolean = false
+    private var _fpHi: Long = 0L
+    private var _fpLo: Long = 0L
+
+    override val fpHi: Long
+        get() {
+            if (!fpComputed) computeFp()
+            return _fpHi
+        }
+
+    override val fpLo: Long
+        get() {
+            if (!fpComputed) computeFp()
+            return _fpLo
+        }
+
+    private fun computeFp() {
+        var h1 = Hash128.combineHi(Hash128.SEED_HI, (concreteClassId.toLong() shl 32) xor flags.toLong())
+        var h2 = Hash128.combineLo(Hash128.SEED_LO, (arrayLength ?: -1).toLong() xor taint)
+        if (taint != 0L) h1 = Hash128.combineHi(h1, taint)
+        if (stringContent != null) {
+            h1 = Hash128.combineHi(h1, Hash128.stringHi(stringContent))
+            h2 = Hash128.combineLo(h2, Hash128.stringLo(stringContent))
+        }
+        if (cryptoAlgo != null) {
+            h1 = Hash128.combineHi(h1, Hash128.stringHi(cryptoAlgo))
+            h2 = Hash128.combineLo(h2, Hash128.stringLo(cryptoAlgo))
+        }
+        if (arrayElems.isNotEmpty()) {
+            h1 = Hash128.combineHi(h1, arrayElems.fpHi)
+            h2 = Hash128.combineLo(h2, arrayElems.fpLo)
+        }
+        if (arrayUnknown != null) {
+            h1 = Hash128.combineHi(h1, arrayUnknown.fpHi)
+            h2 = Hash128.combineLo(h2, arrayUnknown.fpLo)
+        }
+        if (fields.isNotEmpty()) {
+            var f1 = 0L
+            var f2 = 0L
+            for ((k, v) in fields) {
+                f1 += Hash128.mix64(Hash128.stringHi(k) xor v.fpHi)
+                f2 += Hash128.mix64(Hash128.stringLo(k) xor v.fpLo)
+            }
+            h1 = Hash128.combineHi(h1, f1)
+            h2 = Hash128.combineLo(h2, f2)
+        }
+        if (mapEntries.isNotEmpty()) {
+            var m1 = 0L
+            var m2 = 0L
+            for ((k, v) in mapEntries) {
+                m1 += Hash128.mix64(Hash128.stringHi(k) xor v.fpHi)
+                m2 += Hash128.mix64(Hash128.stringLo(k) xor v.fpLo)
+            }
+            h1 = Hash128.combineHi(h1, m1)
+            h2 = Hash128.combineLo(h2, m2)
+        }
+        if (mapUnknown != null) {
+            h1 = Hash128.combineHi(h1, mapUnknown.fpHi)
+            h2 = Hash128.combineLo(h2, mapUnknown.fpLo)
+        }
+        if (listEntries.isNotEmpty()) {
+            for (v in listEntries) {
+                h1 = Hash128.combineHi(h1, v.fpHi)
+                h2 = Hash128.combineLo(h2, v.fpLo)
+            }
+        }
+        if (listUnknown != null) {
+            h1 = Hash128.combineHi(h1, listUnknown.fpHi)
+            h2 = Hash128.combineLo(h2, listUnknown.fpLo)
+        }
+        if (sourceTags.isNotEmpty()) {
+            var t1 = 0L
+            var t2 = 0L
+            for (tag in sourceTags) {
+                t1 += Hash128.stringHi(tag)
+                t2 += Hash128.stringLo(tag)
+            }
+            h1 = Hash128.combineHi(h1, t1)
+            h2 = Hash128.combineLo(h2, t2)
+        }
+        _fpHi = h1
+        _fpLo = h2
+        fpComputed = true
+    }
+
+    override fun hashCode(): Int {
+        var h = cachedHash
+        if (h == 0) {
+            h = concreteClassId
+            h = 31 * h + fields.hashCode()
+            h = 31 * h + arrayElems.hashCode()
+            h = 31 * h + (arrayUnknown?.hashCode() ?: 0)
+            h = 31 * h + (arrayLength ?: -1)
+            h = 31 * h + mapEntries.hashCode()
+            h = 31 * h + (mapUnknown?.hashCode() ?: 0)
+            h = 31 * h + listEntries.hashCode()
+            h = 31 * h + (listUnknown?.hashCode() ?: 0)
+            h = 31 * h + taint.hashCode()
+            h = 31 * h + sourceTags.hashCode()
+            h = 31 * h + (stringContent?.hashCode() ?: 0)
+            h = 31 * h + flags
+            h = 31 * h + (cryptoAlgo?.hashCode() ?: 0)
+            if (h == 0) h = 1
+            cachedHash = h
+        }
+        return h
+    }
+}
+
+/**
+ * Compact immutable register file backed by `Array<SymVal?>` of length `registerCount + 2`
+ * (penultimate slot = pending `MOVE_RESULT`, last slot = pending `MOVE_EXCEPTION`).
+ */
+class RegFile(val slots: Array<SymVal?>) : Fingerprint128 {
+    private var cachedHash: Int = 0
+    private var fpComputed: Boolean = false
+    private var _fpHi: Long = 0L
+    private var _fpLo: Long = 0L
+
+    override val fpHi: Long
+        get() {
+            if (!fpComputed) computeFp()
+            return _fpHi
+        }
+
+    override val fpLo: Long
+        get() {
+            if (!fpComputed) computeFp()
+            return _fpLo
+        }
+
+    private fun computeFp() {
+        var h1 = Hash128.combineHi(Hash128.SEED_HI, slots.size.toLong())
+        var h2 = Hash128.combineLo(Hash128.SEED_LO, slots.size.toLong())
+        for (i in slots.indices) {
+            val v = slots[i] ?: continue
+            h1 = Hash128.combineHi(h1, (i.toLong() shl 48) xor v.fpHi)
+            h2 = Hash128.combineLo(h2, (i.toLong() * 0x517cc1b727220a95L) xor v.fpLo)
+        }
+        _fpHi = h1
+        _fpLo = h2
+        fpComputed = true
+    }
+
+    val resultSlot: Int get() = slots.size - 2
+    val exceptionSlot: Int get() = slots.size - 1
+
+    operator fun get(reg: Int): SymVal? = if (reg in 0 until slots.size) slots[reg] else null
+
+    fun getOrUnknown(reg: Int): SymVal = get(reg) ?: SymVal.UNKNOWN
+
+    fun resultOrUnknown(): SymVal = slots[resultSlot] ?: SymVal.UNKNOWN
+
+    fun exceptionOrUnknown(): SymVal = slots[exceptionSlot] ?: SymVal.UNKNOWN
+
+    fun withReg(reg: Int, value: SymVal?): RegFile {
+        if (reg !in 0 until slots.size) return this
+        if (slots[reg] == value) return this
+        val copy = slots.copyOf()
+        copy[reg] = value
+        return RegFile(copy)
+    }
+
+    fun withResult(value: SymVal?): RegFile = withReg(resultSlot, value)
+
+    fun withException(value: SymVal?): RegFile = withReg(exceptionSlot, value)
+
+    fun liveTaintMask(): Long {
+        var mask = 0L
+        for (i in slots.indices) {
+            val v = slots[i]
+            if (v != null) mask = mask or v.taint
+        }
+        return mask
+    }
+
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is RegFile) return false
+        if (hashCode() != other.hashCode()) return false
+        return slots.contentEquals(other.slots)
+    }
+
+    override fun hashCode(): Int {
+        var h = cachedHash
+        if (h == 0) {
+            h = slots.contentHashCode()
+            if (h == 0) h = 1
+            cachedHash = h
+        }
+        return h
+    }
+
+    companion object {
+        fun empty(registerCount: Int): RegFile = RegFile(arrayOfNulls(registerCount + 2))
+    }
+}
+
+/** Immutable per-path pending crypto site records (copy-on-write across BFS forks). */
+data class PathCipherSite(
+    val classId: Int,
+    val methodName: String,
+    val algo: String,
+    val used: Boolean = false,
+    val escaped: Boolean = false
+) : Fingerprint128 {
+    override val fpHi: Long = Hash128.combineHi(
+        Hash128.combineHi(classId.toLong(), Hash128.stringHi(algo)),
+        (if (used) 1L else 0L) or (if (escaped) 2L else 0L)
+    )
+    override val fpLo: Long = Hash128.combineLo(Hash128.stringLo(methodName), Hash128.stringLo(algo))
+}
+
+data class PathIvSite(
+    val classId: Int,
+    val methodName: String,
+    val apiName: String,
+    val originBits: Long,
+    val usedInEncryptOrOther: Boolean = false,
+    val usedInDecryptOnly: Boolean = false
+) : Fingerprint128 {
+    override val fpHi: Long = Hash128.combineHi(
+        Hash128.combineHi(classId.toLong(), originBits),
+        (if (usedInEncryptOrOther) 1L else 0L) or (if (usedInDecryptOnly) 2L else 0L)
+    )
+    override val fpLo: Long = Hash128.combineLo(Hash128.stringLo(methodName), Hash128.stringLo(apiName))
+}
+
+data class PathDigestSite(
+    val classId: Int,
+    val methodName: String,
+    val algo: String,
+    val used: Boolean = false,
+    val escaped: Boolean = false
+) : Fingerprint128 {
+    override val fpHi: Long = Hash128.combineHi(
+        Hash128.combineHi(classId.toLong(), Hash128.stringHi(algo)),
+        (if (used) 1L else 0L) or (if (escaped) 2L else 0L)
+    )
+    override val fpLo: Long = Hash128.combineLo(Hash128.stringLo(methodName), Hash128.stringLo(algo))
+}
+
+data class PathCryptoState(
+    val ciphers: PersistentIntMap<PathCipherSite> = PersistentIntMap.empty(),
+    val ivs: PersistentIntMap<PathIvSite> = PersistentIntMap.empty(),
+    val digests: PersistentIntMap<PathDigestSite> = PersistentIntMap.empty()
+) : Fingerprint128 {
+    override val fpHi: Long
+        get() = Hash128.combineHi(Hash128.combineHi(ciphers.fpHi, ivs.fpHi), digests.fpHi)
+    override val fpLo: Long
+        get() = Hash128.combineLo(Hash128.combineLo(ciphers.fpLo, ivs.fpLo), digests.fpLo)
+
+    val isEmpty: Boolean
+        get() = ciphers.isEmpty() && ivs.isEmpty() && digests.isEmpty()
+
+    fun withCipher(id: Int, site: PathCipherSite): PathCryptoState = copy(ciphers = ciphers.put(id, site))
+    fun withIv(id: Int, site: PathIvSite): PathCryptoState = copy(ivs = ivs.put(id, site))
+    fun withDigest(id: Int, site: PathDigestSite): PathCryptoState = copy(digests = digests.put(id, site))
+
+    fun markCipherUsed(id: Int): PathCryptoState {
+        val prev = ciphers[id] ?: return this
+        return if (prev.used) this else copy(ciphers = ciphers.put(id, prev.copy(used = true)))
+    }
+
+    fun markCipherEscaped(id: Int): PathCryptoState {
+        val prev = ciphers[id] ?: return this
+        return if (prev.escaped) this else copy(ciphers = ciphers.put(id, prev.copy(escaped = true)))
+    }
+
+    fun markDigestUsed(id: Int): PathCryptoState {
+        val prev = digests[id] ?: return this
+        return if (prev.used) this else copy(digests = digests.put(id, prev.copy(used = true)))
+    }
+
+    fun markDigestEscaped(id: Int): PathCryptoState {
+        val prev = digests[id] ?: return this
+        return if (prev.escaped) this else copy(digests = digests.put(id, prev.copy(escaped = true)))
+    }
+
+    fun markIvUsed(id: Int, strictlyDecrypt: Boolean): PathCryptoState {
+        val prev = ivs[id] ?: return this
+        val next = if (strictlyDecrypt) {
+            if (prev.usedInDecryptOnly) return this else prev.copy(usedInDecryptOnly = true)
+        } else {
+            if (prev.usedInEncryptOrOther) return this else prev.copy(usedInEncryptOrOther = true)
+        }
+        return copy(ivs = ivs.put(id, next))
+    }
+
+    companion object {
+        val EMPTY = PathCryptoState()
+    }
+}
+
+object DomainOps {
+
+    /** Exact string value of [v] directly or from its referenced `StringBuilder`/`byte[]`/`char[]` heap object. */
+    fun stringOf(v: SymVal?, heap: PersistentIntMap<HeapObj>): String? {
+        if (v == null) return null
+        if (v.strVal != null) return v.strVal
+        if (v.objId >= 0) return heap[v.objId]?.stringContent
+        return null
+    }
+
+    /** Exact non-null string value for sound constant-folding of string predicates (`isEmpty`/`equals`). */
+    fun exactStringOf(v: SymVal?, heap: PersistentIntMap<HeapObj>): String? {
+        if (v == null || v.nullness != Nullness.NON_NULL) return null
+        return stringOf(v, heap)
+    }
+
+    /** Combined taint & crypto byte-origin bitmask across [v] and its reachable heap subgraph. */
+    fun combinedTaint(v: SymVal?, heap: PersistentIntMap<HeapObj>): Long {
+        if (v == null) return 0L
+        var bits = v.taint
+        if (v.objId < 0) return bits
+        val obj = heap[v.objId] ?: return bits
+        bits = bits or obj.taint
+        if (obj.fields.isEmpty() && obj.arrayElems.isEmpty() && obj.arrayUnknown == null &&
+            obj.mapEntries.isEmpty() && obj.mapUnknown == null && obj.listEntries.isEmpty() && obj.listUnknown == null
+        ) {
+            return bits
+        }
+        val visited = HashSet<Int>(8)
+        visited.add(v.objId)
+        val stack = ArrayList<HeapObj>(8)
+        stack.add(obj)
+        while (stack.isNotEmpty()) {
+            val cur = stack.removeAt(stack.size - 1)
+            bits = bits or cur.taint
+            fun visitChild(cv: SymVal?) {
+                if (cv == null) return
+                bits = bits or cv.taint
+                if (cv.objId >= 0 && visited.add(cv.objId)) {
+                    heap[cv.objId]?.let { stack.add(it) }
+                }
+            }
+            for (fv in cur.fields.values) visitChild(fv)
+            cur.arrayElems.forEach { _, ev -> visitChild(ev) }
+            visitChild(cur.arrayUnknown)
+            for (mv in cur.mapEntries.values) visitChild(mv)
+            visitChild(cur.mapUnknown)
+            for (lv in cur.listEntries) visitChild(lv)
+            visitChild(cur.listUnknown)
+        }
+        return bits
+    }
+
+    /** Combined provenance source tags across [v] and its reachable heap subgraph. */
+    fun combinedSourceTags(v: SymVal?, heap: PersistentIntMap<HeapObj>): Set<String> {
+        if (v == null) return emptySet()
+        if (v.objId < 0) return v.sourceTags
+        val obj = heap[v.objId] ?: return v.sourceTags
+        if (obj.fields.isEmpty() && obj.arrayElems.isEmpty() && obj.arrayUnknown == null &&
+            obj.mapEntries.isEmpty() && obj.mapUnknown == null && obj.listEntries.isEmpty() && obj.listUnknown == null
+        ) {
+            return when {
+                v.sourceTags.isEmpty() -> obj.sourceTags
+                obj.sourceTags.isEmpty() -> v.sourceTags
+                else -> v.sourceTags + obj.sourceTags
+            }
+        }
+        val out = LinkedHashSet<String>()
+        out.addAll(v.sourceTags)
+        val visited = HashSet<Int>(8)
+        visited.add(v.objId)
+        val stack = ArrayList<HeapObj>(8)
+        stack.add(obj)
+        while (stack.isNotEmpty()) {
+            val cur = stack.removeAt(stack.size - 1)
+            out.addAll(cur.sourceTags)
+            fun visitChild(cv: SymVal?) {
+                if (cv == null) return
+                out.addAll(cv.sourceTags)
+                if (cv.objId >= 0 && visited.add(cv.objId)) {
+                    heap[cv.objId]?.let { stack.add(it) }
+                }
+            }
+            for (fv in cur.fields.values) visitChild(fv)
+            cur.arrayElems.forEach { _, ev -> visitChild(ev) }
+            visitChild(cur.arrayUnknown)
+            for (mv in cur.mapEntries.values) visitChild(mv)
+            visitChild(cur.mapUnknown)
+            for (lv in cur.listEntries) visitChild(lv)
+            visitChild(cur.listUnknown)
+        }
+        return out
+    }
+
+    fun evalUnary(op: ArithOp, v: SymVal): SymVal {
+        val baseTaint = v.taint
+        val n = v.intVal ?: return SymVal(nullness = Nullness.NON_NULL, taint = baseTaint, sourceTags = v.sourceTags)
+        val res = when (op) {
+            ArithOp.NEG_INT -> (-n.toInt()).toLong()
+            ArithOp.NOT_INT -> n.toInt().inv().toLong()
+            ArithOp.NEG_LONG -> -n
+            ArithOp.NOT_LONG -> n.inv()
+            ArithOp.INT_TO_LONG -> n.toInt().toLong()
+            ArithOp.LONG_TO_INT -> n.toInt().toLong()
+            ArithOp.INT_TO_BYTE -> n.toInt().toByte().toLong()
+            ArithOp.INT_TO_CHAR -> n.toInt().toChar().code.toLong()
+            ArithOp.INT_TO_SHORT -> n.toInt().toShort().toLong()
+            else -> return SymVal(nullness = Nullness.NON_NULL, taint = baseTaint, sourceTags = v.sourceTags)
+        }
+        return SymVal.intConst(res, baseTaint, v.sourceTags)
+    }
+
+    fun evalBinary(op: ArithOp, a: SymVal, b: SymVal): SymVal {
+        val taint = a.taint or b.taint
+        val tags = if (a.sourceTags.isEmpty()) b.sourceTags else if (b.sourceTags.isEmpty()) a.sourceTags else (a.sourceTags + b.sourceTags)
+        val x = a.intVal
+        val y = b.intVal
+        if (x == null || y == null) {
+            return SymVal(nullness = Nullness.NON_NULL, taint = taint, sourceTags = tags)
+        }
+        val res = when (op) {
+            ArithOp.ADD_INT -> (x.toInt() + y.toInt()).toLong()
+            ArithOp.SUB_INT -> (x.toInt() - y.toInt()).toLong()
+            ArithOp.RSUB_INT -> (y.toInt() - x.toInt()).toLong()
+            ArithOp.MUL_INT -> (x.toInt() * y.toInt()).toLong()
+            ArithOp.DIV_INT -> if (y.toInt() != 0) (x.toInt() / y.toInt()).toLong() else return SymVal(nullness = Nullness.NON_NULL, taint = taint, sourceTags = tags)
+            ArithOp.REM_INT -> if (y.toInt() != 0) (x.toInt() % y.toInt()).toLong() else return SymVal(nullness = Nullness.NON_NULL, taint = taint, sourceTags = tags)
+            ArithOp.AND_INT -> (x.toInt() and y.toInt()).toLong()
+            ArithOp.OR_INT -> (x.toInt() or y.toInt()).toLong()
+            ArithOp.XOR_INT -> (x.toInt() xor y.toInt()).toLong()
+            ArithOp.SHL_INT -> (x.toInt() shl y.toInt()).toLong()
+            ArithOp.SHR_INT -> (x.toInt() shr y.toInt()).toLong()
+            ArithOp.USHR_INT -> (x.toInt() ushr y.toInt()).toLong()
+            ArithOp.ADD_LONG -> x + y
+            ArithOp.SUB_LONG -> x - y
+            ArithOp.MUL_LONG -> x * y
+            ArithOp.DIV_LONG -> if (y != 0L) x / y else return SymVal(nullness = Nullness.NON_NULL, taint = taint, sourceTags = tags)
+            ArithOp.REM_LONG -> if (y != 0L) x % y else return SymVal(nullness = Nullness.NON_NULL, taint = taint, sourceTags = tags)
+            ArithOp.AND_LONG -> x and y
+            ArithOp.OR_LONG -> x or y
+            ArithOp.XOR_LONG -> x xor y
+            ArithOp.SHL_LONG -> x shl y.toInt()
+            ArithOp.SHR_LONG -> x shr y.toInt()
+            ArithOp.USHR_LONG -> x ushr y.toInt()
+            ArithOp.CMP_LONG -> x.compareTo(y).toLong()
+            else -> return SymVal(nullness = Nullness.NON_NULL, taint = taint, sourceTags = tags)
+        }
+        return SymVal.intConst(res, taint, tags)
+    }
+
+    fun evalInstanceOf(v: SymVal, targetClassId: Int, heap: PersistentIntMap<HeapObj>, source: DexBytecodeSource): SymVal {
+        if (v.isDefNull) return SymVal.intConst(0L)
+        if (v.strVal != null && v.objId < 0) {
+            val strCls = source.classIdOf("Ljava/lang/String;")
+            if (strCls >= 0) {
+                return SymVal.intConst(if (source.isSubclassOfId(strCls, targetClassId)) 1L else 0L)
+            }
+        }
+        if (v.objId < 0) return SymVal.INT_UNKNOWN
+        val concreteId = heap[v.objId]?.concreteClassId ?: return SymVal.INT_UNKNOWN
+        if (concreteId < 0) return SymVal.INT_UNKNOWN
+        return SymVal.intConst(if (source.isSubclassOfId(concreteId, targetClassId)) 1L else 0L)
+    }
+
+    fun evalIfCmp(cond: CmpCond, regA: Int, regB: Int, a: SymVal, b: SymVal): Boolean? {
+        if (regA == regB) {
+            return when (cond) {
+                CmpCond.EQ, CmpCond.GE, CmpCond.LE -> true
+                CmpCond.NE, CmpCond.LT, CmpCond.GT -> false
+            }
+        }
+        val ai = a.intVal
+        val bi = b.intVal
+        if (ai != null && bi != null) {
+            val x = ai.toInt()
+            val y = bi.toInt()
+            return when (cond) {
+                CmpCond.EQ -> x == y
+                CmpCond.NE -> x != y
+                CmpCond.LT -> x < y
+                CmpCond.GE -> x >= y
+                CmpCond.GT -> x > y
+                CmpCond.LE -> x <= y
+            }
+        }
+        if (a.hasBoundedRange || b.hasBoundedRange) {
+            val aMin = a.intMin
+            val aMax = a.intMax
+            val bMin = b.intMin
+            val bMax = b.intMax
+            when (cond) {
+                CmpCond.LT -> when {
+                    aMax < bMin -> return true
+                    aMin >= bMax -> return false
+                }
+                CmpCond.LE -> when {
+                    aMax <= bMin -> return true
+                    aMin > bMax -> return false
+                }
+                CmpCond.GT -> when {
+                    aMin > bMax -> return true
+                    aMax <= bMin -> return false
+                }
+                CmpCond.GE -> when {
+                    aMin >= bMax -> return true
+                    aMax < bMin -> return false
+                }
+                CmpCond.EQ -> if (aMax < bMin || aMin > bMax) return false
+                CmpCond.NE -> if (aMax < bMin || aMin > bMax) return true
+            }
+        }
+        if (cond == CmpCond.EQ || cond == CmpCond.NE) {
+            if (a.isDefNull && b.isDefNull) return cond == CmpCond.EQ
+            if ((a.isDefNull && b.isDefNonNull) || (b.isDefNull && a.isDefNonNull)) return cond == CmpCond.NE
+            if (a.objId >= 0 && b.objId >= 0 && a.isDefNonNull && b.isDefNonNull) {
+                return if (cond == CmpCond.EQ) a.objId == b.objId else a.objId != b.objId
+            }
+            if (a.classId >= 0 && b.classId >= 0 && a.isDefNonNull && b.isDefNonNull) {
+                return if (cond == CmpCond.EQ) a.classId == b.classId else a.classId != b.classId
+            }
+        }
+        return null
+    }
+
+    fun evalIfZero(cond: CmpCond, v: SymVal): Boolean? {
+        val vi = v.intVal
+        if (vi != null) {
+            val x = vi.toInt()
+            return when (cond) {
+                CmpCond.EQ -> x == 0
+                CmpCond.NE -> x != 0
+                CmpCond.LT -> x < 0
+                CmpCond.GE -> x >= 0
+                CmpCond.GT -> x > 0
+                CmpCond.LE -> x <= 0
+            }
+        }
+        if (v.hasBoundedRange) {
+            when (cond) {
+                CmpCond.LT -> when {
+                    v.intMax < 0L -> return true
+                    v.intMin >= 0L -> return false
+                }
+                CmpCond.LE -> when {
+                    v.intMax <= 0L -> return true
+                    v.intMin > 0L -> return false
+                }
+                CmpCond.GT -> when {
+                    v.intMin > 0L -> return true
+                    v.intMax <= 0L -> return false
+                }
+                CmpCond.GE -> when {
+                    v.intMin >= 0L -> return true
+                    v.intMax < 0L -> return false
+                }
+                CmpCond.EQ -> if (0L < v.intMin || 0L > v.intMax) return false
+                CmpCond.NE -> if (0L < v.intMin || 0L > v.intMax) return true
+            }
+        }
+        if (cond == CmpCond.EQ || cond == CmpCond.NE) {
+            if (v.isDefNull) return cond == CmpCond.EQ
+            if (v.isDefNonNull && v.objId >= 0) return cond == CmpCond.NE
+            if (v.isDefNonNull && v.strVal != null) return cond == CmpCond.NE
+            if (v.isDefNonNull && v.classId >= 0) return cond == CmpCond.NE
+        }
+        return null
+    }
+
+    fun refineNonNull(regs: RegFile, reg: Int, v: SymVal): RegFile =
+        if (v.nullness == Nullness.MAYBE_NULL) regs.withReg(reg, v.copy(nullness = Nullness.NON_NULL)) else regs
+
+    fun refineNull(regs: RegFile, reg: Int, v: SymVal): RegFile =
+        if (v.nullness == Nullness.MAYBE_NULL) regs.withReg(reg, SymVal.NULL.withTaint(v.taint, v.sourceTags)) else regs
+}

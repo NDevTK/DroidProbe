@@ -36,6 +36,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
@@ -161,11 +162,11 @@ fun AnalysisScreen(
                         )
                         ActionButton(
                             icon = Icons.AutoMirrored.Filled.Send,
-                            label = if (uiState.isDexAnalyzing) "Analyzing..." else "Intent Builder",
-                            enabled = !uiState.isDexAnalyzing &&
-                                    (manifest.activities.any { it.isExported } ||
-                                            manifest.services.any { it.isExported } ||
-                                            manifest.receivers.any { it.isExported }),
+                            label = "Intent Builder",
+                            enabled = uiState.dexAnalysis != null &&
+                                (manifest.activities.any { it.isExported } ||
+                                    manifest.services.any { it.isExported } ||
+                                    manifest.receivers.any { it.isExported }),
                             onClick = { onNavigateToIntentBuilder(packageName) }
                         )
                         ActionButton(
@@ -202,13 +203,24 @@ fun AnalysisScreen(
                                 .fillMaxWidth()
                                 .padding(horizontal = 16.dp)
                         )
-                        if (uiState.dexProgress.isNotEmpty()) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
                             Text(
-                                text = uiState.dexProgress,
+                                text = uiState.dexProgress.ifEmpty { "Exploring bytecode..." },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.padding(start = 16.dp, top = 4.dp)
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
                             )
+                            TextButton(onClick = { viewModel.stopDexAnalysis() }) {
+                                Text("Stop")
+                            }
                         }
                     }
 

@@ -9,6 +9,9 @@ import com.droidprobe.app.data.model.CrossAppSummary
 import com.droidprobe.app.data.model.DexAnalysis
 import com.droidprobe.app.data.model.ManifestAnalysis
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -25,9 +28,10 @@ class AnalysisRepository(
 ) {
     companion object {
         private const val TAG = "AnalysisRepository"
+        private const val PERSIST_INTERVAL_MS = 4000L
 
         // Bump whenever analysis logic or serialized models change.
-        const val ANALYSIS_VERSION = 16
+        const val ANALYSIS_VERSION = 20
     }
 
     private val json = Json { ignoreUnknownKeys = true }
@@ -121,16 +125,20 @@ class AnalysisRepository(
         }
     }
 
-    suspend fun analyzeDex(
+    /**
+     * Stream live [DexAnalyzer.DexAnalysisUpdate] snapshots for [manifestAnalysis.packageName],
+     * serving from Room cache immediately when up-to-date, updating [dexCache] on every snapshot,
+     * and persisting the completed analysis to Room.
+     */
+    fun analyzeDexStream(
         apkPaths: List<String>,
         manifestAnalysis: ManifestAnalysis,
         versionCode: Long = 0,
         appName: String = "",
-        onProgress: ((DexAnalyzer.ProgressUpdate) -> Unit)? = null
-    ): DexAnalysis {
+        forceReanalyze: Boolean = false
+    ): Flow<DexAnalyzer.DexAnalysisUpdate> = flow {
         val packageName = manifestAnalysis.packageName
-
-        if (versionCode > 0) {
+        if (!forceReanalyze && versionCode > 0) {
             val cached = withContext(Dispatchers.IO) { dao.getAnalysisResult(packageName) }
             if (cached != null &&
                 cached.versionCode == versionCode &&
@@ -140,19 +148,64 @@ class AnalysisRepository(
                 try {
                     val dex = json.decodeFromString<DexAnalysis>(gzipDecompress(cached.dexJson))
                     dexCache[packageName] = dex
-                    return dex
+                    emit(
+                        DexAnalyzer.DexAnalysisUpdate.Snapshot(
+                            analysis = dex,
+                            phase = "Loaded from cache",
+                            isExhausted = true
+                        )
+                    )
+                    return@flow
                 } catch (e: Exception) {
                     Log.w(TAG, "Failed to decode cached DEX analysis for $packageName; re-analyzing", e)
                 }
             }
         }
 
-        return dexAnalyzer.analyze(apkPaths, manifestAnalysis, onProgress).also { dex ->
-            dexCache[packageName] = dex
-            if (versionCode > 0) {
-                persistResult(packageName, appName, versionCode, manifestAnalysis, dex = dex)
+        var latestAnalysis: DexAnalysis? = null
+        var lastPersistedAnalysis: DexAnalysis? = null
+        var lastPersistMs = System.currentTimeMillis()
+        try {
+            dexAnalyzer.analyzeStream(apkPaths, manifestAnalysis).collect { update ->
+                if (update is DexAnalyzer.DexAnalysisUpdate.Snapshot) {
+                    dexCache[packageName] = update.analysis
+                    latestAnalysis = update.analysis
+                    val now = System.currentTimeMillis()
+                    if (versionCode > 0 &&
+                        (update.isExhausted || now - lastPersistMs >= PERSIST_INTERVAL_MS)
+                    ) {
+                        persistResult(packageName, appName, versionCode, manifestAnalysis, dex = update.analysis)
+                        lastPersistedAnalysis = update.analysis
+                        lastPersistMs = now
+                    }
+                }
+                emit(update)
+            }
+        } finally {
+            val pending = latestAnalysis
+            if (versionCode > 0 && pending != null && pending !== lastPersistedAnalysis) {
+                withContext(NonCancellable) {
+                    persistResult(packageName, appName, versionCode, manifestAnalysis, dex = pending)
+                }
             }
         }
+    }
+
+    suspend fun analyzeDex(
+        apkPaths: List<String>,
+        manifestAnalysis: ManifestAnalysis,
+        versionCode: Long = 0,
+        appName: String = "",
+        onUpdate: ((DexAnalyzer.DexAnalysisUpdate) -> Unit)? = null
+    ): DexAnalysis {
+        var latestDex: DexAnalysis? = null
+        analyzeDexStream(apkPaths, manifestAnalysis, versionCode, appName).collect { update ->
+            onUpdate?.invoke(update)
+            if (update is DexAnalyzer.DexAnalysisUpdate.Snapshot) {
+                latestDex = update.analysis
+            }
+        }
+        return requireNotNull(latestDex) { "DEX analysis stream ended without emitting a snapshot" }
     }
 
     private suspend fun persistResult(
