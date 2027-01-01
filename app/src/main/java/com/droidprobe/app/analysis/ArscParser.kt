@@ -55,7 +55,7 @@ object ArscParser {
     private const val TYPE_REFERENCE = 0x01
     private const val TYPE_STRING = 0x03
 
-    private val INTERESTING_RESOURCE_TYPES = setOf("xml", "string", "raw")
+    private val INTERESTING_RESOURCE_TYPES = setOf("xml", "string", "raw", "layout")
 
     fun parseFromApks(apkPaths: List<String>): ArscData {
         if (apkPaths.size == 1) return parseFromApk(apkPaths[0])

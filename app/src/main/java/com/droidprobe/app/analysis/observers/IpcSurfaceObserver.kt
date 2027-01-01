@@ -383,10 +383,17 @@ class IpcSurfaceObserver(
         }
         val effectivePkg = pkg ?: inferPackageForComponent(comp)
         val act = intentObj?.fields?.get("\$action")?.let { DomainOps.stringOf(it, ev.heap) }
+        val cats = LinkedHashSet<String>()
+        intentObj?.listEntries?.forEach { entry ->
+            DomainOps.stringOf(entry, ev.heap)?.takeIf { it.isNotBlank() }?.let { cats.add(it) }
+        }
+        intentObj?.fields?.get("\$cat")?.let { DomainOps.stringOf(it, ev.heap) }
+            ?.takeIf { it.isNotBlank() }?.let { cats.add(it) }
         val mime = intentObj?.fields?.get("\$mime")?.let { DomainOps.stringOf(it, ev.heap) }
         val extraKeys = intentObj?.mapEntries?.keys?.filter { it != "*" }?.sorted().orEmpty()
         val carriesIncoming = TaintBits.hasAttackerInput(DomainOps.combinedTaint(intentVal, ev.heap)) ||
             ((intentObj?.flags ?: 0) and ObjFlags.INTENT_INCOMING) != 0
+        val srcComp = resolveComponentName(ev.rootClassId) ?: resolveComponentName(ev.callerClassId)
         val srcExported = resolveExportedComponentName(ev.rootClassId) ?: resolveExportedComponentName(ev.callerClassId)
 
         if (effectivePkg == null && comp == null && act == null && extraKeys.isEmpty() && !carriesIncoming) return
@@ -398,9 +405,11 @@ class IpcSurfaceObserver(
                 targetPackage = effectivePkg,
                 targetComponent = comp,
                 action = act,
+                categories = cats.sorted(),
                 extraKeys = extraKeys,
                 mimeType = mime,
                 carriesIncomingData = carriesIncoming,
+                sourceComponent = srcComp,
                 sourceExportedComponent = srcExported
             )
         )
@@ -527,15 +536,25 @@ class IpcSurfaceObserver(
         else -> null
     }
 
-    private fun isContextLikeOwner(dc: String): Boolean =
-        dc == "Landroid/content/Context;" ||
+    private fun isContextLikeOwner(dc: String): Boolean {
+        if (dc == "Landroid/content/Context;" ||
             dc == "Landroid/content/ContextWrapper;" ||
             dc == "Landroid/app/Activity;" ||
             dc == "Landroid/app/Service;" ||
             dc == "Landroid/app/Application;" ||
             dc == "Landroid/app/Fragment;" ||
             dc == "Landroidx/fragment/app/Fragment;" ||
+            dc == "Landroid/support/v4/app/Fragment;" ||
             dc == "Landroidx/core/content/ContextCompat;"
+        ) return true
+        val cid = source.classIdOf(dc)
+        return cid >= 0 && (
+            source.isSubclassOf(cid, "Landroid/content/Context;") ||
+                source.isSubclassOf(cid, "Landroid/app/Activity;") ||
+                source.isSubclassOf(cid, "Landroid/app/Service;") ||
+                source.isSubclassOf(cid, "Landroid/app/Application;")
+            )
+    }
 
     // ==================== Snapshot Projections ====================
 
@@ -666,9 +685,10 @@ class IpcSurfaceObserver(
         )
 
         private val OUTGOING_LAUNCH_METHODS = setOf(
-            "startActivity", "startActivityForResult",
+            "startActivity", "startActivityForResult", "startActivityAsUser",
             "startService", "startForegroundService",
-            "sendBroadcast", "sendOrderedBroadcast",
+            "sendBroadcast", "sendOrderedBroadcast", "sendBroadcastAsUser", "sendOrderedBroadcastAsUser",
+            "sendStickyBroadcast", "sendStickyOrderedBroadcast", "sendStickyBroadcastAsUser",
             "bindService"
         )
     }

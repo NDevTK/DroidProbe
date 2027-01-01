@@ -9,7 +9,14 @@ package com.droidprobe.app.analysis.engine
 class ChannelStore {
 
     /** Strongly typed channel identifier. */
-    data class ChannelKey(val kind: Int, val idA: Int, val idB: Int, val strA: String?, val strB: String?)
+    data class ChannelKey(
+        val kind: Int,
+        val idA: Int,
+        val idB: Int,
+        val strA: String?,
+        val strB: String?,
+        val idC: Int = -1
+    )
 
     /** Heap-independent exact value published across callbacks/components. */
     data class ChannelFact(
@@ -19,6 +26,8 @@ class ChannelStore {
         val flags: Int = ObjFlags.NONE,
         val mapEntries: Map<String, SymVal> = emptyMap(),
         val fields: Map<String, SymVal> = emptyMap(),
+        val listEntries: List<Pair<SymVal, Int>> = emptyList(),
+        val hasExactList: Boolean = false,
         val cryptoAlgo: String? = null,
         val arrayLength: Int? = null
     )
@@ -28,23 +37,22 @@ class ChannelStore {
 
     private val factsByKey = HashMap<ChannelKey, LinkedHashSet<ChannelFact>>(512)
     private val readersByKey = HashMap<ChannelKey, LinkedHashSet<ReaderContinuation>>(512)
-    private val fieldConcreteTypes = HashMap<Long, LinkedHashSet<Int>>(256)
-    private val fieldTypeReaders = HashMap<Long, LinkedHashSet<ReaderContinuation>>(256)
 
     // Component lifecycle & IPC metadata tables
     private val instantiatedClasses = HashSet<Int>(512)
     private val dynamicReceiverClasses = HashSet<Int>(32)
+    private val jsBridgeClasses = HashSet<Int>(16)
     private val registeredListenerClasses = HashSet<Int>(64)
     private val clearedListenerClasses = HashSet<Int>(32)
     private val messengerHandlersByService = HashMap<Int, MutableSet<Int>>(16)
     private val boundServicesByCaller = HashMap<Int, MutableSet<Int>>(16)
     private val activityResultCallersByTarget = HashMap<Int, MutableSet<Int>>(16)
+    private val activityResultTargetKeysByTarget = HashMap<Int, MutableSet<String>>(16)
+    private val activityResultBouncesIncoming = HashSet<Int>(16)
+    private val activityResultSentExtrasByTarget = HashMap<Int, MutableSet<Pair<Int, String>>>(16)
     private val prefChangeListenersByFile = HashMap<String, MutableSet<Int>>(16)
     private val retrofitBaseUrls = LinkedHashSet<String>()
     private val retrofitBaseUrlsByInterface = HashMap<Int, MutableSet<String>>()
-
-    private fun fieldTypeSlot(fieldId: Int, receiverClassId: Int): Long =
-        (fieldId.toLong() shl 32) or (receiverClassId.toLong() and 0xFFFFFFFFL)
 
     /** Result of publishing a brand-new exact [fact] at 0-based [factIndex] with waiting [readers]. */
     data class PublishResult(
@@ -85,36 +93,6 @@ class ChannelStore {
 
     fun readFacts(key: ChannelKey): List<ChannelFact> = factsByKey[key]?.toList().orEmpty()
 
-    /** Records exact concrete class IDs observed being written to `(fieldId, receiverClassId)`. */
-    fun recordFieldConcreteType(
-        fieldId: Int,
-        receiverClassId: Int,
-        v: SymVal,
-        heap: PersistentIntMap<HeapObj>
-    ): Pair<Int, List<ReaderContinuation>>? {
-        if (v.objId < 0) return null
-        val cid = heap[v.objId]?.concreteClassId ?: -1
-        if (cid < 0) return null
-        val slot = fieldTypeSlot(fieldId, receiverClassId)
-        val set = fieldConcreteTypes.getOrPut(slot) { LinkedHashSet() }
-        if (!set.add(cid)) return null
-        val readers = fieldTypeReaders[slot]?.toList().orEmpty()
-        return cid to readers
-    }
-
-    fun registerFieldTypeReader(
-        fieldId: Int,
-        receiverClassId: Int,
-        continuation: ReaderContinuation
-    ): List<Int> {
-        val slot = fieldTypeSlot(fieldId, receiverClassId)
-        fieldTypeReaders.getOrPut(slot) { LinkedHashSet() }.add(continuation)
-        return fieldConcreteTypes[slot]?.toList().orEmpty()
-    }
-
-    fun fieldConcreteTypesOf(fieldId: Int, receiverClassId: Int = -1): Set<Int> =
-        fieldConcreteTypes[fieldTypeSlot(fieldId, receiverClassId)].orEmpty()
-
     fun recordInstantiated(classId: Int) {
         if (classId >= 0) instantiatedClasses.add(classId)
     }
@@ -126,6 +104,12 @@ class ChannelStore {
     }
 
     fun isDynamicReceiver(classId: Int): Boolean = classId in dynamicReceiverClasses
+
+    fun recordJsBridge(classId: Int) {
+        if (classId >= 0) jsBridgeClasses.add(classId)
+    }
+
+    fun isJsBridge(classId: Int): Boolean = classId in jsBridgeClasses
 
     fun markListenerRegistered(classId: Int) {
         if (classId >= 0) registeredListenerClasses.add(classId)
@@ -164,6 +148,31 @@ class ChannelStore {
 
     fun activityResultCallersFor(targetClassId: Int): Set<Int> =
         activityResultCallersByTarget[targetClassId].orEmpty()
+
+    fun recordActivityResultTargetKey(targetClassId: Int, extraKey: String) {
+        if (targetClassId >= 0) {
+            activityResultTargetKeysByTarget.getOrPut(targetClassId) { LinkedHashSet() }.add(extraKey)
+        }
+    }
+
+    fun activityResultTargetKeysFor(targetClassId: Int): Set<String> =
+        activityResultTargetKeysByTarget[targetClassId].orEmpty()
+
+    fun recordActivityResultBouncesIncoming(targetClassId: Int) {
+        if (targetClassId >= 0) activityResultBouncesIncoming.add(targetClassId)
+    }
+
+    fun doesActivityResultBounceIncoming(targetClassId: Int): Boolean =
+        targetClassId in activityResultBouncesIncoming
+
+    fun recordActivityResultSentExtra(callerClassId: Int, targetClassId: Int, extraKey: String) {
+        if (callerClassId >= 0 && targetClassId >= 0) {
+            activityResultSentExtrasByTarget.getOrPut(targetClassId) { LinkedHashSet() }.add(callerClassId to extraKey)
+        }
+    }
+
+    fun activityResultSentExtrasFor(targetClassId: Int): Set<Pair<Int, String>> =
+        activityResultSentExtrasByTarget[targetClassId].orEmpty()
 
     fun registerPrefChangeListener(fileName: String, listenerClassId: Int) {
         if (listenerClassId >= 0) {
@@ -213,20 +222,36 @@ class ChannelStore {
             }
             out
         } else emptyMap()
-        val flatFields = if (obj != null && (obj.flags and ObjFlags.CARRY_FIELDS) != 0 && obj.fields.isNotEmpty()) {
+        val carryAllFields = obj != null && (obj.flags and ObjFlags.CARRY_FIELDS) != 0
+        val carryScalarFields = obj != null && (obj.flags and ObjFlags.FRESH_LOCAL_NEW) != 0
+        val flatFields = if (obj != null && (carryAllFields || carryScalarFields) && obj.fields.isNotEmpty()) {
             val out = LinkedHashMap<String, SymVal>(obj.fields.size)
             for ((k, fv) in obj.fields) {
-                if (!k.startsWith("$")) out[k] = flattenShallowVal(fv, heap)
+                if (k.startsWith("$")) continue
+                if (carryAllFields || fv.objId < 0) {
+                    out[k] = flattenShallowVal(fv, heap)
+                }
             }
             out
         } else emptyMap()
+        val flatList = if (obj != null && obj.listEntries.isNotEmpty()) {
+            obj.listEntries.map { lv ->
+                val lCid = if (lv.objId >= 0) heap[lv.objId]?.concreteClassId ?: -1 else -1
+                flattenShallowVal(lv, heap) to lCid
+            }
+        } else emptyList()
+        val hasExactList = obj != null &&
+            (obj.flags and ObjFlags.FRESH_LOCAL_NEW) != 0 &&
+            obj.listUnknown == null
         return ChannelFact(
             value = flatVal,
             concreteClassId = obj?.concreteClassId ?: -1,
             stringContent = obj?.stringContent,
-            flags = obj?.flags ?: ObjFlags.NONE,
+            flags = (obj?.flags ?: ObjFlags.NONE) and ObjFlags.PREINIT_CONSTRUCTED.inv(),
             mapEntries = flatMap,
             fields = flatFields,
+            listEntries = flatList,
+            hasExactList = hasExactList,
             cryptoAlgo = obj?.cryptoAlgo,
             arrayLength = obj?.arrayLength
         )
@@ -264,11 +289,16 @@ class ChannelStore {
         private const val KIND_PREF_CHANGED = 15
         private const val KIND_MESSENGER_SERVICE = 16
         private const val KIND_MESSENGER_CALLER = 17
+        private const val KIND_ACTIVITY_TARGET_RESULT = 18
+        private const val KIND_ACTIVITY_CALL_EXTRA = 19
 
-        fun fieldKey(fieldId: Int, receiverClassId: Int = -1) = ChannelKey(KIND_FIELD, fieldId, receiverClassId, null, null)
+        fun fieldKey(fieldId: Int, receiverClassId: Int = -1, ownerScopeId: Int = -1) =
+            ChannelKey(KIND_FIELD, fieldId, receiverClassId, null, null, ownerScopeId)
         fun intentExtraKey(componentName: String, extraKey: String) = ChannelKey(KIND_INTENT_EXTRA, 0, -1, componentName, extraKey)
         fun actionExtraKey(action: String, extraKey: String) = ChannelKey(KIND_ACTION_EXTRA, 0, -1, action, extraKey)
         fun activityResultKey(activityClassId: Int, extraKey: String) = ChannelKey(KIND_ACTIVITY_RESULT, activityClassId, -1, extraKey, null)
+        fun activityTargetResultKey(targetClassId: Int, extraKey: String) = ChannelKey(KIND_ACTIVITY_TARGET_RESULT, targetClassId, -1, extraKey, null)
+        fun activityCallExtraKey(callerClassId: Int, targetClassId: Int, extraKey: String) = ChannelKey(KIND_ACTIVITY_CALL_EXTRA, callerClassId, targetClassId, extraKey, null)
         fun savedStateKey(classId: Int, key: String) = ChannelKey(KIND_SAVED_STATE, classId, -1, key, null)
         fun prefKey(fileName: String, key: String) = ChannelKey(KIND_PREF, 0, -1, fileName, key)
         fun prefAnyKey(key: String) = ChannelKey(KIND_PREF_ANY, 0, -1, key, null)

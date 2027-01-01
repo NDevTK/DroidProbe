@@ -2,9 +2,13 @@ package com.droidprobe.app.analysis
 
 import com.droidprobe.app.analysis.engine.ChannelStore
 import com.droidprobe.app.analysis.engine.DomainOps
+import com.droidprobe.app.analysis.engine.DoubleRange
 import com.droidprobe.app.analysis.engine.HeapObj
 import com.droidprobe.app.analysis.engine.Nullness
+import com.droidprobe.app.analysis.engine.ObjFlags
 import com.droidprobe.app.analysis.engine.PersistentIntMap
+import com.droidprobe.app.analysis.engine.RegFile
+import com.droidprobe.app.analysis.engine.SummaryMemoizer
 import com.droidprobe.app.analysis.engine.SymVal
 import com.droidprobe.app.analysis.engine.TaintBits
 import com.droidprobe.app.analysis.ir.ArithOp
@@ -313,4 +317,158 @@ class UnifiedEngineUnitTest {
         assertTrue("CROSS_APP_PERMISSION_BYPASS" in categories)
         assertTrue("CROSS_APP_TASK_HIJACKING" in categories)
     }
+
+    @Test
+    fun `DomainOps evaluates IEEE-754 DoubleRange comparisons and branch refinement accurately`() {
+        val unitRand = SymVal(
+            nullness = Nullness.NON_NULL,
+            fpRange = DoubleRange(0.0, 1.0, minExclusive = false, maxExclusive = true)
+        )
+        val zero = SymVal.intConst(java.lang.Double.doubleToRawLongBits(0.0))
+        val half = SymVal.intConst(java.lang.Double.doubleToRawLongBits(0.5))
+        val one = SymVal.intConst(java.lang.Double.doubleToRawLongBits(1.0))
+
+        // [0.0, 1.0) is strictly less than 1.0 and >= 0.0
+        assertEquals(-1L, DomainOps.evalBinary(ArithOp.CMPG_DOUBLE, unitRand, one).intVal)
+        val cmpZero = DomainOps.evalBinary(ArithOp.CMPL_DOUBLE, unitRand, zero)
+        assertNull(cmpZero.intVal)
+        assertEquals(0L, cmpZero.intMin)
+        assertEquals(1L, cmpZero.intMax)
+
+        // [0.0, 1.0) vs 0.5 is indeterminate until refined by branch condition
+        val cmpHalf = DomainOps.evalBinary(ArithOp.CMPG_DOUBLE, unitRand, half)
+        assertNull(cmpHalf.intVal)
+        assertEquals(-1L, cmpHalf.intMin)
+        assertEquals(1L, cmpHalf.intMax)
+
+        val regs = RegFile(arrayOf(unitRand, half))
+        val ltHalf = DomainOps.refineCmpOrigin(regs, CmpCond.LT, ArithOp.CMPG_DOUBLE, 0, 1)
+        val ltRange = ltHalf[0]?.fpRange
+        assertNotNull(ltRange)
+        assertEquals(0.0, ltRange!!.min, 0.0)
+        assertEquals(0.5, ltRange.max, 0.0)
+        assertTrue(ltRange.maxExclusive)
+        assertEquals(-1L, DomainOps.evalBinary(ArithOp.CMPG_DOUBLE, ltHalf[0]!!, half).intVal)
+
+        val gtHalf = DomainOps.refineCmpOrigin(regs, CmpCond.GT, ArithOp.CMPL_DOUBLE, 0, 1)
+        val gtRange = gtHalf[0]?.fpRange
+        assertNotNull(gtRange)
+        assertEquals(0.5, gtRange!!.min, 0.0)
+        assertTrue(gtRange.minExclusive)
+        assertEquals(1.0, gtRange.max, 0.0)
+        assertEquals(1L, DomainOps.evalBinary(ArithOp.CMPL_DOUBLE, gtHalf[0]!!, half).intVal)
+    }
+
+    @Test
+    fun `SummaryMemoizer extractTemplate rejects pre-existing external object references to preserve identity`() {
+        val heap = PersistentIntMap.empty<HeapObj>()
+            .put(1, HeapObj(concreteClassId = 10)) // receiver `this`
+            .put(2, HeapObj(concreteClassId = 20)) // pre-existing external object (< entryNextAllocId)
+            .put(5, HeapObj(concreteClassId = 30)) // freshly allocated inside callee (>= entryNextAllocId)
+
+        // Returning or storing a pre-existing non-this object must abort template extraction
+        assertNull(
+            SummaryMemoizer.extractTemplate(
+                heap = heap,
+                pinnedThisObjId = 1,
+                returnVal = SymVal.obj(2),
+                thisFieldsWritten = emptyMap(),
+                writtenStatics = emptyList(),
+                entryNextAllocId = 5
+            )
+        )
+        assertNull(
+            SummaryMemoizer.extractTemplate(
+                heap = heap,
+                pinnedThisObjId = 1,
+                returnVal = SymVal.UNKNOWN,
+                thisFieldsWritten = mapOf("cached" to SymVal.obj(2)),
+                writtenStatics = emptyList(),
+                entryNextAllocId = 5
+            )
+        )
+
+        // Returning pinned `this` or a newly allocated object succeeds cleanly
+        val selfTpl = SummaryMemoizer.extractTemplate(
+            heap = heap,
+            pinnedThisObjId = 1,
+            returnVal = SymVal.obj(1),
+            thisFieldsWritten = mapOf("fresh" to SymVal.obj(5)),
+            writtenStatics = emptyList(),
+            entryNextAllocId = 5
+        )
+        assertNotNull(selfTpl)
+        assertEquals(SummaryMemoizer.TEMPLATE_THIS_ID, selfTpl!!.returnVal.objId)
+        assertEquals(0, selfTpl.thisFieldsWritten["fresh"]?.objId)
+        assertEquals(1, selfTpl.templateObjs.size)
+        assertEquals(30, selfTpl.templateObjs[0].concreteClassId)
+    }
+
+    @Test
+    fun `ChannelStore scopes fields by ownerScopeId, preserves FRESH_LOCAL_NEW scalars and exact typed lists, and strips PREINIT_CONSTRUCTED`() {
+        val channels = ChannelStore()
+        val keyCompA = ChannelStore.fieldKey(fieldId = 10, receiverClassId = 20, ownerScopeId = 100)
+        val keyCompB = ChannelStore.fieldKey(fieldId = 10, receiverClassId = 20, ownerScopeId = 200)
+        assertNotEquals(keyCompA, keyCompB)
+
+        val elemObj = HeapObj(concreteClassId = 77, stringContent = "item")
+        val nestedObj = HeapObj(concreteClassId = 88)
+        val mapObj = HeapObj(
+            concreteClassId = 55,
+            flags = ObjFlags.FRESH_LOCAL_NEW or ObjFlags.PREINIT_CONSTRUCTED,
+            fields = mapOf(
+                "mSize" to SymVal.intConst(0L),
+                "\$internal" to SymVal.intConst(99L),
+                "nested" to SymVal.obj(3)
+            ),
+            listEntries = listOf(SymVal.obj(2)),
+            listUnknown = null
+        )
+        val heap = PersistentIntMap.empty<HeapObj>()
+            .put(1, mapObj)
+            .put(2, elemObj)
+            .put(3, nestedObj)
+
+        val pub = channels.publish(keyCompA, SymVal.obj(1), heap)
+        assertNotNull(pub)
+        val fact = pub!!.fact
+        assertEquals(0, fact.flags and ObjFlags.PREINIT_CONSTRUCTED)
+        assertEquals(ObjFlags.FRESH_LOCAL_NEW, fact.flags and ObjFlags.FRESH_LOCAL_NEW)
+        assertEquals(0L, fact.fields["mSize"]?.intVal)
+        assertNull(fact.fields["\$internal"])
+        assertNull(fact.fields["nested"])
+        assertTrue(fact.hasExactList)
+        assertEquals(1, fact.listEntries.size)
+        assertEquals("item", fact.listEntries[0].first.strVal)
+        assertEquals(77, fact.listEntries[0].second)
+        assertTrue(channels.readFacts(keyCompB).isEmpty())
+
+        // Reactive activity-result bounce tracking
+        channels.recordActivityResultSentExtra(callerClassId = 1, targetClassId = 2, extraKey = "secret")
+        assertFalse(channels.doesActivityResultBounceIncoming(2))
+        channels.recordActivityResultBouncesIncoming(2)
+        assertTrue(channels.doesActivityResultBounceIncoming(2))
+        assertEquals(setOf(1 to "secret"), channels.activityResultSentExtrasFor(2))
+        assertNotEquals(
+            ChannelStore.activityTargetResultKey(2, "secret"),
+            ChannelStore.activityCallExtraKey(1, 2, "secret")
+        )
+    }
+
+    @Test
+    fun `OutgoingIntentInfo preserves sourceComponent and categories for intra-app ICC resolution`() {
+        val intent = OutgoingIntentInfo(
+            sourceClass = "Lcom/example/app/Utils;",
+            sourceMethod = "startIntent",
+            launchMethod = "startActivity",
+            action = "action.first.ctx",
+            categories = listOf("category.ctx"),
+            extraKeys = listOf("payload"),
+            sourceComponent = "com.example.app.Source3WithCtx"
+        )
+        assertEquals("com.example.app.Source3WithCtx", intent.sourceComponent)
+        assertEquals(listOf("category.ctx"), intent.categories)
+        assertEquals("action.first.ctx", intent.action)
+    }
 }
+

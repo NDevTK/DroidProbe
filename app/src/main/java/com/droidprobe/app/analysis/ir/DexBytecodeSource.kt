@@ -247,6 +247,9 @@ class DexBytecodeSource private constructor(
             }
             return existing
         }
+        val supId = if (!isDefinedInDex) {
+            BOOTCLASSPATH_SUPER[descriptor]?.let { internClassStub(it, false) } ?: -1
+        } else -1
         val id = classes.size
         classToId[descriptor] = id
         classes.add(
@@ -254,7 +257,7 @@ class DexBytecodeSource private constructor(
                 classId = id,
                 descriptor = descriptor,
                 isDefinedInDex = isDefinedInDex,
-                superClassId = -1,
+                superClassId = supId,
                 interfaceIds = EMPTY_INTS,
                 accessFlags = 0,
                 methodIds = EMPTY_INTS,
@@ -405,6 +408,7 @@ class DexBytecodeSource private constructor(
     fun fieldCount(): Int = fields.size
 
     fun classIdOf(descriptor: String): Int = classToId[descriptor] ?: -1
+    fun internClassId(descriptor: String): Int = internClassStub(descriptor, isDefinedInDex = false)
     fun classMeta(classId: Int): IrClassMeta = classes[classId]
     fun classDescriptor(classId: Int): String = classes[classId].descriptor
     fun isDefinedInDex(classId: Int): Boolean = classId in classes.indices && classes[classId].isDefinedInDex
@@ -600,29 +604,6 @@ class DexBytecodeSource private constructor(
             }
             for (parentIface in classes[ifaceId].interfaceIds) {
                 if (seenIface.add(parentIface)) ifaceQueue.add((depth + 1) to parentIface)
-            }
-        }
-
-        // 3. Interface / abstract method: check if there is a unique concrete non-AIDL-proxy implementor in DEX
-        if (classes[startClassId].isDefinedInDex) {
-            val queue = PriorityQueue<Pair<Int, Int>>(compareBy<Pair<Int, Int>> { it.first }.thenBy { it.second })
-            val seenSub = HashSet<Int>(8)
-            seenSub.add(startClassId)
-            directSubtypes[startClassId]?.forEach { if (seenSub.add(it)) queue.add(1 to it) }
-            var foundId = -1
-            var matchCount = 0
-            while (queue.isNotEmpty() && matchCount <= 1) {
-                val (depth, subId) = queue.poll()!!
-                val mid = methodKeyToId[packKey(subId, sigId)]
-                if (mid != null && methods[mid].hasImplementation && !isBinderTransactProxy(mid)) {
-                    foundId = mid
-                    matchCount++
-                }
-                directSubtypes[subId]?.forEach { if (seenSub.add(it)) queue.add((depth + 1) to it) }
-            }
-            if (matchCount == 1) {
-                resolveMethodCache[key] = foundId
-                return foundId
             }
         }
 
@@ -900,7 +881,14 @@ class DexBytecodeSource private constructor(
 
             Opcode.CMP_LONG, Opcode.CMPL_FLOAT, Opcode.CMPG_FLOAT, Opcode.CMPL_DOUBLE, Opcode.CMPG_DOUBLE -> {
                 val three = ins as ThreeRegisterInstruction
-                val ao = if (op == Opcode.CMP_LONG) ArithOp.CMP_LONG else ArithOp.OTHER
+                val ao = when (op) {
+                    Opcode.CMP_LONG -> ArithOp.CMP_LONG
+                    Opcode.CMPL_FLOAT -> ArithOp.CMPL_FLOAT
+                    Opcode.CMPG_FLOAT -> ArithOp.CMPG_FLOAT
+                    Opcode.CMPL_DOUBLE -> ArithOp.CMPL_DOUBLE
+                    Opcode.CMPG_DOUBLE -> ArithOp.CMPG_DOUBLE
+                    else -> ArithOp.OTHER
+                }
                 IrInstr(IrOp.CMP, regA = three.registerA, regB = three.registerB, regC = three.registerC, arithOp = ao)
             }
 
@@ -1326,5 +1314,28 @@ class DexBytecodeSource private constructor(
                 bytes[1] == 'e'.code.toByte() &&
                 bytes[2] == 'x'.code.toByte() &&
                 bytes[3] == '\n'.code.toByte()
+
+        /** True Android OS component bootclasspath inheritance edges absent from DEX bytecode. */
+        private val BOOTCLASSPATH_SUPER: Map<String, String> = mapOf(
+            "Landroid/app/IntentService;" to "Landroid/app/Service;",
+            "Landroid/app/job/JobService;" to "Landroid/app/Service;",
+            "Landroid/accessibilityservice/AccessibilityService;" to "Landroid/app/Service;",
+            "Landroid/net/VpnService;" to "Landroid/app/Service;",
+            "Landroid/inputmethodservice/InputMethodService;" to "Landroid/app/Service;",
+            "Landroid/service/notification/NotificationListenerService;" to "Landroid/app/Service;",
+            "Landroid/service/quicksettings/TileService;" to "Landroid/app/Service;",
+            "Landroid/service/dreams/DreamService;" to "Landroid/app/Service;",
+            "Landroid/service/wallpaper/WallpaperService;" to "Landroid/app/Service;",
+            "Landroid/nfc/cardemulation/HostApduService;" to "Landroid/app/Service;",
+            "Landroid/service/media/MediaBrowserService;" to "Landroid/app/Service;",
+            "Landroid/app/ListActivity;" to "Landroid/app/Activity;",
+            "Landroid/app/ExpandableListActivity;" to "Landroid/app/Activity;",
+            "Landroid/app/ActivityGroup;" to "Landroid/app/Activity;",
+            "Landroid/app/TabActivity;" to "Landroid/app/ActivityGroup;",
+            "Landroid/app/NativeActivity;" to "Landroid/app/Activity;",
+            "Landroid/app/AliasActivity;" to "Landroid/app/Activity;",
+            "Landroid/accounts/AccountAuthenticatorActivity;" to "Landroid/app/Activity;",
+            "Landroid/preference/PreferenceActivity;" to "Landroid/app/ListActivity;"
+        )
     }
 }

@@ -256,22 +256,34 @@ internal object SummaryMemoizer {
         return out
     }
 
-    /** Extracts a compact template subgraph remapping `pinnedThisObjId -> TEMPLATE_THIS_ID` and others to `0..n-1`. */
+    /**
+     * Extracts a compact template subgraph remapping `pinnedThisObjId -> TEMPLATE_THIS_ID` and
+     * newly allocated objects (`oid >= entryNextAllocId`) to `0..n-1`.
+     * Returns `null` if the template would need to clone a pre-existing external object
+     * (`0 <= oid < entryNextAllocId && oid != pinnedThisObjId`), which would violate Java
+     * reference identity (`==`) and aliasing (e.g. static `Enum` constants or singletons).
+     */
     fun extractTemplate(
         heap: PersistentIntMap<HeapObj>,
         pinnedThisObjId: Int,
         returnVal: SymVal,
         thisFieldsWritten: Map<String, SymVal>,
-        writtenStatics: List<Pair<Int, SymVal>>
-    ): ExtractedTemplate {
+        writtenStatics: List<Pair<Int, SymVal>>,
+        entryNextAllocId: Int = 0
+    ): ExtractedTemplate? {
         val oidToLocal = HashMap<Int, Int>(16)
         if (pinnedThisObjId >= 0) oidToLocal[pinnedThisObjId] = TEMPLATE_THIS_ID
         val orderedOldIds = ArrayList<Int>(16)
+        var escapedPreExisting = false
 
         fun remapId(oid: Int): Int {
             if (oid < 0) return oid
             val existing = oidToLocal[oid]
             if (existing != null) return existing
+            if (oid < entryNextAllocId) {
+                escapedPreExisting = true
+                return -1
+            }
             if (oid !in heap) return -1
             val idx = orderedOldIds.size
             oidToLocal[oid] = idx
@@ -286,6 +298,7 @@ internal object SummaryMemoizer {
         }
 
         val remappedRet = remapVal(returnVal)
+        if (escapedPreExisting) return null
         val remappedThisFields = if (thisFieldsWritten.isEmpty()) {
             emptyMap()
         } else {
@@ -334,7 +347,9 @@ internal object SummaryMemoizer {
                     listUnknown = nextListUnk
                 )
             )
+            if (escapedPreExisting) return null
         }
+        if (escapedPreExisting) return null
         return ExtractedTemplate(
             returnVal = remappedRet,
             thisFieldsWritten = remappedThisFields,
@@ -445,7 +460,7 @@ internal object SummaryMemoizer {
         heap: PersistentIntMap<HeapObj>,
         statics: PersistentIntMap<SymVal>,
         initClasses: Set<Int>
-    ): MethodReturnSummary {
+    ): MethodReturnSummary? {
         val thisFieldsWritten = HashMap<String, SymVal>()
         if (entry.thisObjId >= 0) {
             val curFields = heap[entry.thisObjId]?.fields.orEmpty()
@@ -464,7 +479,14 @@ internal object SummaryMemoizer {
             }
             out
         }
-        val tpl = extractTemplate(heap, entry.thisObjId, returnVal, thisFieldsWritten, staticsList)
+        val tpl = extractTemplate(
+            heap = heap,
+            pinnedThisObjId = entry.thisObjId,
+            returnVal = returnVal,
+            thisFieldsWritten = thisFieldsWritten,
+            writtenStatics = staticsList,
+            entryNextAllocId = entry.entryNextAllocId
+        ) ?: return null
         val sigKeys = entry.dispatchedVirtualSigs.keys.toIntArray().also { it.sort() }
         val sigVals = IntArray(sigKeys.size) { entry.dispatchedVirtualSigs[sigKeys[it]]!! }
         val instKeys = entry.instanceOfChecks.keys.toIntArray().also { it.sort() }

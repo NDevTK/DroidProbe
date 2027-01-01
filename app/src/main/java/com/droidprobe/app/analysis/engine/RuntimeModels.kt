@@ -1,6 +1,7 @@
 package com.droidprobe.app.analysis.engine
 
 import com.droidprobe.app.analysis.ir.DexBytecodeSource
+import com.droidprobe.app.analysis.ir.InvokeKind
 import com.droidprobe.app.analysis.observers.ApkResourceContext
 import com.droidprobe.app.analysis.observers.ObserverEvent
 import java.net.URI
@@ -23,9 +24,28 @@ sealed interface ModelOutcome {
         val readAsIncomingParcelable: Boolean = false,
         val wakeupPrefListeners: Set<Int> = emptySet(),
         val registeredDynamicReceiverClassId: Int = -1,
+        val registeredJsBridgeClassId: Int = -1,
+        val registeredJsBridgeObjId: Int = -1,
+        val registeredLifecycleCallbackClassId: Int = -1,
+        val registeredLifecycleCallbackObjId: Int = -1,
+        val registeredCallbacks: List<RegisteredCallback> = emptyList(),
+        val mayThrow: Boolean = true,
         val mayThrowArrayOob: Boolean = false,
-        val channelBridges: List<Pair<ChannelStore.ChannelKey, ChannelStore.ChannelKey>> = emptyList()
+        val channelBridges: List<Pair<ChannelStore.ChannelKey, ChannelStore.ChannelKey>> = emptyList(),
+        val attachedFragments: List<AttachedFragment> = emptyList()
     ) : ModelOutcome
+
+    data class RegisteredCallback(
+        val classId: Int,
+        val objId: Int,
+        val methodName: String
+    )
+
+    data class AttachedFragment(
+        val classId: Int,
+        val hostActivityVal: SymVal,
+        val existingObjId: Int = -1
+    )
 
     class DispatchDex(
         val targetMethodIds: IntArray,
@@ -34,7 +54,8 @@ sealed interface ModelOutcome {
         val statics: PersistentIntMap<SymVal>,
         val cryptoState: PathCryptoState,
         val overrideReturnVal: SymVal? = null,
-        val publishedChannels: List<Pair<ChannelStore.ChannelKey, SymVal>> = emptyList()
+        val publishedChannels: List<Pair<ChannelStore.ChannelKey, SymVal>> = emptyList(),
+        val preInitMethodId: Int = -1
     ) : ModelOutcome
 
     class Throws(
@@ -59,6 +80,13 @@ class RuntimeModels(
     private val channels: ChannelStore,
     private val emitEvent: (ObserverEvent) -> Unit
 ) {
+    private val locationClassId = source.classIdOf("Landroid/location/Location;")
+
+    private fun isLocationObject(v: SymVal?, heap: PersistentIntMap<HeapObj>): Boolean {
+        if (v == null || v.objId < 0 || locationClassId < 0) return false
+        val cid = heap[v.objId]?.concreteClassId ?: -1
+        return cid >= 0 && source.isSubclassOfId(cid, locationClassId)
+    }
 
     fun tryModelInvoke(
         callerMethodId: Int,
@@ -67,7 +95,7 @@ class RuntimeModels(
         rootClassId: Int,
         instrIdx: Int,
         calleeMethodId: Int,
-        isStaticInvoke: Boolean,
+        invokeKind: InvokeKind,
         args: List<SymVal>,
         heap: PersistentIntMap<HeapObj>,
         statics: PersistentIntMap<SymVal>,
@@ -75,6 +103,7 @@ class RuntimeModels(
         emitSinks: Boolean,
         allocSiteId: () -> Int
     ): ModelOutcome {
+        val isStaticInvoke = invokeKind == InvokeKind.STATIC
         val mMeta = source.methodMeta(calleeMethodId)
         val ownerId = mMeta.definingClassId
         val dc = source.classDescriptor(ownerId)
@@ -84,12 +113,11 @@ class RuntimeModels(
 
         // Android BootClassLoader parent-first delegation: true OS/JDK packages shadow any DEX stub
         // (e.g. DroidBench Obfuscation1 bundling a stub android.telephony.TelephonyManager).
-        // However, for polymorphic JDK interfaces/collections (Map$Entry, Iterator, List, Map,
-        // Comparable, etc.) invoked on a concrete DEX class that implements the method in DEX
-        // (e.g. SafeIterableMap$Entry.getValue(), SafeIterableMap$ListIterator.next(), ArrayMap),
-        // JVM virtual/interface dispatch MUST run the concrete DEX implementation.
+        // For virtual/interface calls on a concrete non-bootclasspath DEX class that implements the
+        // target method in DEX (e.g. Runnable.run, Iterator.next, Map$Entry.getValue,
+        // OnClickListener.onClick, Fragment/Activity overrides), JVM dispatch MUST run the DEX code.
         if (isBootClassLoaderOwner(dc)) {
-            if (!isStaticInvoke && dc in POLYMORPHIC_JDK_INTERFACES) {
+            if (invokeKind == InvokeKind.VIRTUAL || invokeKind == InvokeKind.INTERFACE) {
                 val recvCid = args.firstOrNull()?.objId?.takeIf { it >= 0 }?.let { heap[it]?.concreteClassId } ?: -1
                 if (recvCid >= 0 && source.isDefinedInDex(recvCid) && !isBootClassLoaderOwner(source.classDescriptor(recvCid))) {
                     val dexImpl = source.resolveConcreteMethod(recvCid, source.methodSigId(calleeMethodId))
@@ -120,9 +148,37 @@ class RuntimeModels(
                 )
                 if (res != null) return res
             }
-            val concrete = source.resolveConcreteMethod(ownerId, source.methodSigId(calleeMethodId))
-            if (concrete >= 0) return ModelOutcome.NotModeled
-            val ancestors = orderedBootclasspathAncestors(ownerId)
+            val sigId = source.methodSigId(calleeMethodId)
+            val hasDexImpl: Boolean
+            val bootLookupCid: Int
+            when (invokeKind) {
+                InvokeKind.SUPER -> {
+                    val superId = source.classMeta(callerClassId).superClassId
+                    hasDexImpl = superId >= 0 && source.resolveConcreteMethod(superId, sigId) >= 0
+                    bootLookupCid = if (superId >= 0 && source.isDefinedInDex(superId)) superId else ownerId
+                }
+                InvokeKind.VIRTUAL, InvokeKind.INTERFACE -> {
+                    val recvCid = args.firstOrNull()?.objId?.takeIf { it >= 0 }?.let { heap[it]?.concreteClassId } ?: -1
+                    if (recvCid >= 0 && source.isDefinedInDex(recvCid)) {
+                        val isConcrete = (source.classMeta(recvCid).accessFlags and 0x0600) == 0
+                        hasDexImpl = if (isConcrete) {
+                            source.resolveConcreteMethod(recvCid, sigId) >= 0
+                        } else {
+                            source.resolveAllConcreteImplementations(recvCid, sigId).isNotEmpty()
+                        }
+                        bootLookupCid = recvCid
+                    } else {
+                        hasDexImpl = source.resolveAllConcreteImplementations(ownerId, sigId).isNotEmpty()
+                        bootLookupCid = ownerId
+                    }
+                }
+                InvokeKind.DIRECT, InvokeKind.STATIC -> {
+                    hasDexImpl = source.resolveConcreteMethod(ownerId, sigId) >= 0
+                    bootLookupCid = ownerId
+                }
+            }
+            if (hasDexImpl) return ModelOutcome.NotModeled
+            val ancestors = orderedBootclasspathAncestors(bootLookupCid)
             if (ancestors.isEmpty()) return ModelOutcome.NotModeled
             for (bootOwner in ancestors) {
                 val res = modelBootclasspathSpecific(
@@ -196,8 +252,15 @@ class RuntimeModels(
         var readAsIncomingParcelable: Boolean = false,
         val wakeupPrefListeners: MutableSet<Int> = LinkedHashSet(),
         var registeredDynamicReceiverClassId: Int = -1,
+        var registeredJsBridgeClassId: Int = -1,
+        var registeredJsBridgeObjId: Int = -1,
+        var registeredLifecycleCallbackClassId: Int = -1,
+        var registeredLifecycleCallbackObjId: Int = -1,
+        val registeredCallbacks: MutableList<ModelOutcome.RegisteredCallback> = ArrayList(),
+        var mayThrow: Boolean = true,
         var mayThrowArrayOob: Boolean = false,
-        val channelBridges: MutableList<Pair<ChannelStore.ChannelKey, ChannelStore.ChannelKey>> = ArrayList()
+        val channelBridges: MutableList<Pair<ChannelStore.ChannelKey, ChannelStore.ChannelKey>> = ArrayList(),
+        val attachedFragments: MutableList<ModelOutcome.AttachedFragment> = ArrayList()
     ) {
         fun updateObj(objId: Int, fn: (HeapObj) -> HeapObj) {
             if (objId < 0) return
@@ -253,8 +316,15 @@ class RuntimeModels(
                 readAsIncomingParcelable = ctx.readAsIncomingParcelable,
                 wakeupPrefListeners = ctx.wakeupPrefListeners,
                 registeredDynamicReceiverClassId = ctx.registeredDynamicReceiverClassId,
+                registeredJsBridgeClassId = ctx.registeredJsBridgeClassId,
+                registeredJsBridgeObjId = ctx.registeredJsBridgeObjId,
+                registeredLifecycleCallbackClassId = ctx.registeredLifecycleCallbackClassId,
+                registeredLifecycleCallbackObjId = ctx.registeredLifecycleCallbackObjId,
+                registeredCallbacks = ctx.registeredCallbacks,
+                mayThrow = ctx.mayThrow,
                 mayThrowArrayOob = ctx.mayThrowArrayOob,
-                channelBridges = ctx.channelBridges
+                channelBridges = ctx.channelBridges,
+                attachedFragments = ctx.attachedFragments
             )
         }
 
@@ -280,8 +350,15 @@ class RuntimeModels(
                 readAsIncomingParcelable = ctx.readAsIncomingParcelable,
                 wakeupPrefListeners = ctx.wakeupPrefListeners,
                 registeredDynamicReceiverClassId = ctx.registeredDynamicReceiverClassId,
+                registeredJsBridgeClassId = ctx.registeredJsBridgeClassId,
+                registeredJsBridgeObjId = ctx.registeredJsBridgeObjId,
+                registeredLifecycleCallbackClassId = ctx.registeredLifecycleCallbackClassId,
+                registeredLifecycleCallbackObjId = ctx.registeredLifecycleCallbackObjId,
+                registeredCallbacks = ctx.registeredCallbacks,
+                mayThrow = ctx.mayThrow,
                 mayThrowArrayOob = ctx.mayThrowArrayOob,
-                channelBridges = ctx.channelBridges
+                channelBridges = ctx.channelBridges,
+                attachedFragments = ctx.attachedFragments
             )
         }
 
@@ -308,7 +385,12 @@ class RuntimeModels(
             }
             return emitOne(recv ?: SymVal.UNKNOWN)
         }
+        if (dc == "Ljava/lang/Object;" && mn == "<init>") {
+            ctx.mayThrow = false
+            return emitOne(SymVal.UNKNOWN)
+        }
         if (dc == "Ljava/lang/Object;" && mn == "getClass" && args.isNotEmpty()) {
+            ctx.mayThrow = false
             val recv = args[0]
             val cid = when {
                 recv.objId >= 0 -> ctx.heap[recv.objId]?.concreteClassId ?: -1
@@ -324,8 +406,12 @@ class RuntimeModels(
                 val dexImpl = source.resolveConcreteMethod(recvCid, source.internSignature("toString", emptyList(), "Ljava/lang/String;"))
                 if (dexImpl >= 0) return ModelOutcome.NotModeled
             }
-            val t = DomainOps.combinedTaint(recv, ctx.heap)
-            val tags = DomainOps.combinedSourceTags(recv, ctx.heap)
+            var t = DomainOps.combinedTaint(recv, ctx.heap)
+            var tags = DomainOps.combinedSourceTags(recv, ctx.heap)
+            if (isLocationObject(recv, ctx.heap)) {
+                t = t or TaintBits.SENSITIVE_LOCATION
+                tags = tags + "Location.toString()"
+            }
             val s = DomainOps.stringOf(recv, ctx.heap)
             val out = if (s != null) SymVal.strConst(s, t).copy(sourceTags = tags)
             else SymVal(nullness = Nullness.NON_NULL, taint = t, sourceTags = tags)
@@ -359,6 +445,7 @@ class RuntimeModels(
         if (dc == "Ljava/lang/Enum;") {
             when (mn) {
                 "<init>" -> {
+                    ctx.mayThrow = false
                     if (args.size >= 3 && args[0].objId >= 0) {
                         ctx.updateObj(args[0].objId) {
                             it.copy(fields = it.fields + ("\$enumName" to args[1]) + ("\$enumOrdinal" to args[2]))
@@ -367,10 +454,12 @@ class RuntimeModels(
                     return emitOne(SymVal.UNKNOWN)
                 }
                 "ordinal" -> {
+                    ctx.mayThrow = false
                     val ord = args.firstOrNull()?.objId?.takeIf { it >= 0 }?.let { ctx.heap[it]?.fields?.get("\$enumOrdinal") }
                     return emitOne(ord ?: SymVal.INT_UNKNOWN)
                 }
                 "name", "toString" -> {
+                    ctx.mayThrow = false
                     val nm = args.firstOrNull()?.objId?.takeIf { it >= 0 }?.let { ctx.heap[it]?.fields?.get("\$enumName") }
                     return emitOne(nm ?: SymVal.NON_NULL_UNKNOWN)
                 }
@@ -383,6 +472,7 @@ class RuntimeModels(
                     return emitOne(SymVal.INT_UNKNOWN)
                 }
                 "equals" -> {
+                    ctx.mayThrow = false
                     if (args.size >= 2) {
                         val eq = evalExactEquals(args[0], args[1], ctx.heap, nullSafe = false)
                         if (eq != null) return emitOne(SymVal.intConst(if (eq) 1L else 0L))
@@ -464,6 +554,7 @@ class RuntimeModels(
             val srcTaint = DomainOps.combinedTaint(src, ctx.heap)
             val srcTags = DomainOps.combinedSourceTags(src, ctx.heap)
             if (dst.objId >= 0) {
+                val srcFresh = srcObj != null && (srcObj.flags and ObjFlags.FRESH_LOCAL_NEW) != 0
                 ctx.updateObj(dst.objId) { dstObj ->
                     var nextElems = dstObj.arrayElems
                     var nextUnknown = dstObj.arrayUnknown
@@ -472,15 +563,21 @@ class RuntimeModels(
                             val ev = srcObj.arrayElems[srcPos + k] ?: srcObj.arrayUnknown ?: continue
                             nextElems = nextElems.put(dstPos + k, ev)
                         }
-                    } else if (srcObj != null) {
+                    } else {
                         nextUnknown = SymVal(taint = srcTaint, sourceTags = srcTags)
+                    }
+                    val nextFlags = if (srcFresh && srcPos != null && dstPos != null && len != null) {
+                        dstObj.flags
+                    } else {
+                        dstObj.flags and ObjFlags.FRESH_LOCAL_NEW.inv()
                     }
                     dstObj.copy(
                         arrayElems = nextElems,
                         arrayUnknown = nextUnknown,
                         taint = (dstObj.taint and TaintBits.BYTE_ZERO_INIT.inv()) or srcTaint,
                         sourceTags = dstObj.sourceTags + srcTags,
-                        stringContent = srcObj?.stringContent ?: dstObj.stringContent
+                        stringContent = srcObj?.stringContent ?: dstObj.stringContent,
+                        flags = nextFlags
                     )
                 }
             }
@@ -987,6 +1084,7 @@ class RuntimeModels(
             val isBgRoot = source.methodMeta(rootMethodId).name in BACKGROUND_ROOT_METHODS
             when (mn) {
                 "getMainLooper" -> {
+                    ctx.mayThrow = false
                     val existing = ctx.statics[SYNTH_MAIN_LOOPER_FID]
                     if (existing != null && existing.objId >= 0 && existing.objId in ctx.heap) {
                         return emitOne(existing)
@@ -998,6 +1096,7 @@ class RuntimeModels(
                     return emitOne(v)
                 }
                 "myLooper" -> {
+                    ctx.mayThrow = false
                     if (!isBgRoot) {
                         val existing = ctx.statics[SYNTH_MAIN_LOOPER_FID]
                         if (existing != null && existing.objId >= 0 && existing.objId in ctx.heap) {
@@ -1012,6 +1111,7 @@ class RuntimeModels(
                     return emitOne(SymVal.UNKNOWN)
                 }
                 "getThread" -> {
+                    ctx.mayThrow = false
                     val recv = args.firstOrNull()
                     val mainLooper = ctx.statics[SYNTH_MAIN_LOOPER_FID]
                     if (mainLooper != null && recv != null && recv.objId == mainLooper.objId) {
@@ -1030,6 +1130,7 @@ class RuntimeModels(
                     return emitOne(SymVal.obj(id))
                 }
                 "isCurrentThread" -> {
+                    ctx.mayThrow = false
                     val recv = args.firstOrNull()
                     val mainLooper = ctx.statics[SYNTH_MAIN_LOOPER_FID]
                     if (mainLooper != null && recv != null && recv.objId == mainLooper.objId) {
@@ -1040,6 +1141,7 @@ class RuntimeModels(
             }
         }
         if (dc == "Ljava/lang/Thread;" && mn == "currentThread") {
+            ctx.mayThrow = false
             val isBgRoot = source.methodMeta(rootMethodId).name in BACKGROUND_ROOT_METHODS
             if (!isBgRoot) {
                 val existing = ctx.statics[SYNTH_MAIN_THREAD_FID]
@@ -1119,6 +1221,38 @@ class RuntimeModels(
             }
             return emitOne(SymVal.intConst(1L))
         }
+        if (dc == "Landroid/os/Handler;") {
+            when (mn) {
+                "<init>" -> {
+                    ctx.mayThrow = false
+                    val recv = args.firstOrNull()
+                    val looperArg = if (params.firstOrNull() == "Landroid/os/Looper;") args.getOrNull(1) else null
+                    if (recv != null && recv.objId >= 0 && looperArg != null) {
+                        ctx.updateObj(recv.objId) { it.copy(fields = it.fields + ("\$looper" to looperArg)) }
+                    }
+                    return emitOne(SymVal.UNKNOWN)
+                }
+                "getLooper" -> {
+                    ctx.mayThrow = false
+                    val recv = args.firstOrNull()
+                    val stored = recv?.objId?.takeIf { it >= 0 }?.let { ctx.heap[it]?.fields?.get("\$looper") }
+                    if (stored != null) return emitOne(stored)
+                    val isBgRoot = source.methodMeta(rootMethodId).name in BACKGROUND_ROOT_METHODS
+                    if (!isBgRoot) {
+                        val existing = ctx.statics[SYNTH_MAIN_LOOPER_FID]
+                        if (existing != null && existing.objId >= 0 && existing.objId in ctx.heap) {
+                            return emitOne(existing)
+                        }
+                        val id = allocSiteId()
+                        ctx.heap = ctx.heap.put(id, HeapObj(concreteClassId = source.classIdOf("Landroid/os/Looper;")))
+                        val v = SymVal.obj(id)
+                        ctx.statics = ctx.statics.put(SYNTH_MAIN_LOOPER_FID, v)
+                        return emitOne(v)
+                    }
+                    return emitOne(SymVal.UNKNOWN)
+                }
+            }
+        }
         if (dc == "Landroid/os/Messenger;") {
             when (mn) {
                 "<init>" -> {
@@ -1197,6 +1331,31 @@ class RuntimeModels(
             return emitOne(SymVal.NULL)
         }
 
+        if (dc == "Landroid/location/LocationManager;") {
+            if (mn == "getLastKnownLocation") {
+                val locCid = if (locationClassId >= 0) locationClassId else source.classIdOf("Landroid/location/Location;")
+                val oid = allocSiteId()
+                ctx.heap = ctx.heap.put(oid, HeapObj(concreteClassId = locCid))
+                return emitOne(SymVal.obj(oid))
+            }
+            if (mn == "requestLocationUpdates" || mn == "requestSingleUpdate") {
+                if (args.firstOrNull()?.isDefNonNull == true) ctx.mayThrow = false
+                for (i in 1 until args.size) {
+                    val pDesc = params.getOrNull(i - 1) ?: continue
+                    if (pDesc == "Landroid/location/LocationListener;") {
+                        val listener = args[i]
+                        if (!listener.isDefNull && listener.objId >= 0) {
+                            val lcid = ctx.heap[listener.objId]?.concreteClassId ?: -1
+                            if (lcid >= 0 && source.isDefinedInDex(lcid)) {
+                                ctx.registeredCallbacks.add(ModelOutcome.RegisteredCallback(lcid, listener.objId, "onLocationChanged"))
+                            }
+                        }
+                    }
+                }
+                return emitOne(SymVal.UNKNOWN)
+            }
+        }
+
         // ==================== 8. Android Intent & Bundle ====================
         if (dc == "Landroid/content/Intent;") {
             val res = modelIntent(rootClassId, callerClassId, mn, params, retDesc, args, ctx, allocSiteId)
@@ -1220,45 +1379,19 @@ class RuntimeModels(
         }
 
         // ==================== 10. Android Context / Activity / BroadcastReceiver ====================
-        if (dc in CONTEXT_OR_ACTIVITY_CLASSES && mn == "registerActivityLifecycleCallbacks" && args.size >= 2) {
+        if (dc in CONTEXT_OR_ACTIVITY_CLASSES &&
+            (mn == "registerActivityLifecycleCallbacks" || mn == "registerComponentCallbacks") &&
+            args.size >= 2
+        ) {
+            ctx.mayThrow = false
             val cb = args[1]
             if (cb.objId >= 0) {
                 ctx.updateObj(cb.objId) { it.copy(flags = it.flags and ObjFlags.FRESH_LOCAL_NEW.inv()) }
-            }
-            val targets = ArrayList<Int>(7)
-            for (cbMethod in ACTIVITY_LIFECYCLE_CALLBACK_METHODS) {
-                for (mid in resolveDexTargetsOnReceiver(cb, cbMethod, ctx.heap)) {
-                    targets.add(mid)
+                val cbCid = ctx.heap[cb.objId]?.concreteClassId ?: -1
+                if (cbCid >= 0 && source.isDefinedInDex(cbCid)) {
+                    ctx.registeredLifecycleCallbackClassId = cbCid
+                    ctx.registeredLifecycleCallbackObjId = cb.objId
                 }
-            }
-            if (targets.isNotEmpty()) {
-                val actId = allocSiteId()
-                ctx.heap = ctx.heap.put(actId, HeapObj(concreteClassId = source.classIdOf("Landroid/app/Activity;")))
-                val bId = allocSiteId()
-                ctx.heap = ctx.heap.put(bId, HeapObj(concreteClassId = source.classIdOf("Landroid/os/Bundle;")))
-                return ModelOutcome.DispatchDex(
-                    targets.toIntArray(),
-                    listOf(cb, SymVal.obj(actId), SymVal.obj(bId)),
-                    ctx.heap,
-                    ctx.statics,
-                    ctx.crypto
-                )
-            }
-            return emitOne(SymVal.UNKNOWN)
-        }
-        if (dc in CONTEXT_OR_ACTIVITY_CLASSES && mn == "registerComponentCallbacks" && args.size >= 2) {
-            val cb = args[1]
-            if (cb.objId >= 0) {
-                ctx.updateObj(cb.objId) { it.copy(flags = it.flags and ObjFlags.FRESH_LOCAL_NEW.inv()) }
-            }
-            val targets = ArrayList<Int>(3)
-            for (cbMethod in COMPONENT_CALLBACK_METHODS) {
-                for (mid in resolveDexTargetsOnReceiver(cb, cbMethod, ctx.heap)) {
-                    targets.add(mid)
-                }
-            }
-            if (targets.isNotEmpty()) {
-                return ModelOutcome.DispatchDex(targets.toIntArray(), listOf(cb), ctx.heap, ctx.statics, ctx.crypto)
             }
             return emitOne(SymVal.UNKNOWN)
         }
@@ -1293,33 +1426,601 @@ class RuntimeModels(
             if (res != null) return emitOne(res)
         }
         if (dc == "Landroid/content/ContentValues;") {
-            if (mn == "put" && args.size >= 3) {
-                val key = DomainOps.stringOf(args[1], ctx.heap)
-                val v = args[2]
-                val t = DomainOps.combinedTaint(v, ctx.heap)
-                val tags = DomainOps.combinedSourceTags(v, ctx.heap)
-                ctx.updateObj(args[0].objId) { obj ->
-                    val nextMap = if (key != null) obj.mapEntries + (key to v) else obj.mapEntries
-                    obj.copy(
-                        mapEntries = nextMap,
-                        mapUnknown = if (key == null) v else obj.mapUnknown,
-                        taint = obj.taint or t,
-                        sourceTags = obj.sourceTags + tags
+            when (mn) {
+                "put" -> if (args.size >= 3) {
+                    val key = DomainOps.stringOf(args[1], ctx.heap)
+                    val v = args[2]
+                    val t = DomainOps.combinedTaint(v, ctx.heap)
+                    val tags = DomainOps.combinedSourceTags(v, ctx.heap)
+                    ctx.updateObj(args[0].objId) { obj ->
+                        val nextMap = if (key != null) obj.mapEntries + (key to v) else obj.mapEntries
+                        obj.copy(
+                            mapEntries = nextMap,
+                            mapUnknown = if (key == null) v else obj.mapUnknown,
+                            taint = obj.taint or t,
+                            sourceTags = obj.sourceTags + tags
+                        )
+                    }
+                }
+                "keySet" -> {
+                    val obj = args.firstOrNull()?.let { if (it.objId >= 0) ctx.heap[it.objId] else null }
+                    val entries = obj?.mapEntries?.keys?.map { SymVal.strConst(it) }.orEmpty()
+                    val unk = if (entries.isEmpty()) {
+                        obj?.mapUnknown ?: SymVal(nullness = Nullness.NON_NULL, taint = obj?.taint ?: 0L, sourceTags = obj?.sourceTags.orEmpty())
+                    } else obj?.mapUnknown
+                    val id = allocSiteId()
+                    ctx.heap = ctx.heap.put(
+                        id,
+                        HeapObj(
+                            concreteClassId = source.classIdOf("Ljava/util/Set;"),
+                            listEntries = entries,
+                            listUnknown = unk,
+                            taint = obj?.taint ?: 0L,
+                            sourceTags = obj?.sourceTags.orEmpty()
+                        )
                     )
+                    return emitOne(SymVal.obj(id))
+                }
+                "get", "getAsString", "getAsInteger", "getAsLong", "getAsBoolean", "getAsByteArray" -> {
+                    val obj = args.firstOrNull()?.let { if (it.objId >= 0) ctx.heap[it.objId] else null }
+                    val key = DomainOps.stringOf(args.getOrNull(1), ctx.heap)
+                    val found = if (obj != null && key != null) obj.mapEntries[key] else null
+                    val out = found ?: obj?.mapUnknown ?: SymVal(taint = obj?.taint ?: 0L, sourceTags = obj?.sourceTags.orEmpty())
+                    return emitOne(out)
                 }
             }
             return emitOne(SymVal.UNKNOWN)
         }
+        if (dc == "Landroid/content/res/Resources;" && (mn == "getString" || mn == "getText") && args.size >= 2) {
+            val resId = args[1].intVal?.toInt()
+            val resolved = resId?.let { resources.resolveStringResource(it) }
+            if (resolved != null) return emitOne(SymVal.strConst(resolved))
+            return emitOne(SymVal.NON_NULL_UNKNOWN)
+        }
+        if (dc == "Landroid/content/res/Resources;" && (mn == "getXml" || mn == "getLayout" || mn == "getAnimation")) {
+            val oid = allocSiteId()
+            ctx.heap = ctx.heap.put(
+                oid,
+                HeapObj(
+                    concreteClassId = source.internClassId("Landroid/content/res/XmlResourceParser;"),
+                    fields = mapOf("\$xmlRes" to SymVal.intConst(1L))
+                )
+            )
+            return emitOne(SymVal.obj(oid))
+        }
+        if (dc == "Landroid/content/res/Resources;" && mn == "getConfiguration") {
+            ctx.mayThrow = false
+            val locId = allocSiteId()
+            ctx.heap = ctx.heap.put(
+                locId,
+                HeapObj(
+                    concreteClassId = source.internClassId("Landroid/os/LocaleList;"),
+                    stringContent = "en-US",
+                    flags = ObjFlags.FRESH_LOCAL_NEW
+                )
+            )
+            val oid = allocSiteId()
+            ctx.heap = ctx.heap.put(
+                oid,
+                HeapObj(
+                    concreteClassId = source.internClassId("Landroid/content/res/Configuration;"),
+                    fields = mapOf(
+                        "uiMode" to SymVal.intConst(17L),
+                        "densityDpi" to SymVal.intConst(420L),
+                        "screenLayout" to SymVal.intConst(0L),
+                        "orientation" to SymVal.intConst(1L),
+                        "locale" to SymVal.NULL,
+                        "\$locales" to SymVal.obj(locId)
+                    ),
+                    flags = ObjFlags.FRESH_LOCAL_NEW
+                )
+            )
+            return emitOne(SymVal.obj(oid))
+        }
+        if (dc == "Landroid/content/res/Configuration;") {
+            when (mn) {
+                "<init>" -> {
+                    ctx.mayThrow = false
+                    val otherFields = args.getOrNull(1)?.objId?.takeIf { it >= 0 }?.let { ctx.heap[it]?.fields }
+                    if (args.isNotEmpty() && args[0].objId >= 0) {
+                        val initFields = otherFields ?: mapOf(
+                            "uiMode" to SymVal.intConst(0L),
+                            "densityDpi" to SymVal.intConst(0L),
+                            "screenLayout" to SymVal.intConst(0L),
+                            "orientation" to SymVal.intConst(0L),
+                            "locale" to SymVal.NULL
+                        )
+                        ctx.updateObj(args[0].objId) { it.copy(fields = it.fields + initFields) }
+                    }
+                    return emitOne(SymVal.UNKNOWN)
+                }
+                "getLocales" -> {
+                    ctx.mayThrow = false
+                    val existing = args.firstOrNull()?.objId?.takeIf { it >= 0 }?.let { ctx.heap[it]?.fields?.get("\$locales") }
+                    if (existing != null) return emitOne(existing)
+                    val locId = allocSiteId()
+                    ctx.heap = ctx.heap.put(
+                        locId,
+                        HeapObj(
+                            concreteClassId = source.internClassId("Landroid/os/LocaleList;"),
+                            stringContent = "",
+                            flags = ObjFlags.FRESH_LOCAL_NEW
+                        )
+                    )
+                    return emitOne(SymVal.obj(locId))
+                }
+                "setLocales" -> {
+                    ctx.mayThrow = false
+                    val loc = args.getOrNull(1)
+                    if (loc != null && args[0].objId >= 0) {
+                        ctx.updateObj(args[0].objId) { it.copy(fields = it.fields + ("\$locales" to loc)) }
+                    }
+                    return emitOne(SymVal.UNKNOWN)
+                }
+            }
+        }
+        if (dc == "Landroid/os/LocaleList;") {
+            when (mn) {
+                "forLanguageTags" -> {
+                    ctx.mayThrow = false
+                    val tags = DomainOps.stringOf(args.firstOrNull(), ctx.heap) ?: ""
+                    val locId = allocSiteId()
+                    ctx.heap = ctx.heap.put(
+                        locId,
+                        HeapObj(
+                            concreteClassId = source.internClassId("Landroid/os/LocaleList;"),
+                            stringContent = tags,
+                            flags = ObjFlags.FRESH_LOCAL_NEW
+                        )
+                    )
+                    return emitOne(SymVal.obj(locId))
+                }
+                "getEmptyLocaleList", "getAdjustedDefault", "getDefault" -> {
+                    ctx.mayThrow = false
+                    val tags = if (mn == "getEmptyLocaleList") "" else "en-US"
+                    val locId = allocSiteId()
+                    ctx.heap = ctx.heap.put(
+                        locId,
+                        HeapObj(
+                            concreteClassId = source.internClassId("Landroid/os/LocaleList;"),
+                            stringContent = tags,
+                            flags = ObjFlags.FRESH_LOCAL_NEW
+                        )
+                    )
+                    return emitOne(SymVal.obj(locId))
+                }
+                "toLanguageTags" -> {
+                    ctx.mayThrow = false
+                    val tags = args.firstOrNull()?.objId?.takeIf { it >= 0 }?.let { ctx.heap[it]?.stringContent } ?: ""
+                    return emitOne(SymVal.strConst(tags))
+                }
+                "isEmpty" -> {
+                    ctx.mayThrow = false
+                    val tags = args.firstOrNull()?.objId?.takeIf { it >= 0 }?.let { ctx.heap[it]?.stringContent }
+                    return emitOne(if (tags != null) SymVal.intConst(if (tags.isEmpty()) 1L else 0L) else SymVal.INT_UNKNOWN)
+                }
+            }
+        }
+        if (dc == "Landroid/view/LayoutInflater;") {
+            when (mn) {
+                "from" -> {
+                    ctx.mayThrow = false
+                    val id = allocSiteId()
+                    val hostCtx = args.firstOrNull()
+                    val fields = if (hostCtx != null) mapOf("\$context" to hostCtx) else emptyMap()
+                    ctx.heap = ctx.heap.put(
+                        id,
+                        HeapObj(
+                            concreteClassId = source.internClassId("Landroid/view/LayoutInflater;"),
+                            fields = fields,
+                            flags = ObjFlags.FRESH_LOCAL_NEW
+                        )
+                    )
+                    return emitOne(SymVal.obj(id))
+                }
+                "inflate" -> {
+                    ctx.mayThrow = false
+                    val resId = args.getOrNull(1)?.intVal?.toInt()
+                    val recvObj = args.firstOrNull()?.objId?.takeIf { it >= 0 }?.let { ctx.heap[it] }
+                    val hostVal = recvObj?.fields?.get("\$context") ?: recvObj?.fields?.get("\$getFactory")
+                    recordInflatedLayoutFragments(resId, hostVal, ctx)
+                    val id = allocSiteId()
+                    ctx.heap = ctx.heap.put(
+                        id,
+                        HeapObj(concreteClassId = -1, flags = ObjFlags.FRESH_LOCAL_NEW)
+                    )
+                    return emitOne(SymVal.obj(id))
+                }
+                "getFactory", "getFactory2" -> {
+                    ctx.mayThrow = false
+                    val f = args.firstOrNull()?.objId?.takeIf { it >= 0 }?.let { ctx.heap[it]?.fields?.get("\$$mn") }
+                    return emitOne(f ?: SymVal.NULL)
+                }
+                "setFactory", "setFactory2" -> {
+                    ctx.mayThrow = false
+                    val f = args.getOrNull(1)
+                    if (f != null && args[0].objId >= 0) {
+                        val key = if (mn == "setFactory2") "\$getFactory2" else "\$getFactory"
+                        ctx.updateObj(args[0].objId) { it.copy(fields = it.fields + (key to f)) }
+                    }
+                    return emitOne(SymVal.UNKNOWN)
+                }
+            }
+        }
+        if (dc == "Landroid/content/ComponentName;" && mn == "<init>") {
+            ctx.mayThrow = false
+            return emitOne(SymVal.UNKNOWN)
+        }
+        if (dc == "Landroid/view/Window;") {
+            val recv = args.firstOrNull()
+            when (mn) {
+                "setCallback" -> {
+                    ctx.mayThrow = false
+                    val cb = args.getOrNull(1)
+                    if (cb != null) {
+                        ctx.updateObj(args[0].objId) { it.copy(fields = it.fields + ("\$callback" to cb)) }
+                    }
+                    return emitOne(SymVal.UNKNOWN)
+                }
+                "getCallback" -> {
+                    ctx.mayThrow = false
+                    val cb = recv?.objId?.takeIf { it >= 0 }?.let { ctx.heap[it]?.fields?.get("\$callback") }
+                    return emitOne(cb ?: SymVal.NULL)
+                }
+                "getDecorView", "peekDecorView" -> {
+                    ctx.mayThrow = false
+                    val existing = recv?.objId?.takeIf { it >= 0 }?.let { ctx.heap[it]?.fields?.get("\$decorView") }
+                    if (existing != null && existing.objId >= 0 && existing.objId in ctx.heap) {
+                        return emitOne(existing)
+                    }
+                    val vid = allocSiteId()
+                    ctx.heap = ctx.heap.put(
+                        vid,
+                        HeapObj(concreteClassId = -1, flags = ObjFlags.FRESH_LOCAL_NEW)
+                    )
+                    val v = SymVal.obj(vid)
+                    if (recv != null && recv.objId >= 0) {
+                        ctx.updateObj(recv.objId) { it.copy(fields = it.fields + ("\$decorView" to v)) }
+                    }
+                    return emitOne(v)
+                }
+                "getInsetsController" -> {
+                    ctx.mayThrow = false
+                    val cid = allocSiteId()
+                    ctx.heap = ctx.heap.put(
+                        cid,
+                        HeapObj(
+                            concreteClassId = source.internClassId("Landroid/view/WindowInsetsController;"),
+                            flags = ObjFlags.FRESH_LOCAL_NEW
+                        )
+                    )
+                    return emitOne(SymVal.obj(cid))
+                }
+                "getAttributes" -> {
+                    ctx.mayThrow = false
+                    val aid = allocSiteId()
+                    ctx.heap = ctx.heap.put(
+                        aid,
+                        HeapObj(
+                            concreteClassId = source.internClassId("Landroid/view/WindowManager\$LayoutParams;"),
+                            flags = ObjFlags.FRESH_LOCAL_NEW
+                        )
+                    )
+                    return emitOne(SymVal.obj(aid))
+                }
+                "hasFeature" -> {
+                    ctx.mayThrow = false
+                    return emitOne(SymVal.intConst(0L))
+                }
+                "setContentView" -> {
+                    ctx.mayThrow = false
+                    val resId = args.getOrNull(1)?.intVal?.toInt()
+                    val hostVal = recv?.objId?.takeIf { it >= 0 }?.let { ctx.heap[it]?.fields?.get("\$callback") }
+                    recordInflatedLayoutFragments(resId, hostVal, ctx)
+                    return emitOne(SymVal.UNKNOWN)
+                }
+                "setStatusBarColor", "setNavigationBarColor", "setDecorFitsSystemWindows",
+                "setNavigationBarContrastEnforced", "setStatusBarContrastEnforced",
+                "setAttributes", "addFlags", "clearFlags", "setFlags", "requestFeature" -> {
+                    ctx.mayThrow = false
+                    return emitOne(if (isIntReturn(retDesc)) SymVal.intConst(1L) else SymVal.UNKNOWN)
+                }
+            }
+        }
+        if (dc == "Landroid/view/WindowInsetsController;") {
+            if (mn == "setSystemBarsAppearance" || mn == "show" || mn == "hide" || mn == "setSystemBarsBehavior") {
+                ctx.mayThrow = false
+                return emitOne(SymVal.UNKNOWN)
+            }
+        }
+        if (dc == "Landroid/app/FragmentManager;") {
+            val recv = args.firstOrNull()
+            val fmObj = recv?.objId?.takeIf { it >= 0 }?.let { ctx.heap[it] }
+            when (mn) {
+                "findFragmentByTag" -> {
+                    ctx.mayThrow = false
+                    val tag = DomainOps.stringOf(args.getOrNull(1), ctx.heap)
+                    if (fmObj != null && tag != null) {
+                        fmObj.mapEntries[tag]?.let { return emitOne(it) }
+                        val xmlFrags = resources.layoutFragmentsByTag[tag]
+                        if (!xmlFrags.isNullOrEmpty()) {
+                            val hostAct = fmObj.fields["\$activity"]
+                            val cands = ArrayList<SymVal>(xmlFrags.size + 1)
+                            for (fcid in xmlFrags) {
+                                val fid = allocSiteId()
+                                val fields = if (hostAct != null) mapOf("\$activity" to hostAct, "mActivity" to hostAct) else emptyMap()
+                                ctx.heap = ctx.heap.put(fid, HeapObj(concreteClassId = fcid, fields = fields))
+                                cands.add(SymVal.obj(fid))
+                            }
+                            cands.add(SymVal.NULL)
+                            return emitMany(cands)
+                        }
+                        if ((fmObj.flags and ObjFlags.FRESH_LOCAL_NEW) != 0) return emitOne(SymVal.NULL)
+                    }
+                    return emitOne(SymVal.UNKNOWN)
+                }
+                "findFragmentById" -> {
+                    ctx.mayThrow = false
+                    val viewIdInt = args.getOrNull(1)?.intVal?.toInt()
+                    val viewId = viewIdInt?.toString()
+                    if (fmObj != null && viewId != null) {
+                        fmObj.mapEntries["#id:$viewId"]?.let { return emitOne(it) }
+                        val xmlFrags = resources.layoutFragmentsByViewId[viewIdInt]
+                        if (!xmlFrags.isNullOrEmpty()) {
+                            val hostAct = fmObj.fields["\$activity"]
+                            val cands = ArrayList<SymVal>(xmlFrags.size + 1)
+                            for (fcid in xmlFrags) {
+                                val fid = allocSiteId()
+                                val fields = if (hostAct != null) mapOf("\$activity" to hostAct, "mActivity" to hostAct) else emptyMap()
+                                ctx.heap = ctx.heap.put(fid, HeapObj(concreteClassId = fcid, fields = fields))
+                                cands.add(SymVal.obj(fid))
+                            }
+                            cands.add(SymVal.NULL)
+                            return emitMany(cands)
+                        }
+                        if ((fmObj.flags and ObjFlags.FRESH_LOCAL_NEW) != 0) return emitOne(SymVal.NULL)
+                    }
+                    return emitOne(SymVal.UNKNOWN)
+                }
+                "beginTransaction" -> {
+                    ctx.mayThrow = false
+                    val txId = allocSiteId()
+                    val fields = if (recv != null) mapOf("\$fm" to recv) else emptyMap()
+                    ctx.heap = ctx.heap.put(
+                        txId,
+                        HeapObj(
+                            concreteClassId = source.internClassId("Landroid/app/FragmentTransaction;"),
+                            fields = fields,
+                            flags = ObjFlags.FRESH_LOCAL_NEW
+                        )
+                    )
+                    return emitOne(SymVal.obj(txId))
+                }
+                "executePendingTransactions" -> {
+                    ctx.mayThrow = false
+                    return emitOne(SymVal.intConst(1L))
+                }
+            }
+        }
+        if (dc == "Landroid/app/FragmentTransaction;") {
+            val recv = args.firstOrNull()
+            when (mn) {
+                "add", "replace" -> {
+                    ctx.mayThrow = false
+                    if (recv != null && recv.objId >= 0) {
+                        var frag: SymVal? = null
+                        var tag: String? = null
+                        var viewId: String? = null
+                        for (i in 1 until args.size) {
+                            val pDesc = params.getOrNull(i - 1) ?: continue
+                            when (pDesc) {
+                                "Landroid/app/Fragment;" -> frag = args[i]
+                                "Ljava/lang/String;" -> tag = DomainOps.stringOf(args[i], ctx.heap)
+                                "I" -> viewId = args[i].intVal?.toString()
+                            }
+                        }
+                        if (frag != null) {
+                            ctx.updateObj(recv.objId) { obj ->
+                                var m = obj.mapEntries
+                                if (tag != null) m = m + (tag to frag)
+                                if (viewId != null) m = m + ("#id:$viewId" to frag)
+                                obj.copy(mapEntries = m)
+                            }
+                        }
+                    }
+                    return emitOne(recv ?: SymVal.UNKNOWN)
+                }
+                "remove", "attach", "detach", "show", "hide", "addToBackStack", "setTransition", "setReorderingAllowed" -> {
+                    ctx.mayThrow = false
+                    return emitOne(recv ?: SymVal.UNKNOWN)
+                }
+                "commit", "commitAllowingStateLoss", "commitNow", "commitNowAllowingStateLoss" -> {
+                    ctx.mayThrow = false
+                    val txObj = recv?.objId?.takeIf { it >= 0 }?.let { ctx.heap[it] }
+                    val fmId = txObj?.fields?.get("\$fm")?.objId ?: -1
+                    if (fmId >= 0 && txObj != null && txObj.mapEntries.isNotEmpty()) {
+                        ctx.updateObj(fmId) { fm -> fm.copy(mapEntries = fm.mapEntries + txObj.mapEntries) }
+                        val hostActVal = ctx.heap[fmId]?.fields?.get("\$activity")
+                        if (hostActVal != null) {
+                            val seenOids = HashSet<Int>(4)
+                            for (frag in txObj.mapEntries.values) {
+                                if (frag.objId >= 0 && seenOids.add(frag.objId)) {
+                                    val fcid = ctx.heap[frag.objId]?.concreteClassId ?: -1
+                                    if (fcid >= 0 && source.isDefinedInDex(fcid)) {
+                                        ctx.attachedFragments.add(
+                                            ModelOutcome.AttachedFragment(fcid, hostActVal, existingObjId = frag.objId)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    return emitOne(SymVal.intConst(0L))
+                }
+            }
+        }
+        if (dc == "Landroid/window/OnBackInvokedDispatcher;") {
+            if (mn == "registerOnBackInvokedCallback" || mn == "unregisterOnBackInvokedCallback") {
+                ctx.mayThrow = false
+                return emitOne(SymVal.UNKNOWN)
+            }
+        }
+        if (dc == "Landroid/util/Xml;" && mn == "asAttributeSet" && args.isNotEmpty()) {
+            return emitOne(args[0])
+        }
+        if (dc == "Lorg/xmlpull/v1/XmlPullParser;" || dc == "Landroid/content/res/XmlResourceParser;" || dc == "Landroid/util/AttributeSet;") {
+            val recvObj = args.firstOrNull()?.objId?.takeIf { it >= 0 }?.let { ctx.heap[it] }
+            if (recvObj?.fields?.containsKey("\$xmlRes") == true) {
+                when (mn) {
+                    "next", "getEventType" -> return emitOne(SymVal.intConst(1L)) // XmlPullParser.END_DOCUMENT
+                    "getDepth", "getAttributeCount" -> return emitOne(SymVal.intConst(0L))
+                }
+            }
+        }
+        if ((dc == "Landroid/content/res/Resources;" || dc == "Landroid/content/res/Resources\$Theme;") && mn == "obtainStyledAttributes") {
+            ctx.mayThrow = false
+            val id = allocSiteId()
+            ctx.heap = ctx.heap.put(
+                id,
+                HeapObj(concreteClassId = source.internClassId("Landroid/content/res/TypedArray;"), flags = ObjFlags.FRESH_LOCAL_NEW)
+            )
+            return emitOne(SymVal.obj(id))
+        }
+        if (dc == "Landroid/content/res/TypedArray;") {
+            when (mn) {
+                "hasValue", "getBoolean" -> {
+                    ctx.mayThrow = false
+                    return emitOne(SymVal.INT_UNKNOWN)
+                }
+                "getIndexCount", "getValue" -> {
+                    ctx.mayThrow = false
+                    return emitOne(SymVal.intConst(0L))
+                }
+                "getResourceId", "getInt", "getInteger", "getColor",
+                "getDimensionPixelSize", "getDimensionPixelOffset", "getLayoutDimension" -> {
+                    ctx.mayThrow = false
+                    return emitOne(args.getOrNull(2) ?: SymVal.intConst(0L))
+                }
+                "getString", "getText", "getDrawable" -> {
+                    ctx.mayThrow = false
+                    return emitOne(SymVal.NULL)
+                }
+                "recycle" -> {
+                    ctx.mayThrow = false
+                    return emitOne(SymVal.UNKNOWN)
+                }
+            }
+        }
+        if (dc == "Landroid/content/pm/PackageManager;" && mn == "getActivityInfo") {
+            ctx.mayThrow = false
+            val metaId = allocSiteId()
+            ctx.heap = ctx.heap.put(
+                metaId,
+                HeapObj(concreteClassId = source.internClassId("Landroid/os/Bundle;"), flags = ObjFlags.FRESH_LOCAL_NEW)
+            )
+            val infoId = allocSiteId()
+            ctx.heap = ctx.heap.put(
+                infoId,
+                HeapObj(
+                    concreteClassId = source.internClassId("Landroid/content/pm/ActivityInfo;"),
+                    fields = mapOf(
+                        "parentActivityName" to SymVal.NULL,
+                        "metaData" to SymVal.obj(metaId),
+                        "configChanges" to SymVal.intConst(0L)
+                    ),
+                    flags = ObjFlags.FRESH_LOCAL_NEW
+                )
+            )
+            return emitOne(SymVal.obj(infoId))
+        }
+        if (dc == "Landroid/os/Binder;" && (mn == "getCallingPid" || mn == "getCallingUid")) {
+            return emitOne(SymVal(nullness = Nullness.NON_NULL, sourceTags = setOf("Binder.$mn()")))
+        }
+        if (dc == "Landroid/app/PendingIntent;" &&
+            (mn == "getActivity" || mn == "getService" || mn == "getForegroundService" || mn == "getBroadcast") &&
+            args.size >= 4
+        ) {
+            val oid = allocSiteId()
+            ctx.heap = ctx.heap.put(
+                oid,
+                HeapObj(
+                    concreteClassId = source.classIdOf("Landroid/app/PendingIntent;"),
+                    fields = mapOf("\$intent" to args[2], "\$flags" to args[3])
+                )
+            )
+            return emitOne(SymVal.obj(oid))
+        }
+        if (dc == "Landroid/content/ContentProvider;" && mn == "getContext") {
+            ctx.mayThrow = false
+            val existing = ctx.statics[SYNTH_APPLICATION_FID]
+            if (existing != null && existing.objId >= 0 && existing.objId in ctx.heap) {
+                return emitOne(existing)
+            }
+            val id = allocSiteId()
+            ctx.heap = ctx.heap.put(id, HeapObj(concreteClassId = source.classIdOf("Landroid/content/Context;")))
+            return emitOne(SymVal.obj(id))
+        }
         if (dc == "Landroid/content/ContentResolver;") {
+            val dispatch = tryDispatchInAppProvider(
+                callerMethodId, callerClassId, rootMethodId, rootClassId, instrIdx,
+                dc, mn, params, retDesc, args, ctx, emitSinks, allocSiteId
+            )
+            if (dispatch != null) return dispatch
             val res = modelContentResolver(mn, args, ctx, allocSiteId)
             if (res != null) return emitOne(res)
         }
+        if (dc == "Landroid/database/MatrixCursor\$RowBuilder;" && mn == "add") {
+            ctx.mayThrow = false
+            val recv = args.firstOrNull()
+            val added = args.lastOrNull()
+            val cursorObjId = recv?.objId?.takeIf { it >= 0 }?.let { ctx.heap[it]?.fields?.get("\$cursor")?.objId } ?: -1
+            if (cursorObjId >= 0 && added != null) {
+                val t = DomainOps.combinedTaint(added, ctx.heap)
+                val tags = DomainOps.combinedSourceTags(added, ctx.heap)
+                ctx.updateObj(cursorObjId) { it.copy(taint = it.taint or t, sourceTags = it.sourceTags + tags) }
+            }
+            return emitOne(recv ?: SymVal.UNKNOWN)
+        }
         if (dc == "Landroid/database/Cursor;" || dc == "Landroid/database/MatrixCursor;") {
-            if (mn == "getString" || mn == "getInt" || mn == "getLong" || mn == "getBlob") {
+            if (dc == "Landroid/database/MatrixCursor;" && mn == "addRow" && args.size >= 2) {
+                ctx.mayThrow = false
+                val recv = args[0]
+                val rowArg = args[1]
+                val t = DomainOps.combinedTaint(rowArg, ctx.heap)
+                val tags = DomainOps.combinedSourceTags(rowArg, ctx.heap)
+                ctx.updateObj(recv.objId) { it.copy(taint = it.taint or t, sourceTags = it.sourceTags + tags) }
+                return emitOne(SymVal.UNKNOWN)
+            }
+            if (dc == "Landroid/database/MatrixCursor;" && mn == "newRow") {
+                ctx.mayThrow = false
+                val recv = args.firstOrNull()
+                val rbId = allocSiteId()
+                val fields = if (recv != null) mapOf("\$cursor" to recv) else emptyMap()
+                ctx.heap = ctx.heap.put(
+                    rbId,
+                    HeapObj(
+                        concreteClassId = source.internClassId("Landroid/database/MatrixCursor\$RowBuilder;"),
+                        fields = fields,
+                        flags = ObjFlags.FRESH_LOCAL_NEW
+                    )
+                )
+                return emitOne(SymVal.obj(rbId))
+            }
+            if (mn == "getString" || mn == "getInt" || mn == "getLong" || mn == "getBlob" ||
+                mn == "getDouble" || mn == "getFloat" || mn == "getShort"
+            ) {
+                ctx.mayThrow = false
                 val recv = args.firstOrNull()
                 val t = DomainOps.combinedTaint(recv, ctx.heap)
                 val tags = DomainOps.combinedSourceTags(recv, ctx.heap)
-                return emitOne(SymVal(nullness = if (mn == "getInt" || mn == "getLong") Nullness.NON_NULL else Nullness.MAYBE_NULL, taint = t, sourceTags = tags))
+                val isPrim = mn != "getString" && mn != "getBlob"
+                return emitOne(SymVal(nullness = if (isPrim) Nullness.NON_NULL else Nullness.MAYBE_NULL, taint = t, sourceTags = tags))
+            }
+            if (mn == "moveToFirst" || mn == "moveToNext" || mn == "moveToPosition" || mn == "moveToLast" ||
+                mn == "moveToPrevious" || mn == "getCount" || mn == "getColumnIndex" || mn == "getColumnIndexOrThrow" ||
+                mn == "isAfterLast" || mn == "isBeforeFirst" || mn == "close"
+            ) {
+                ctx.mayThrow = false
             }
             return emitOne(if (isIntReturn(retDesc)) SymVal.INT_UNKNOWN else SymVal.UNKNOWN)
         }
@@ -1409,7 +2110,7 @@ class RuntimeModels(
                 )
             }
         }
-        if (dc == "Ljava/net/Socket;" && mn == "getOutputStream") {
+        if ((dc == "Ljava/net/Socket;" || dc == "Ljavax/net/ssl/SSLSocket;") && mn == "getOutputStream") {
             val id = allocSiteId()
             ctx.heap = ctx.heap.put(id, HeapObj(source.classIdOf("Ljava/io/OutputStream;"), flags = ObjFlags.FILE_EXTERNAL))
             return emitOne(SymVal.obj(id))
@@ -1575,7 +2276,7 @@ class RuntimeModels(
                 }
                 dc == "Ljava/io/FileOutputStream;" || dc == "Ljava/io/FileWriter;" || dc == "Ljava/io/OutputStreamWriter;" ||
                     dc == "Ljava/io/BufferedWriter;" || dc == "Ljava/io/OutputStream;" || dc == "Ljava/io/PrintWriter;" ||
-                    dc == "Ljava/io/DataOutputStream;" || dc == "Ljava/io/BufferedOutputStream;" -> {
+                    dc == "Ljava/io/PrintStream;" || dc == "Ljava/io/DataOutputStream;" || dc == "Ljava/io/BufferedOutputStream;" -> {
                     if (mn == "<init>" && args.size >= 2) {
                         val target = args[1]
                         val t = DomainOps.combinedTaint(target, ctx.heap)
@@ -1938,7 +2639,15 @@ class RuntimeModels(
                         if (d == "[B" || d == "[C") {
                             curHeap = curHeap.put(
                                 a.objId,
-                                obj.copy(taint = (obj.taint and TaintBits.BYTE_ORIGIN_MASK.inv()) or TaintBits.BYTE_UNKNOWN)
+                                obj.copy(
+                                    taint = (obj.taint and TaintBits.BYTE_ORIGIN_MASK.inv()) or TaintBits.BYTE_UNKNOWN,
+                                    flags = obj.flags and ObjFlags.FRESH_LOCAL_NEW.inv()
+                                )
+                            )
+                        } else if (d.startsWith("[") && (obj.flags and ObjFlags.FRESH_LOCAL_NEW) != 0) {
+                            curHeap = curHeap.put(
+                                a.objId,
+                                obj.copy(flags = obj.flags and ObjFlags.FRESH_LOCAL_NEW.inv())
                             )
                         }
                     }
@@ -1987,8 +2696,12 @@ class RuntimeModels(
             "toString" -> a0 ?: SymVal.UNKNOWN
             "valueOf" -> {
                 val v = a0 ?: return SymVal.UNKNOWN
-                val t = DomainOps.combinedTaint(v, ctx.heap)
-                val tags = DomainOps.combinedSourceTags(v, ctx.heap)
+                var t = DomainOps.combinedTaint(v, ctx.heap)
+                var tags = DomainOps.combinedSourceTags(v, ctx.heap)
+                if (isLocationObject(v, ctx.heap)) {
+                    t = t or TaintBits.SENSITIVE_LOCATION
+                    tags = tags + "Location.toString()"
+                }
                 val s = DomainOps.stringOf(v, ctx.heap) ?: v.intVal?.toString()
                 if (s != null) SymVal.strConst(s, t).copy(sourceTags = tags)
                 else SymVal(nullness = Nullness.NON_NULL, taint = t, sourceTags = tags)
@@ -2185,8 +2898,12 @@ class RuntimeModels(
             "append" -> {
                 val a1 = args.getOrNull(1)
                 val appStr = DomainOps.stringOf(a1, ctx.heap) ?: a1?.intVal?.toString()
-                val t = DomainOps.combinedTaint(a1, ctx.heap)
-                val tags = DomainOps.combinedSourceTags(a1, ctx.heap)
+                var t = DomainOps.combinedTaint(a1, ctx.heap)
+                var tags = DomainOps.combinedSourceTags(a1, ctx.heap)
+                if (isLocationObject(a1, ctx.heap)) {
+                    t = t or TaintBits.SENSITIVE_LOCATION
+                    tags = tags + "Location.toString()"
+                }
                 ctx.updateOrCreateObj(recv.objId, source.classIdOf(dc)) { obj ->
                     val nextStr = if (obj.stringContent != null && appStr != null) obj.stringContent + appStr else null
                     obj.copy(stringContent = nextStr, taint = obj.taint or t, sourceTags = obj.sourceTags + tags)
@@ -2538,23 +3255,51 @@ class RuntimeModels(
             }
             "toArray" -> {
                 val obj = if (recv.objId >= 0) ctx.heap[recv.objId] else null
-                val id = allocSiteId()
-                var elems = PersistentIntMap.empty<SymVal>()
-                if (obj != null) {
-                    for (k in obj.listEntries.indices) elems = elems.put(k, obj.listEntries[k])
-                }
-                ctx.heap = ctx.heap.put(
-                    id,
-                    HeapObj(
-                        concreteClassId = source.classIdOf("[Ljava/lang/Object;"),
+                val size = obj?.listEntries?.size ?: 0
+                val destVal = args.getOrNull(1)
+                val destObj = if (destVal != null && destVal.objId >= 0) ctx.heap[destVal.objId] else null
+                val fitsInPlace = destVal != null && destVal.objId >= 0 && destObj != null &&
+                    (destObj.arrayLength == null || destObj.arrayLength >= size)
+                if (fitsInPlace) {
+                    var elems = destObj!!.arrayElems
+                    if (obj != null) {
+                        for (k in obj.listEntries.indices) elems = elems.put(k, obj.listEntries[k])
+                        if (obj.listUnknown == null && destObj.arrayLength != null && destObj.arrayLength > size) {
+                            elems = elems.put(size, SymVal.NULL)
+                        }
+                    }
+                    val mergedTaint = destObj.taint or (obj?.taint ?: 0L)
+                    val mergedTags = destObj.sourceTags + (obj?.sourceTags.orEmpty())
+                    val updated = destObj.copy(
                         arrayElems = elems,
-                        arrayUnknown = obj?.listUnknown,
-                        arrayLength = if (obj != null && obj.listUnknown == null) obj.listEntries.size else null,
-                        taint = obj?.taint ?: 0L,
-                        sourceTags = obj?.sourceTags.orEmpty()
+                        arrayUnknown = obj?.listUnknown ?: destObj.arrayUnknown,
+                        taint = mergedTaint,
+                        sourceTags = mergedTags
                     )
-                )
-                listOf(SymVal.obj(id, obj?.taint ?: 0L).copy(sourceTags = obj?.sourceTags.orEmpty()))
+                    ctx.heap = ctx.heap.put(destVal!!.objId, updated)
+                    listOf(SymVal.obj(destVal.objId, mergedTaint).copy(sourceTags = mergedTags))
+                } else {
+                    val id = allocSiteId()
+                    var elems = PersistentIntMap.empty<SymVal>()
+                    if (obj != null) {
+                        for (k in obj.listEntries.indices) elems = elems.put(k, obj.listEntries[k])
+                    }
+                    val arrCid = destObj?.concreteClassId?.takeIf { it >= 0 }
+                        ?: source.classIdOf("[Ljava/lang/Object;")
+                    ctx.heap = ctx.heap.put(
+                        id,
+                        HeapObj(
+                            concreteClassId = arrCid,
+                            arrayElems = elems,
+                            arrayUnknown = obj?.listUnknown,
+                            arrayLength = if (obj != null && obj.listUnknown == null) size else null,
+                            taint = obj?.taint ?: 0L,
+                            sourceTags = obj?.sourceTags.orEmpty(),
+                            flags = ObjFlags.FRESH_LOCAL_NEW
+                        )
+                    )
+                    listOf(SymVal.obj(id, obj?.taint ?: 0L).copy(sourceTags = obj?.sourceTags.orEmpty()))
+                }
             }
             else -> null
         }
@@ -2765,9 +3510,9 @@ class RuntimeModels(
         emitSinks: Boolean,
         allocSiteId: () -> Int
     ): ModelOutcome? {
-        fun handled(ret: SymVal): ModelOutcome.Handled {
+        fun handled(ret: SymVal, mayThrow: Boolean = true): ModelOutcome.Handled {
             emitEvent(ObserverEvent.InvokeEvent(callerMethodId, callerClassId, rootMethodId, rootClassId, instrIdx, dc, mn, params, retDesc, args, ctx.heap, ret, emitSinks))
-            return ModelOutcome.Handled(listOf(ret), ctx.heap, ctx.statics, ctx.crypto)
+            return ModelOutcome.Handled(listOf(ret), ctx.heap, ctx.statics, ctx.crypto, mayThrow = mayThrow)
         }
         return when {
             (dc == "Ljava/lang/Class;" && mn == "forName") ||
@@ -2778,8 +3523,9 @@ class RuntimeModels(
                 val cid = smali?.let { source.classIdOf(it) } ?: -1
                 val t = DomainOps.combinedTaint(nameArg, ctx.heap)
                 val tags = DomainOps.combinedSourceTags(nameArg, ctx.heap)
-                if (rawName != null && smali != null && t == 0L &&
-                    (cid < 0 || !source.isDefinedInDex(cid)) && !isBootClassLoaderOwner(smali)
+                val isConcreteConstant = rawName != null && smali != null && (t and TaintBits.ATTACKER_MASK) == 0L
+                if (isConcreteConstant &&
+                    (cid < 0 || !source.isDefinedInDex(cid)) && !isBootClassLoaderOwner(smali!!)
                 ) {
                     emitEvent(
                         ObserverEvent.InvokeEvent(
@@ -2788,13 +3534,25 @@ class RuntimeModels(
                         )
                     )
                     return ModelOutcome.Throws(
-                        exceptionClassId = source.classIdOf("Ljava/lang/ClassNotFoundException;"),
+                        exceptionClassId = source.internClassId("Ljava/lang/ClassNotFoundException;"),
                         heap = ctx.heap,
                         statics = ctx.statics,
                         cryptoState = ctx.crypto
                     )
                 }
-                handled(SymVal(nullness = Nullness.NON_NULL, strVal = rawName, classId = cid, taint = t, sourceTags = tags))
+                val definitelyFound = isConcreteConstant &&
+                    ((cid >= 0 && source.isDefinedInDex(cid)) || isBootClassLoaderOwner(smali!!))
+                handled(SymVal(nullness = Nullness.NON_NULL, strVal = rawName, classId = cid, taint = t, sourceTags = tags), mayThrow = !definitelyFound)
+            }
+            dc == "Ljava/lang/Class;" && mn == "getClassLoader" -> {
+                val cid = args.firstOrNull()?.classId ?: -1
+                val res = when {
+                    cid >= 0 && source.isDefinedInDex(cid) ->
+                        SymVal(nullness = Nullness.NON_NULL, classId = source.internClassId("Ldalvik/system/PathClassLoader;"))
+                    cid >= 0 && isBootClassLoaderOwner(source.classDescriptor(cid)) -> SymVal.NULL
+                    else -> SymVal.NON_NULL_UNKNOWN
+                }
+                handled(res, mayThrow = false)
             }
             dc == "Ljava/lang/Class;" && (mn == "getName" || mn == "getCanonicalName" || mn == "getSimpleName") -> {
                 val recv = args.firstOrNull()
@@ -3030,7 +3788,13 @@ class RuntimeModels(
                 if (recv != null) fields["\$cls"] = recv
                 if (fName != null) fields["\$name"] = SymVal.strConst(fName)
                 ctx.heap = ctx.heap.put(id, HeapObj(source.classIdOf("Ljava/lang/reflect/Field;"), fields = fields))
-                handled(SymVal.obj(id))
+                val recvDesc = when {
+                    recv != null && recv.classId >= 0 -> source.classDescriptor(recv.classId)
+                    recv?.strVal != null -> DexBytecodeSource.javaToSmali(recv.strVal)
+                    else -> null
+                }
+                val definitelyExists = recvDesc == "Landroid/os/Build\$VERSION;" && fName == "SDK_INT"
+                handled(SymVal.obj(id), mayThrow = !definitelyExists)
             }
             dc == "Ljava/lang/reflect/Field;" && mn == "get" -> {
                 val fObj = args.firstOrNull()?.let { if (it.objId >= 0) ctx.heap[it.objId] else null }
@@ -3048,7 +3812,16 @@ class RuntimeModels(
                             else -> null
                         }
                         if (clsDesc == "Landroid/os/Build\$VERSION;" && fName == "SDK_INT") {
-                            return handled(SymVal.intConst(maxOf(34, resources.manifest.targetSdkVersion).toLong()))
+                            val sdkVal = SymVal.intConst(maxOf(34, resources.manifest.targetSdkVersion).toLong())
+                            val boxId = allocSiteId()
+                            ctx.heap = ctx.heap.put(
+                                boxId,
+                                HeapObj(
+                                    concreteClassId = source.internClassId("Ljava/lang/Integer;"),
+                                    fields = mapOf("\$val" to sdkVal)
+                                )
+                            )
+                            return handled(SymVal.obj(boxId), mayThrow = false)
                         }
                         if (clsField != null && clsField.classId >= 0 && source.isDefinedInDex(clsField.classId)) {
                             val meta = source.classMeta(clsField.classId)
@@ -3244,7 +4017,15 @@ class RuntimeModels(
                 recv
             }
             mn == "addCategory" -> {
-                updateIntentField(recv, "\$cat", args.getOrNull(1), ctx)
+                val catArg = args.getOrNull(1)
+                updateIntentField(recv, "\$cat", catArg, ctx)
+                if (catArg != null && recv.objId >= 0) {
+                    val catStr = DomainOps.stringOf(catArg, ctx.heap)
+                    val entryVal = if (catStr != null) SymVal.strConst(catStr) else catArg
+                    ctx.updateObj(recv.objId) { obj ->
+                        if (entryVal in obj.listEntries) obj else obj.copy(listEntries = obj.listEntries + entryVal)
+                    }
+                }
                 recv
             }
             mn == "putExtra" && args.size >= 3 -> {
@@ -3293,7 +4074,7 @@ class RuntimeModels(
                 }
 
                 // Subscribe to intra-app channels for this component & action
-                val compCid = if (rootClassId in resources.componentNameByClassId) rootClassId else callerClassId
+                val compCid = resolveComponentClassId(rootClassId, callerClassId)
                 val compName = resources.componentNameByClassId[compCid] ?: DexBytecodeSource.smaliToJava(source.classDescriptor(compCid))
                 if (key != null) {
                     ctx.readKeys.add(ChannelStore.intentExtraKey(compName, key))
@@ -3303,6 +4084,7 @@ class RuntimeModels(
                     }
                 }
                 ctx.readKeys.add(ChannelStore.intentExtraKey(compName, "*"))
+                ctx.readKeys.add(ChannelStore.activityResultKey(compCid, "*"))
                 ctx.readBaseTaint = baseTaint
                 ctx.readBaseTag = tag
                 ctx.readExtraKey = key
@@ -3395,7 +4177,15 @@ class RuntimeModels(
                     )
                 }
                 if (callerName == "onSaveInstanceState" && key != null) {
-                    ctx.published.add(ChannelStore.savedStateKey(callerClassId, key) to v)
+                    val stateOwnerCid = resolveComponentClassId(rootClassId, callerClassId)
+                    ctx.published.add(ChannelStore.savedStateKey(stateOwnerCid, key) to v)
+                }
+                SymVal.UNKNOWN
+            }
+            mn == "remove" && args.size >= 2 -> {
+                val key = DomainOps.stringOf(args[1], ctx.heap)
+                if (key != null) {
+                    ctx.updateObj(recv.objId) { obj -> obj.copy(mapEntries = obj.mapEntries - key) }
                 }
                 SymVal.UNKNOWN
             }
@@ -3403,16 +4193,24 @@ class RuntimeModels(
                 val key = DomainOps.stringOf(args[1], ctx.heap)
                 val recvObj = if (recv.objId >= 0) ctx.heap[recv.objId] else null
                 val isInc = ((recvObj?.flags ?: 0) and ObjFlags.INTENT_INCOMING) != 0
+                val isSavedState = ((recvObj?.flags ?: 0) and ObjFlags.SAVED_STATE_BUNDLE) != 0
                 val localVal = if (recvObj != null) {
                     if (key != null) recvObj.mapEntries[key] ?: recvObj.mapUnknown else recvObj.mapUnknown
                 } else null
                 if (localVal != null && !isInc) return localVal
+                if (localVal == null && recvObj != null && !isInc &&
+                    (recvObj.flags and ObjFlags.FRESH_LOCAL_NEW) != 0 &&
+                    recvObj.mapUnknown == null &&
+                    (key != null || recvObj.mapEntries.isEmpty())
+                ) {
+                    return defaultAbsentBundleValue(args, retDesc)
+                }
 
                 val baseTaint = if (isInc) TaintBits.INTENT_EXTRA else 0L
                 val tag = "Bundle.$mn(${key ?: "*"})"
+                val compCid = resolveComponentClassId(rootClassId, callerClassId)
                 if (key != null) {
                     if (isInc) {
-                        val compCid = if (rootClassId in resources.componentNameByClassId) rootClassId else callerClassId
                         val compName = resources.componentNameByClassId[compCid] ?: DexBytecodeSource.smaliToJava(source.classDescriptor(compCid))
                         ctx.readKeys.add(ChannelStore.intentExtraKey(compName, key))
                         ctx.readKeys.add(ChannelStore.activityResultKey(compCid, key))
@@ -3420,9 +4218,12 @@ class RuntimeModels(
                             ctx.readKeys.add(ChannelStore.actionExtraKey(act, key))
                         }
                     }
-                    if (callerName == "onCreate" || callerName == "onRestoreInstanceState") {
-                        ctx.readKeys.add(ChannelStore.savedStateKey(callerClassId, key))
+                    if (isSavedState || callerName == "onCreate" || callerName == "onRestoreInstanceState") {
+                        ctx.readKeys.add(ChannelStore.savedStateKey(compCid, key))
                     }
+                }
+                if (isInc) {
+                    ctx.readKeys.add(ChannelStore.activityResultKey(compCid, "*"))
                 }
                 ctx.readBaseTaint = baseTaint
                 ctx.readBaseTag = if (isInc) tag else null
@@ -3437,23 +4238,37 @@ class RuntimeModels(
                     ctx.heap = ctx.heap.put(id, HeapObj(cid, taint = baseTaint, sourceTags = setOf(tag), flags = ObjFlags.INTENT_INCOMING))
                     return SymVal.obj(id, baseTaint, tag).withExtraProvenance(key, callerClassId)
                 }
+                if (localVal == null && isSavedState && !isInc && recvObj != null && recvObj.mapUnknown == null) {
+                    return defaultAbsentBundleValue(args, retDesc)
+                }
                 localVal ?: if (isInc) SymVal.tainted(baseTaint, tag, extraKey = key, ownerClassId = callerClassId) else SymVal.UNKNOWN
             }
             mn == "containsKey" && args.size >= 2 -> {
                 val key = DomainOps.stringOf(args[1], ctx.heap)
                 val recvObj = if (recv.objId >= 0) ctx.heap[recv.objId] else null
                 val isInc = ((recvObj?.flags ?: 0) and ObjFlags.INTENT_INCOMING) != 0
+                val isSavedState = ((recvObj?.flags ?: 0) and ObjFlags.SAVED_STATE_BUNDLE) != 0
+                val compCid = resolveComponentClassId(rootClassId, callerClassId)
                 when {
                     recvObj != null && key != null && key in recvObj.mapEntries -> SymVal.intConst(1L)
                     recvObj != null && !isInc && recvObj.mapUnknown == null &&
                         ((recvObj.flags and ObjFlags.FRESH_LOCAL_NEW) != 0 ||
-                            (callerName == "onCreate" && key != null && channels.readFacts(ChannelStore.savedStateKey(callerClassId, key)).isEmpty())) ->
+                            ((isSavedState || callerName == "onCreate") && key != null &&
+                                channels.readFacts(ChannelStore.savedStateKey(compCid, key)).isEmpty())) ->
                         SymVal.intConst(0L)
                     else -> SymVal.INT_UNKNOWN
                 }
             }
             else -> null
         }
+    }
+
+    private fun defaultAbsentBundleValue(args: List<SymVal>, retDesc: String): SymVal = when {
+        args.size >= 3 -> args[2]
+        retDesc == "I" || retDesc == "J" || retDesc == "Z" || retDesc == "S" || retDesc == "B" || retDesc == "C" ->
+            SymVal.intConst(0L)
+        retDesc == "F" || retDesc == "D" -> SymVal.NON_NULL_UNKNOWN
+        else -> SymVal.NULL
     }
 
     private fun modelUri(
@@ -3489,7 +4304,8 @@ class RuntimeModels(
             val t = DomainOps.combinedTaint(fArg, ctx.heap)
             val tags = DomainOps.combinedSourceTags(fArg, ctx.heap)
             val s = DomainOps.stringOf(fArg, ctx.heap)
-            ctx.heap = ctx.heap.put(id, HeapObj(source.classIdOf("Landroid/net/Uri;"), stringContent = s, taint = t, sourceTags = tags))
+            val fFlags = (fArg?.let { if (it.objId >= 0) ctx.heap[it.objId]?.flags ?: 0 else 0 } ?: 0) and ObjFlags.FILE_EXTERNAL
+            ctx.heap = ctx.heap.put(id, HeapObj(source.classIdOf("Landroid/net/Uri;"), stringContent = s, taint = t, sourceTags = tags, flags = fFlags))
             SymVal.obj(id, t).copy(strVal = s, sourceTags = tags)
         }
         dc == "Landroid/net/Uri;" && (mn == "getLastPathSegment" || mn == "getPath" || mn == "getQueryParameter" || mn == "getBooleanQueryParameter" || mn == "getHost" || mn == "getScheme" || mn == "toString") -> {
@@ -3554,10 +4370,27 @@ class RuntimeModels(
         allocSiteId: () -> Int
     ): SymVal? = when (mn) {
         "getPackageName" -> {
+            if (args.firstOrNull()?.isDefNonNull == true) ctx.mayThrow = false
             val pkg = resources.manifest.packageName
             if (pkg.isNotEmpty()) SymVal.strConst(pkg) else SymVal.UNKNOWN
         }
+        "getComponentName" -> {
+            if (args.firstOrNull()?.isDefNonNull == true) ctx.mayThrow = false
+            val pkg = resources.manifest.packageName
+            val cls = DexBytecodeSource.smaliToJava(source.classDescriptor(callerClassId))
+            val id = allocSiteId()
+            ctx.heap = ctx.heap.put(
+                id,
+                HeapObj(
+                    concreteClassId = source.internClassId("Landroid/content/ComponentName;"),
+                    fields = mapOf("\$pkg" to SymVal.strConst(pkg), "\$cls" to SymVal.strConst(cls)),
+                    flags = ObjFlags.FRESH_LOCAL_NEW
+                )
+            )
+            SymVal.obj(id)
+        }
         "getApplication", "getApplicationContext" -> {
+            if (args.firstOrNull()?.isDefNonNull == true) ctx.mayThrow = false
             val existing = ctx.statics[SYNTH_APPLICATION_FID]
             if (existing != null && existing.objId >= 0 && existing.objId in ctx.heap) {
                 existing
@@ -3570,19 +4403,44 @@ class RuntimeModels(
             }
         }
         "getResources" -> {
+            if (args.firstOrNull()?.isDefNonNull == true) ctx.mayThrow = false
             val id = allocSiteId()
             ctx.heap = ctx.heap.put(id, HeapObj(concreteClassId = source.classIdOf("Landroid/content/res/Resources;")))
             SymVal.obj(id)
         }
         "getPackageManager" -> {
+            if (args.firstOrNull()?.isDefNonNull == true) ctx.mayThrow = false
             val id = allocSiteId()
             ctx.heap = ctx.heap.put(id, HeapObj(concreteClassId = source.classIdOf("Landroid/content/pm/PackageManager;")))
             SymVal.obj(id)
         }
         "getLayoutInflater" -> {
+            val recv = args.firstOrNull()
+            if (recv?.isDefNonNull == true) ctx.mayThrow = false
             val id = allocSiteId()
-            ctx.heap = ctx.heap.put(id, HeapObj(concreteClassId = source.classIdOf("Landroid/view/LayoutInflater;")))
+            val fields = if (recv != null) mapOf("\$context" to recv) else emptyMap()
+            ctx.heap = ctx.heap.put(id, HeapObj(concreteClassId = source.classIdOf("Landroid/view/LayoutInflater;"), fields = fields))
             SymVal.obj(id)
+        }
+        "getActivity" -> {
+            val recv = args.firstOrNull()
+            if (recv?.isDefNonNull == true) ctx.mayThrow = false
+            val act = recv?.objId?.takeIf { it >= 0 }?.let { ctx.heap[it]?.fields?.get("\$activity") }
+            act ?: SymVal.NON_NULL_UNKNOWN
+        }
+        "setContentView" -> {
+            val recv = args.firstOrNull()
+            if (recv?.isDefNonNull == true) ctx.mayThrow = false
+            val resId = args.getOrNull(1)?.intVal?.toInt()
+            recordInflatedLayoutFragments(resId, recv, ctx)
+            SymVal.UNKNOWN
+        }
+        "getLastNonConfigurationInstance" -> {
+            val recv = args.firstOrNull()
+            if (recv?.isDefNonNull == true) ctx.mayThrow = false
+            val compCid = resolveComponentClassId(rootClassId, callerClassId)
+            ctx.readKeys.add(ChannelStore.savedStateKey(compCid, "\$nonConfigInstance"))
+            SymVal.NULL
         }
         "getString" -> {
             val resId = args.getOrNull(1)?.intVal?.toInt()
@@ -3640,8 +4498,11 @@ class RuntimeModels(
             ctx.heap = ctx.heap.put(id, HeapObj(source.classIdOf("Ljava/io/FileInputStream;"), stringContent = fileName))
             SymVal.obj(id)
         }
-        "startActivity", "startActivityForResult", "startService", "startForegroundService",
-        "sendBroadcast", "sendOrderedBroadcast", "bindService" -> {
+        "startActivity", "startActivityForResult", "startActivityAsUser",
+        "startService", "startForegroundService",
+        "sendBroadcast", "sendOrderedBroadcast", "sendBroadcastAsUser", "sendOrderedBroadcastAsUser",
+        "sendStickyBroadcast", "sendStickyOrderedBroadcast", "sendStickyBroadcastAsUser",
+        "bindService" -> {
             val intentObj = args.getOrNull(1)?.let { if (it.objId >= 0) ctx.heap[it.objId] else null }
             if (intentObj != null) {
                 val targetNames = LinkedHashSet<String>()
@@ -3666,6 +4527,17 @@ class RuntimeModels(
                         }
                     }
                 }
+                if (mn == "startActivityForResult" && actionStr != null && targetCids.isEmpty()) {
+                    for (act in resources.manifest.activities) {
+                        if (act.isEnabled && act.intentFilters.any { actionStr in it.actions }) {
+                            val actCid = source.classIdOf(DexBytecodeSource.javaToSmali(act.name))
+                            if (actCid >= 0) {
+                                targetCids.add(actCid)
+                                targetNames.add(act.name)
+                            }
+                        }
+                    }
+                }
                 if (mn == "bindService" && targetCids.isNotEmpty()) {
                     val connCid = args.getOrNull(2)?.let { if (it.objId >= 0) ctx.heap[it.objId]?.concreteClassId ?: -1 else -1 } ?: -1
                     val owners = enclosingOwnerClassIds(callerClassId, rootClassId, connCid)
@@ -3681,7 +4553,31 @@ class RuntimeModels(
                     }
                 }
                 if (mn == "startActivityForResult") {
-                    for (cid in targetCids) channels.recordActivityResultTarget(callerClassId, cid)
+                    val callerCompCid = resolveComponentClassId(rootClassId, callerClassId)
+                    for (cid in targetCids) {
+                        channels.recordActivityResultTarget(callerCompCid, cid)
+                        for (ek in channels.activityResultTargetKeysFor(cid)) {
+                            ctx.channelBridges.add(
+                                ChannelStore.activityTargetResultKey(cid, ek) to ChannelStore.activityResultKey(callerCompCid, ek)
+                            )
+                        }
+                        for ((ek, ev) in intentObj.mapEntries) {
+                            val callKey = ChannelStore.activityCallExtraKey(callerCompCid, cid, ek)
+                            ctx.published.add(callKey to ev)
+                            channels.recordActivityResultSentExtra(callerCompCid, cid, ek)
+                            if (channels.doesActivityResultBounceIncoming(cid)) {
+                                ctx.channelBridges.add(callKey to ChannelStore.activityResultKey(callerCompCid, ek))
+                            }
+                        }
+                        intentObj.mapUnknown?.let { uv ->
+                            val callKey = ChannelStore.activityCallExtraKey(callerCompCid, cid, "*")
+                            ctx.published.add(callKey to uv)
+                            channels.recordActivityResultSentExtra(callerCompCid, cid, "*")
+                            if (channels.doesActivityResultBounceIncoming(cid)) {
+                                ctx.channelBridges.add(callKey to ChannelStore.activityResultKey(callerCompCid, "*"))
+                            }
+                        }
+                    }
                 }
                 for ((ek, ev) in intentObj.mapEntries) {
                     for (tName in targetNames) ctx.published.add(ChannelStore.intentExtraKey(tName, ek) to ev)
@@ -3697,17 +4593,100 @@ class RuntimeModels(
         "setResult" -> {
             val intentObj = args.lastOrNull()?.let { if (it.objId >= 0) ctx.heap[it.objId] else null }
             if (intentObj != null) {
-                for (callerCid in channels.activityResultCallersFor(callerClassId)) {
-                    for ((ek, ev) in intentObj.mapEntries) {
-                        ctx.published.add(ChannelStore.activityResultKey(callerCid, ek) to ev)
+                val targetCompCid = resolveComponentClassId(rootClassId, callerClassId)
+                val callers = channels.activityResultCallersFor(targetCompCid)
+                for ((ek, ev) in intentObj.mapEntries) {
+                    val tgtKey = ChannelStore.activityTargetResultKey(targetCompCid, ek)
+                    ctx.published.add(tgtKey to ev)
+                    channels.recordActivityResultTargetKey(targetCompCid, ek)
+                    for (callerCid in callers) {
+                        ctx.channelBridges.add(tgtKey to ChannelStore.activityResultKey(callerCid, ek))
+                    }
+                }
+                intentObj.mapUnknown?.let { uv ->
+                    val tgtKey = ChannelStore.activityTargetResultKey(targetCompCid, "*")
+                    ctx.published.add(tgtKey to uv)
+                    channels.recordActivityResultTargetKey(targetCompCid, "*")
+                    for (callerCid in callers) {
+                        ctx.channelBridges.add(tgtKey to ChannelStore.activityResultKey(callerCid, "*"))
+                    }
+                }
+                if ((intentObj.flags and ObjFlags.INTENT_INCOMING) != 0) {
+                    channels.recordActivityResultBouncesIncoming(targetCompCid)
+                    for ((callerCid, ek) in channels.activityResultSentExtrasFor(targetCompCid)) {
+                        ctx.channelBridges.add(
+                            ChannelStore.activityCallExtraKey(callerCid, targetCompCid, ek) to
+                                ChannelStore.activityResultKey(callerCid, ek)
+                        )
                     }
                 }
             }
             SymVal.UNKNOWN
         }
         "getWindow" -> {
+            val recv = args.firstOrNull()
+            if (recv?.isDefNonNull == true) ctx.mayThrow = false
             val id = allocSiteId()
-            ctx.heap = ctx.heap.put(id, HeapObj(source.classIdOf("Landroid/view/Window;")))
+            val fields = if (recv != null) mapOf("\$callback" to recv) else emptyMap()
+            ctx.heap = ctx.heap.put(id, HeapObj(source.classIdOf("Landroid/view/Window;"), fields = fields, flags = ObjFlags.FRESH_LOCAL_NEW))
+            SymVal.obj(id)
+        }
+        "getFragmentManager" -> {
+            val recv = args.firstOrNull()
+            if (recv?.isDefNonNull == true) ctx.mayThrow = false
+            val existing = recv?.objId?.takeIf { it >= 0 }?.let { ctx.heap[it]?.fields?.get("\$fragmentManager") }
+            if (existing != null && existing.objId >= 0 && existing.objId in ctx.heap) {
+                existing
+            } else {
+                val hostAct = recv?.objId?.takeIf { it >= 0 }?.let { oid ->
+                    val obj = ctx.heap[oid]
+                    if (obj != null && obj.concreteClassId >= 0 && source.isSubclassOf(obj.concreteClassId, "Landroid/app/Activity;")) recv
+                    else obj?.fields?.get("\$activity")
+                }
+                val id = allocSiteId()
+                ctx.heap = ctx.heap.put(
+                    id,
+                    HeapObj(
+                        concreteClassId = source.internClassId("Landroid/app/FragmentManager;"),
+                        fields = if (hostAct != null) mapOf("\$activity" to hostAct) else emptyMap(),
+                        flags = ObjFlags.FRESH_LOCAL_NEW
+                    )
+                )
+                val v = SymVal.obj(id)
+                if (recv != null && recv.objId >= 0) {
+                    ctx.updateObj(recv.objId) { it.copy(fields = it.fields + ("\$fragmentManager" to v)) }
+                }
+                v
+            }
+        }
+        "getOnBackInvokedDispatcher" -> {
+            if (args.firstOrNull()?.isDefNonNull == true) ctx.mayThrow = false
+            val id = allocSiteId()
+            ctx.heap = ctx.heap.put(
+                id,
+                HeapObj(
+                    concreteClassId = source.internClassId("Landroid/window/OnBackInvokedDispatcher;"),
+                    flags = ObjFlags.FRESH_LOCAL_NEW
+                )
+            )
+            SymVal.obj(id)
+        }
+        "getTheme" -> {
+            if (args.firstOrNull()?.isDefNonNull == true) ctx.mayThrow = false
+            val id = allocSiteId()
+            ctx.heap = ctx.heap.put(
+                id,
+                HeapObj(concreteClassId = source.internClassId("Landroid/content/res/Resources\$Theme;"), flags = ObjFlags.FRESH_LOCAL_NEW)
+            )
+            SymVal.obj(id)
+        }
+        "obtainStyledAttributes" -> {
+            if (args.firstOrNull()?.isDefNonNull == true) ctx.mayThrow = false
+            val id = allocSiteId()
+            ctx.heap = ctx.heap.put(
+                id,
+                HeapObj(concreteClassId = source.internClassId("Landroid/content/res/TypedArray;"), flags = ObjFlags.FRESH_LOCAL_NEW)
+            )
             SymVal.obj(id)
         }
         "findViewById", "requireViewById" -> {
@@ -3730,6 +4709,127 @@ class RuntimeModels(
         else -> null
     }
 
+    private fun resolveComponentClassId(rootClassId: Int, callerClassId: Int): Int {
+        if (rootClassId in resources.componentNameByClassId) return rootClassId
+        if (callerClassId in resources.componentNameByClassId) return callerClassId
+        for (cid in intArrayOf(rootClassId, callerClassId)) {
+            if (cid < 0) continue
+            var desc = source.classDescriptor(cid)
+            while ('$' in desc) {
+                desc = desc.substring(0, desc.lastIndexOf('$')) + ";"
+                val outerId = source.classIdOf(desc)
+                if (outerId >= 0 && outerId in resources.componentNameByClassId) return outerId
+            }
+        }
+        return if (rootClassId >= 0) rootClassId else callerClassId
+    }
+
+    private fun recordInflatedLayoutFragments(layoutResId: Int?, hostActVal: SymVal?, ctx: CallCtx) {
+        if (layoutResId == null || hostActVal == null || hostActVal.objId < 0) return
+        val fragCids = resources.layoutFragmentsByResId[layoutResId] ?: return
+        val hostCid = ctx.heap[hostActVal.objId]?.concreteClassId ?: -1
+        if (hostCid < 0 || !source.isSubclassOf(hostCid, "Landroid/app/Activity;")) return
+        for (fcid in fragCids) {
+            ctx.attachedFragments.add(ModelOutcome.AttachedFragment(fcid, hostActVal))
+        }
+    }
+
+    private fun findInAppProviderClassId(authority: String): Int {
+        for ((cid, prov) in resources.providerByClassId) {
+            if (!prov.isEnabled || !source.isDefinedInDex(cid)) continue
+            val auths = prov.authority ?: continue
+            if (auths.split(';').any { it.trim() == authority }) return cid
+        }
+        return -1
+    }
+
+    private fun resolveProviderMethod(providerCid: Int, methodName: String, callParams: Array<String>): Int {
+        var exact = -1
+        var fallback5Query = -1
+        var cur = providerCid
+        val visited = HashSet<Int>(8)
+        while (cur >= 0 && visited.add(cur) && source.isDefinedInDex(cur)) {
+            for (mid in source.classMeta(cur).methodIds) {
+                val mm = source.methodMeta(mid)
+                if (mm.isStatic || !mm.hasImplementation || mm.name != methodName) continue
+                if (mm.paramDescriptors.contentEquals(callParams)) {
+                    exact = mid
+                    break
+                }
+                if (methodName == "query" && callParams.size == 6 &&
+                    callParams[5] == "Landroid/os/CancellationSignal;" &&
+                    mm.paramDescriptors.size == 5 &&
+                    (0 until 5).all { mm.paramDescriptors[it] == callParams[it] } &&
+                    fallback5Query < 0
+                ) {
+                    fallback5Query = mid
+                }
+            }
+            if (exact >= 0) return exact
+            cur = source.classMeta(cur).superClassId
+        }
+        return fallback5Query
+    }
+
+    private fun tryDispatchInAppProvider(
+        callerMethodId: Int,
+        callerClassId: Int,
+        rootMethodId: Int,
+        rootClassId: Int,
+        instrIdx: Int,
+        dc: String,
+        mn: String,
+        params: Array<String>,
+        retDesc: String,
+        args: List<SymVal>,
+        ctx: CallCtx,
+        emitSinks: Boolean,
+        allocSiteId: () -> Int
+    ): ModelOutcome.DispatchDex? {
+        if (mn != "insert" && mn != "update" && mn != "delete" && mn != "query") return null
+        val u = DomainOps.stringOf(args.getOrNull(1), ctx.heap) ?: return null
+        val auth = extractAuthority(u) ?: return null
+        val provCid = findInAppProviderClassId(auth)
+        if (provCid < 0 || provCid == callerClassId) return null
+        val targetMid = resolveProviderMethod(provCid, mn, params)
+        if (targetMid < 0) return null
+
+        if (mn == "insert" || mn == "update") {
+            val cvVal = args.getOrNull(2)
+            val t = DomainOps.combinedTaint(cvVal, ctx.heap)
+            val tags = DomainOps.combinedSourceTags(cvVal, ctx.heap)
+            if (t != 0L) {
+                val fact = SymVal(taint = t, sourceTags = tags)
+                ctx.published.add(ChannelStore.contentUriKey(u) to fact)
+                ctx.published.add(ChannelStore.contentUriKey(auth) to fact)
+            }
+        }
+        emitEvent(
+            ObserverEvent.InvokeEvent(
+                callerMethodId, callerClassId, rootMethodId, rootClassId, instrIdx,
+                dc, mn, params, retDesc, args, ctx.heap, SymVal.UNKNOWN, emitSinks
+            )
+        )
+        val provOid = allocSiteId()
+        ctx.heap = ctx.heap.put(provOid, HeapObj(concreteClassId = provCid))
+        val targetParamCount = source.methodMeta(targetMid).paramDescriptors.size
+        val callArgs = ArrayList<SymVal>(targetParamCount + 1)
+        callArgs.add(SymVal.obj(provOid))
+        for (i in 0 until targetParamCount) {
+            callArgs.add(args.getOrNull(i + 1) ?: SymVal.UNKNOWN)
+        }
+        val initMid = source.getNoArgInitMethodId(provCid)
+        return ModelOutcome.DispatchDex(
+            targetMethodIds = intArrayOf(targetMid),
+            callArgs = callArgs,
+            heap = ctx.heap,
+            statics = ctx.statics,
+            cryptoState = ctx.crypto,
+            publishedChannels = ctx.published,
+            preInitMethodId = initMid
+        )
+    }
+
     private fun modelSharedPrefs(
         dc: String,
         mn: String,
@@ -3746,8 +4846,14 @@ class RuntimeModels(
                 SymVal.obj(id)
             }
             dc == "Landroid/content/SharedPreferences;" && mn == "registerOnSharedPreferenceChangeListener" && args.size >= 2 -> {
-                val lcid = if (args[1].objId >= 0) ctx.heap[args[1].objId]?.concreteClassId ?: -1 else -1
-                if (lcid >= 0) channels.registerPrefChangeListener(fileName, lcid)
+                val listener = args[1]
+                val lcid = if (listener.objId >= 0) ctx.heap[listener.objId]?.concreteClassId ?: -1 else -1
+                if (lcid >= 0) {
+                    channels.registerPrefChangeListener(fileName, lcid)
+                    if (source.isDefinedInDex(lcid)) {
+                        ctx.registeredCallbacks.add(ModelOutcome.RegisteredCallback(lcid, listener.objId, "onSharedPreferenceChanged"))
+                    }
+                }
                 SymVal.UNKNOWN
             }
             dc == "Landroid/content/SharedPreferences;" && mn.startsWith("get") && args.size >= 2 -> {
@@ -3832,7 +4938,15 @@ class RuntimeModels(
     ): SymVal? = when {
         dc == "Landroid/os/Environment;" && (mn == "getExternalStorageDirectory" || mn == "getExternalStoragePublicDirectory") -> {
             val id = allocSiteId()
-            ctx.heap = ctx.heap.put(id, HeapObj(source.classIdOf("Ljava/io/File;"), fields = mapOf("\$root" to SymVal.strConst("external-path")), flags = ObjFlags.FILE_EXTERNAL))
+            ctx.heap = ctx.heap.put(
+                id,
+                HeapObj(
+                    source.classIdOf("Ljava/io/File;"),
+                    fields = mapOf("\$root" to SymVal.strConst("external-path")),
+                    stringContent = "/storage/emulated/0",
+                    flags = ObjFlags.FILE_EXTERNAL
+                )
+            )
             SymVal.obj(id)
         }
         dc == "Ljava/io/File;" && mn == "<init>" -> {
@@ -3886,6 +5000,12 @@ class RuntimeModels(
         return when (mn) {
             "setOnClickListener" -> {
                 val listener = args.getOrNull(1)
+                if (listener != null && !listener.isDefNull && listener.objId >= 0) {
+                    val lcid = ctx.heap[listener.objId]?.concreteClassId ?: -1
+                    if (lcid >= 0 && source.isDefinedInDex(lcid)) {
+                        ctx.registeredCallbacks.add(ModelOutcome.RegisteredCallback(lcid, listener.objId, "onClick"))
+                    }
+                }
                 ctx.updateObj(recv.objId) { obj ->
                     if (listener == null || listener.isDefNull) {
                         obj.fields["\$clickListener"]?.let { prev ->
@@ -3896,6 +5016,21 @@ class RuntimeModels(
                         obj.copy(fields = obj.fields - "\$clickListener")
                     } else {
                         obj.copy(fields = obj.fields + ("\$clickListener" to listener))
+                    }
+                }
+                SymVal.UNKNOWN
+            }
+            "setOnLongClickListener", "setOnItemClickListener", "setOnCheckedChangeListener" -> {
+                val listener = args.getOrNull(1)
+                if (listener != null && !listener.isDefNull && listener.objId >= 0) {
+                    val lcid = ctx.heap[listener.objId]?.concreteClassId ?: -1
+                    if (lcid >= 0 && source.isDefinedInDex(lcid)) {
+                        val cbName = when (mn) {
+                            "setOnLongClickListener" -> "onLongClick"
+                            "setOnItemClickListener" -> "onItemClick"
+                            else -> "onCheckedChanged"
+                        }
+                        ctx.registeredCallbacks.add(ModelOutcome.RegisteredCallback(lcid, listener.objId, cbName))
                     }
                 }
                 SymVal.UNKNOWN
@@ -3932,6 +5067,7 @@ class RuntimeModels(
                 SymVal.obj(id, t).copy(sourceTags = tags)
             }
             "setHint", "setTag" -> {
+                ctx.mayThrow = false
                 val v = args.lastOrNull() ?: SymVal.UNKNOWN
                 val prop = if (mn == "setHint") "hint" else "tag"
                 ctx.published.add(ChannelStore.viewPropKey("$callerClassId#$prop") to v)
@@ -3939,10 +5075,56 @@ class RuntimeModels(
                 SymVal.UNKNOWN
             }
             "getHint", "getTag" -> {
+                ctx.mayThrow = false
                 val prop = if (mn == "getHint") "hint" else "tag"
                 ctx.readKeys.add(ChannelStore.viewPropKey("$callerClassId#$prop"))
                 val local = if (recv.objId >= 0) ctx.heap[recv.objId]?.fields?.get("\$$prop") else null
                 local ?: SymVal.UNKNOWN
+            }
+            "getResources" -> {
+                ctx.mayThrow = false
+                val id = allocSiteId()
+                ctx.heap = ctx.heap.put(id, HeapObj(concreteClassId = source.internClassId("Landroid/content/res/Resources;")))
+                SymVal.obj(id)
+            }
+            "getContext" -> {
+                ctx.mayThrow = false
+                val id = allocSiteId()
+                ctx.heap = ctx.heap.put(id, HeapObj(concreteClassId = source.internClassId("Landroid/content/Context;")))
+                SymVal.obj(id)
+            }
+            "getSystemUiVisibility" -> {
+                ctx.mayThrow = false
+                SymVal.intConst(0L)
+            }
+            "getWindowInsetsController" -> {
+                ctx.mayThrow = false
+                val id = allocSiteId()
+                ctx.heap = ctx.heap.put(id, HeapObj(concreteClassId = source.internClassId("Landroid/view/WindowInsetsController;")))
+                SymVal.obj(id)
+            }
+            "findViewById", "requireViewById" -> {
+                ctx.mayThrow = false
+                val viewId = args.getOrNull(1)?.intVal?.toInt()
+                val isPwd = viewId != null && viewId in resources.passwordViewIds
+                val id = allocSiteId()
+                val flags = ObjFlags.EDIT_TEXT_VIEW or (if (isPwd) ObjFlags.PASSWORD_VIEW else 0)
+                val fields = if (viewId != null) mapOf("\$viewId" to SymVal.intConst(viewId.toLong())) else emptyMap()
+                ctx.heap = ctx.heap.put(id, HeapObj(-1, fields = fields, flags = flags))
+                SymVal.obj(id)
+            }
+            "getChildCount" -> {
+                ctx.mayThrow = false
+                SymVal.intConst(0L)
+            }
+            "getParent" -> {
+                ctx.mayThrow = false
+                SymVal.NULL
+            }
+            "setSystemUiVisibility", "setOnApplyWindowInsetsListener", "requestApplyInsets",
+            "addView", "removeAllViews", "removeView", "setId", "setVisibility" -> {
+                ctx.mayThrow = false
+                SymVal.UNKNOWN
             }
             else -> null
         }
@@ -3980,7 +5162,17 @@ class RuntimeModels(
             }
             SymVal.UNKNOWN
         }
-        dc == "Landroid/webkit/WebView;" && (mn == "loadUrl" || mn == "loadData" || mn == "loadDataWithBaseURL" || mn == "addJavascriptInterface") -> SymVal.UNKNOWN
+        dc == "Landroid/webkit/WebView;" && mn == "addJavascriptInterface" -> {
+            val bridgeArg = args.getOrNull(1)
+            val bridgeObjId = bridgeArg?.objId ?: -1
+            val bridgeCid = if (bridgeObjId >= 0) ctx.heap[bridgeObjId]?.concreteClassId ?: -1 else -1
+            if (bridgeCid >= 0) {
+                ctx.registeredJsBridgeClassId = bridgeCid
+                ctx.registeredJsBridgeObjId = bridgeObjId
+            }
+            SymVal.UNKNOWN
+        }
+        dc == "Landroid/webkit/WebView;" && (mn == "loadUrl" || mn == "loadData" || mn == "loadDataWithBaseURL") -> SymVal.UNKNOWN
         else -> null
     }
 
@@ -4151,6 +5343,7 @@ class RuntimeModels(
                     SymVal.UNKNOWN
                 }
                 "current" -> {
+                    ctx.mayThrow = false
                     val id = allocSiteId()
                     ctx.heap = ctx.heap.put(id, HeapObj(source.classIdOf(dc), flags = ObjFlags.PRNG_INSECURE))
                     SymVal.obj(id)
@@ -4180,7 +5373,11 @@ class RuntimeModels(
                 }
                 else -> null
             }
-            "Ljava/lang/Math;" -> if (mn == "random") SymVal(nullness = Nullness.NON_NULL, taint = TaintBits.BYTE_INSECURE_RANDOM) else null
+            "Ljava/lang/Math;" -> if (mn == "random") SymVal(
+                nullness = Nullness.NON_NULL,
+                taint = TaintBits.BYTE_INSECURE_RANDOM,
+                fpRange = DoubleRange(0.0, 1.0, minExclusive = false, maxExclusive = true)
+            ) else null
             else -> null
         }
     }
@@ -4222,7 +5419,7 @@ class RuntimeModels(
                 TaintBits.SENSITIVE_LOCATION to "TelephonyManager.$mn()"
             else -> null
         }
-        "Landroid/telephony/SmsMessage;" -> when (mn) {
+        "Landroid/telephony/SmsMessage;", "Landroid/telephony/gsm/SmsMessage;" -> when (mn) {
             "getMessageBody", "getDisplayMessageBody", "getOriginatingAddress", "getDisplayOriginatingAddress", "getUserData" ->
                 TaintBits.SENSITIVE_SMS_CALL_LOG to "SmsMessage.$mn()"
             else -> null
@@ -4233,11 +5430,7 @@ class RuntimeModels(
             else -> null
         }
         "Landroid/location/Location;" -> when (mn) {
-            "getLatitude", "getLongitude", "getAltitude" -> TaintBits.SENSITIVE_LOCATION to "Location.$mn()"
-            else -> null
-        }
-        "Landroid/location/LocationManager;" -> when (mn) {
-            "getLastKnownLocation" -> TaintBits.SENSITIVE_LOCATION to "LocationManager.getLastKnownLocation()"
+            "getLatitude", "getLongitude", "getAltitude", "toString" -> TaintBits.SENSITIVE_LOCATION to "Location.$mn()"
             else -> null
         }
         "Landroid/accounts/AccountManager;" -> when (mn) {
@@ -4276,7 +5469,7 @@ class RuntimeModels(
         "Ljava/net/URL;", "Ljava/net/URLConnection;", "Ljava/net/HttpURLConnection;", "Ljavax/net/ssl/HttpsURLConnection;",
         "Landroid/database/sqlite/SQLiteDatabase;", "Landroid/database/sqlite/SQLiteQueryBuilder;",
         "Ljava/io/FileOutputStream;", "Ljava/io/FileWriter;", "Ljava/io/OutputStreamWriter;",
-        "Ljava/io/BufferedWriter;", "Ljava/io/OutputStream;", "Ljava/io/PrintWriter;",
+        "Ljava/io/BufferedWriter;", "Ljava/io/OutputStream;", "Ljava/io/PrintWriter;", "Ljava/io/PrintStream;",
         "Ljava/io/DataOutputStream;", "Ljava/io/BufferedOutputStream;",
         "Ljava/io/FileInputStream;", "Ljava/io/InputStream;", "Ljava/io/BufferedInputStream;",
         "Ljava/io/InputStreamReader;", "Ljava/io/BufferedReader;", "Ljava/io/ObjectInputStream;",
@@ -4331,13 +5524,6 @@ class RuntimeModels(
         private const val SYNTH_MAIN_LOOPER_FID = -1001
         private const val SYNTH_MAIN_THREAD_FID = -1002
         private const val SYNTH_APPLICATION_FID = -1003
-        private val ACTIVITY_LIFECYCLE_CALLBACK_METHODS = arrayOf(
-            "onActivityCreated", "onActivityStarted", "onActivityResumed",
-            "onActivityPaused", "onActivityStopped", "onActivitySaveInstanceState", "onActivityDestroyed"
-        )
-        private val COMPONENT_CALLBACK_METHODS = arrayOf(
-            "onLowMemory", "onTrimMemory", "onConfigurationChanged"
-        )
         private val BACKGROUND_ROOT_METHODS = setOf("run", "call", "doInBackground", "onHandleIntent", "onHandleWork")
         private val EMPTY_INTS = IntArray(0)
         private val BOXED_CLASSES = setOf(
@@ -4369,17 +5555,14 @@ class RuntimeModels(
             "Ljava/util/Hashtable;", "Ljava/util/concurrent/ConcurrentMap;",
             "Ljava/util/concurrent/ConcurrentHashMap;", "Landroid/util/ArrayMap;"
         )
-        private val POLYMORPHIC_JDK_INTERFACES = setOf(
-            "Ljava/util/Map\$Entry;", "Ljava/util/Iterator;", "Ljava/util/ListIterator;",
-            "Ljava/lang/Comparable;", "Ljava/lang/CharSequence;"
-        ) + LIST_CLASSES + MAP_CLASSES
         private val CONTEXT_OR_ACTIVITY_CLASSES = setOf(
             "Landroid/content/Context;", "Landroid/content/ContextWrapper;",
             "Landroid/app/Activity;", "Landroid/app/Service;", "Landroid/app/Application;",
             "Landroid/app/Fragment;", "Landroid/view/Window;", "Landroid/app/Dialog;"
         )
         private val VIEW_CLASSES = setOf(
-            "Landroid/view/View;", "Landroid/widget/TextView;", "Landroid/widget/EditText;",
+            "Landroid/view/View;", "Landroid/view/ViewGroup;", "Landroid/widget/FrameLayout;",
+            "Landroid/widget/LinearLayout;", "Landroid/widget/TextView;", "Landroid/widget/EditText;",
             "Landroid/widget/Button;", "Landroid/widget/CompoundButton;", "Landroid/widget/ImageView;",
             "Landroid/text/Editable;"
         )

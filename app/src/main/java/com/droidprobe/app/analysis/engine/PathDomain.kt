@@ -83,6 +83,9 @@ object ObjFlags {
     const val HTTP_CONNECTION: Int = 1 shl 13
     const val FRESH_LOCAL_NEW: Int = 1 shl 14
     const val CARRY_FIELDS: Int = 1 shl 15
+    const val SAVED_STATE_BUNDLE: Int = 1 shl 16
+    const val PREINIT_CONSTRUCTED: Int = 1 shl 17
+    const val STATIC_ESCAPED: Int = 1 shl 18
 }
 
 enum class Nullness {
@@ -97,6 +100,13 @@ enum class Nullness {
  *
  * Zero widening, zero finite-set smashing, zero lossy joins across branches.
  */
+data class DoubleRange(
+    val min: Double,
+    val max: Double,
+    val minExclusive: Boolean = false,
+    val maxExclusive: Boolean = false
+)
+
 data class SymVal(
     val nullness: Nullness = Nullness.MAYBE_NULL,
     val intVal: Long? = null,
@@ -108,7 +118,8 @@ data class SymVal(
     val taint: Long = TaintBits.NONE,
     val sourceTags: Set<String> = emptySet(),
     val extraKeyTag: String? = null,
-    val extraOwnerClassId: Int = -1
+    val extraOwnerClassId: Int = -1,
+    val fpRange: DoubleRange? = null
 ) : Fingerprint128 {
     private var cachedHash: Int = 0
     private var fpComputed: Boolean = false
@@ -156,6 +167,11 @@ data class SymVal(
             h1 = Hash128.combineHi(h1, Hash128.stringHi(extraKeyTag) xor extraOwnerClassId.toLong())
             h2 = Hash128.combineLo(h2, Hash128.stringLo(extraKeyTag))
         }
+        if (fpRange != null) {
+            val fFlags = (if (fpRange.minExclusive) 1L else 0L) or (if (fpRange.maxExclusive) 2L else 0L)
+            h1 = Hash128.combineHi(h1, java.lang.Double.doubleToRawLongBits(fpRange.min) xor fFlags)
+            h2 = Hash128.combineLo(h2, java.lang.Double.doubleToRawLongBits(fpRange.max))
+        }
         if (sourceTags.isNotEmpty()) {
             var t1 = 0L
             var t2 = 0L
@@ -199,6 +215,7 @@ data class SymVal(
             h = 31 * h + sourceTags.hashCode()
             h = 31 * h + (extraKeyTag?.hashCode() ?: 0)
             h = 31 * h + extraOwnerClassId
+            h = 31 * h + (fpRange?.hashCode() ?: 0)
             if (h == 0) h = 1
             cachedHash = h
         }
@@ -695,9 +712,67 @@ object DomainOps {
         return SymVal.intConst(res, baseTaint, v.sourceTags)
     }
 
+    private fun fpRangeOf(v: SymVal, isDouble: Boolean): DoubleRange? {
+        if (v.fpRange != null) return v.fpRange
+        val bits = v.intVal ?: return null
+        val d = if (isDouble) java.lang.Double.longBitsToDouble(bits) else java.lang.Float.intBitsToFloat(bits.toInt()).toDouble()
+        if (d.isNaN()) return null
+        return DoubleRange(d, d)
+    }
+
+    private fun evalFpCmp(op: ArithOp, a: SymVal, b: SymVal, taint: Long, tags: Set<String>): SymVal {
+        val isDouble = op == ArithOp.CMPL_DOUBLE || op == ArithOp.CMPG_DOUBLE
+        val nanRes = if (op == ArithOp.CMPG_FLOAT || op == ArithOp.CMPG_DOUBLE) 1L else -1L
+        val aBits = a.intVal
+        val bBits = b.intVal
+        if (aBits != null) {
+            val ad = if (isDouble) java.lang.Double.longBitsToDouble(aBits) else java.lang.Float.intBitsToFloat(aBits.toInt()).toDouble()
+            if (ad.isNaN()) return SymVal.intConst(nanRes, taint, tags)
+        }
+        if (bBits != null) {
+            val bd = if (isDouble) java.lang.Double.longBitsToDouble(bBits) else java.lang.Float.intBitsToFloat(bBits.toInt()).toDouble()
+            if (bd.isNaN()) return SymVal.intConst(nanRes, taint, tags)
+        }
+        val ar = fpRangeOf(a, isDouble)
+        val br = fpRangeOf(b, isDouble)
+        if (ar != null && br != null) {
+            val aExact = ar.min == ar.max && !ar.minExclusive && !ar.maxExclusive
+            val bExact = br.min == br.max && !br.minExclusive && !br.maxExclusive
+            if (aExact && bExact) {
+                val c = ar.min.compareTo(br.min).toLong()
+                return SymVal.intConst(c, taint, tags)
+            }
+            if (ar.max < br.min || (ar.max == br.min && (ar.maxExclusive || br.minExclusive))) {
+                return SymVal.intConst(-1L, taint, tags)
+            }
+            if (ar.min > br.max || (ar.min == br.max && (ar.minExclusive || br.maxExclusive))) {
+                return SymVal.intConst(1L, taint, tags)
+            }
+            if (ar.min >= br.max) {
+                return SymVal.intRange(0L, 1L, taint, tags)
+            }
+            if (ar.max <= br.min) {
+                return SymVal.intRange(-1L, 0L, taint, tags)
+            }
+        }
+        return SymVal.intRange(-1L, 1L, taint, tags)
+    }
+
     fun evalBinary(op: ArithOp, a: SymVal, b: SymVal): SymVal {
         val taint = a.taint or b.taint
         val tags = if (a.sourceTags.isEmpty()) b.sourceTags else if (b.sourceTags.isEmpty()) a.sourceTags else (a.sourceTags + b.sourceTags)
+        if (op == ArithOp.CMPL_FLOAT || op == ArithOp.CMPG_FLOAT || op == ArithOp.CMPL_DOUBLE || op == ArithOp.CMPG_DOUBLE) {
+            return evalFpCmp(op, a, b, taint, tags)
+        }
+        if (op == ArithOp.CMP_LONG && (a.intVal == null || b.intVal == null)) {
+            if (a.hasBoundedRange || b.hasBoundedRange) {
+                if (a.intMax < b.intMin) return SymVal.intConst(-1L, taint, tags)
+                if (a.intMin > b.intMax) return SymVal.intConst(1L, taint, tags)
+                if (a.intMin >= b.intMax) return SymVal.intRange(0L, 1L, taint, tags)
+                if (a.intMax <= b.intMin) return SymVal.intRange(-1L, 0L, taint, tags)
+            }
+            return SymVal.intRange(-1L, 1L, taint, tags)
+        }
         val x = a.intVal
         val y = b.intVal
         if (x == null || y == null) {
@@ -856,4 +931,130 @@ object DomainOps {
 
     fun refineNull(regs: RegFile, reg: Int, v: SymVal): RegFile =
         if (v.nullness == Nullness.MAYBE_NULL) regs.withReg(reg, SymVal.NULL.withTaint(v.taint, v.sourceTags)) else regs
+
+    fun negateCond(cond: CmpCond): CmpCond = when (cond) {
+        CmpCond.EQ -> CmpCond.NE
+        CmpCond.NE -> CmpCond.EQ
+        CmpCond.LT -> CmpCond.GE
+        CmpCond.GE -> CmpCond.LT
+        CmpCond.GT -> CmpCond.LE
+        CmpCond.LE -> CmpCond.GT
+    }
+
+    private fun narrowIntRange(v: SymVal, newMin: Long, newMax: Long): SymVal {
+        val lo = maxOf(v.intMin, newMin)
+        val hi = minOf(v.intMax, newMax)
+        if (lo > hi) return v
+        if (lo == v.intMin && hi == v.intMax && v.nullness == Nullness.NON_NULL) return v
+        return if (lo == hi) {
+            v.copy(nullness = Nullness.NON_NULL, intVal = lo, intMin = lo, intMax = hi)
+        } else {
+            v.copy(nullness = Nullness.NON_NULL, intMin = lo, intMax = hi)
+        }
+    }
+
+    fun refineIntZero(regs: RegFile, cond: CmpCond, reg: Int, v: SymVal): RegFile {
+        return when (cond) {
+            CmpCond.NE -> refineNonNull(regs, reg, v)
+            CmpCond.EQ -> if (v.hasBoundedRange) {
+                regs.withReg(reg, narrowIntRange(v, 0L, 0L))
+            } else {
+                refineNull(regs, reg, v)
+            }
+            CmpCond.LT -> regs.withReg(reg, narrowIntRange(v, Long.MIN_VALUE, -1L))
+            CmpCond.LE -> regs.withReg(reg, narrowIntRange(v, Long.MIN_VALUE, 0L))
+            CmpCond.GT -> regs.withReg(reg, narrowIntRange(v, 1L, Long.MAX_VALUE))
+            CmpCond.GE -> regs.withReg(reg, narrowIntRange(v, 0L, Long.MAX_VALUE))
+        }
+    }
+
+    fun refineIntCmp(regs: RegFile, cond: CmpCond, regA: Int, a: SymVal, regB: Int, b: SymVal): RegFile {
+        var out = regs
+        if (cond == CmpCond.NE && b.isDefNull) return refineNonNull(out, regA, a)
+        if (cond == CmpCond.EQ && b.isDefNull) return refineNull(out, regA, a)
+        if (cond == CmpCond.NE && a.isDefNull) return refineNonNull(out, regB, b)
+        if (cond == CmpCond.EQ && a.isDefNull) return refineNull(out, regB, b)
+        val ai = a.intVal
+        val bi = b.intVal
+        if (bi != null && ai == null) {
+            val refined = when (cond) {
+                CmpCond.EQ -> narrowIntRange(a, bi, bi)
+                CmpCond.LT -> if (bi > Long.MIN_VALUE) narrowIntRange(a, Long.MIN_VALUE, bi - 1L) else a
+                CmpCond.LE -> narrowIntRange(a, Long.MIN_VALUE, bi)
+                CmpCond.GT -> if (bi < Long.MAX_VALUE) narrowIntRange(a, bi + 1L, Long.MAX_VALUE) else a
+                CmpCond.GE -> narrowIntRange(a, bi, Long.MAX_VALUE)
+                CmpCond.NE -> a
+            }
+            if (refined != a) out = out.withReg(regA, refined)
+        } else if (ai != null && bi == null) {
+            val flipped = when (cond) {
+                CmpCond.EQ -> CmpCond.EQ
+                CmpCond.NE -> CmpCond.NE
+                CmpCond.LT -> CmpCond.GT
+                CmpCond.LE -> CmpCond.GE
+                CmpCond.GT -> CmpCond.LT
+                CmpCond.GE -> CmpCond.LE
+            }
+            val refined = when (flipped) {
+                CmpCond.EQ -> narrowIntRange(b, ai, ai)
+                CmpCond.LT -> if (ai > Long.MIN_VALUE) narrowIntRange(b, Long.MIN_VALUE, ai - 1L) else b
+                CmpCond.LE -> narrowIntRange(b, Long.MIN_VALUE, ai)
+                CmpCond.GT -> if (ai < Long.MAX_VALUE) narrowIntRange(b, ai + 1L, Long.MAX_VALUE) else b
+                CmpCond.GE -> narrowIntRange(b, ai, Long.MAX_VALUE)
+                CmpCond.NE -> b
+            }
+            if (refined != b) out = out.withReg(regB, refined)
+        }
+        return out
+    }
+
+    private fun intersectFpRange(cur: DoubleRange?, addMin: Double, addMax: Double, addMinExcl: Boolean, addMaxExcl: Boolean): DoubleRange? {
+        val lo: Double
+        val loExcl: Boolean
+        if (cur == null || addMin > cur.min) {
+            lo = addMin; loExcl = addMinExcl
+        } else if (addMin < cur.min) {
+            lo = cur.min; loExcl = cur.minExclusive
+        } else {
+            lo = cur.min; loExcl = cur.minExclusive || addMinExcl
+        }
+        val hi: Double
+        val hiExcl: Boolean
+        if (cur == null || addMax < cur.max) {
+            hi = addMax; hiExcl = addMaxExcl
+        } else if (addMax > cur.max) {
+            hi = cur.max; hiExcl = cur.maxExclusive
+        } else {
+            hi = cur.max; hiExcl = cur.maxExclusive || addMaxExcl
+        }
+        if (lo > hi || (lo == hi && (loExcl || hiExcl))) return null
+        return DoubleRange(lo, hi, loExcl, hiExcl)
+    }
+
+    fun refineCmpOrigin(regs: RegFile, cond: CmpCond, op: ArithOp, regB: Int, regC: Int): RegFile {
+        val a = regs.getOrUnknown(regB)
+        val b = regs.getOrUnknown(regC)
+        if (op == ArithOp.CMP_LONG) {
+            return refineIntCmp(regs, cond, regB, a, regC, b)
+        }
+        val isDouble = op == ArithOp.CMPL_DOUBLE || op == ArithOp.CMPG_DOUBLE
+        val isNaNGreater = op == ArithOp.CMPG_FLOAT || op == ArithOp.CMPG_DOUBLE
+        // When checking cmpg < 0 (a < b, not NaN) or cmpl > 0 (a > b, not NaN) etc., narrow fpRange against constant RHS.
+        val rhsConst = b.intVal?.let {
+            val d = if (isDouble) java.lang.Double.longBitsToDouble(it) else java.lang.Float.intBitsToFloat(it.toInt()).toDouble()
+            if (d.isNaN()) null else d
+        }
+        if (rhsConst != null && a.intVal == null) {
+            val next = when (cond) {
+                CmpCond.LT -> if (isNaNGreater) intersectFpRange(a.fpRange, Double.NEGATIVE_INFINITY, rhsConst, false, true) else null
+                CmpCond.LE -> if (isNaNGreater) intersectFpRange(a.fpRange, Double.NEGATIVE_INFINITY, rhsConst, false, false) else null
+                CmpCond.GT -> if (!isNaNGreater) intersectFpRange(a.fpRange, rhsConst, Double.POSITIVE_INFINITY, true, false) else null
+                CmpCond.GE -> if (!isNaNGreater) intersectFpRange(a.fpRange, rhsConst, Double.POSITIVE_INFINITY, false, false) else null
+                CmpCond.EQ -> intersectFpRange(a.fpRange, rhsConst, rhsConst, false, false)
+                CmpCond.NE -> null
+            }
+            if (next != null) return regs.withReg(regB, a.copy(nullness = Nullness.NON_NULL, fpRange = next))
+        }
+        return regs
+    }
 }

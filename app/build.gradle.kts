@@ -35,6 +35,10 @@ android {
 
     testOptions {
         unitTests.isReturnDefaultValues = true
+        unitTests.all {
+            it.maxHeapSize = "4096m"
+            it.maxParallelForks = Runtime.getRuntime().availableProcessors().coerceAtMost(4)
+        }
     }
 
     packaging {
@@ -98,7 +102,13 @@ val copyTestApk by tasks.registering(Copy::class) {
 }
 
 tasks.matching {
-    it.name.contains("UnitTest") || it.name.contains("unitTest") || it.name.contains("TestJavaRes")
+    it.name.startsWith("process") && it.name.endsWith("UnitTestJavaRes")
 }.configureEach {
     dependsOn(copyTestApk)
+}
+
+tasks.matching {
+    it.name.startsWith("ksp") && it.name.endsWith("UnitTestKotlin")
+}.configureEach {
+    enabled = false
 }

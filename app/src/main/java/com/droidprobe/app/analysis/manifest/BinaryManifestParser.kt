@@ -131,7 +131,13 @@ class BinaryManifestParser {
                             sharedUserId = resolveAttr(event.attributes["sharedUserId"])?.takeIf { it.isNotEmpty() }
                         }
                         "uses-sdk" -> {
-                            parseIntAttr(event.attributes["targetSdkVersion"])?.let { targetSdkVersion = it }
+                            val parsedTarget = parseIntAttr(event.attributes["targetSdkVersion"])
+                            val parsedMin = parseIntAttr(event.attributes["minSdkVersion"])
+                            if (parsedTarget != null) {
+                                targetSdkVersion = parsedTarget
+                            } else if (parsedMin != null && targetSdkVersion == 0) {
+                                targetSdkVersion = parsedMin
+                            }
                         }
                         "uses-permission", "uses-permission-sdk-23" -> {
                             resolveAttr(event.attributes["name"])?.takeIf { it.isNotEmpty() }?.let {
@@ -335,7 +341,7 @@ class BinaryManifestParser {
             allMetaData = allMetaData,
             providerFilePaths = providerFilePaths,
             shortcutXmlPaths = shortcutXmlPaths.toList(),
-            targetSdkVersion = targetSdkVersion,
+            targetSdkVersion = if (targetSdkVersion > 0) targetSdkVersion else if (packageName.isNotEmpty()) 1 else 0,
             requestedPermissions = requestedPermissions.toList(),
             permissionProtectionLevels = permissionProtectionLevels,
             sharedUserId = sharedUserId,

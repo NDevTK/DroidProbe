@@ -60,22 +60,27 @@ class SecurityAnalyzer {
             val isSignatureProtected = perm != null && (perm in sigPermissions || perm.startsWith("android.permission."))
             val isNonExportedComp = f.componentName != null && f.componentName in compPermissions && f.componentName !in exportedComps
             // Attacker-input IPC sinks on a non-exported or signature-protected component are not directly reachable by external apps
-            if (f.category in IPC_ATTACKER_CATEGORIES && (isSignatureProtected || isNonExportedComp)) continue
+            // (ContentProvider SQL injection remains valid on exported signature-protected providers because authorized clients still pass untrusted query strings).
+            if (f.category in IPC_ATTACKER_CATEGORIES && (isNonExportedComp || (isSignatureProtected && f.category != "CONTENT_PROVIDER_SQL_INJECTION"))) continue
 
             val severity = when (f.category) {
                 "INTENT_REDIRECTION", "URI_PERMISSION_GRANT_PROXY", "COMMAND_INJECTION",
                 "UNSAFE_DESERIALIZATION", "CONTENT_PROVIDER_SQL_INJECTION", "SQL_INJECTION",
                 "PATH_TRAVERSAL", "ARBITRARY_FILE_WRITE", "INSECURE_TRUST_MANAGER",
-                "INSECURE_HOSTNAME_VERIFIER", "WEBVIEW_UNIVERSAL_FILE_ACCESS" -> Severity.CRITICAL
+                "INSECURE_HOSTNAME_VERIFIER", "WEBVIEW_UNIVERSAL_FILE_ACCESS",
+                "WEBVIEW_SSL_ERROR_PROCEED", "PRIVILEGED_SMS_INJECTION" -> Severity.CRITICAL
 
                 "WEAK_CRYPTO_ALGORITHM", "ECB_CIPHER_MODE", "HARDCODED_CRYPTO_KEY",
                 "STATIC_IV", "WEAK_PBE_PARAMETERS", "WEAK_KEY_SIZE", "PREDICTABLE_PRNG_SEED",
                 "INSECURE_RANDOM", "HARDCODED_KEYSTORE_PASSWORD", "CREDENTIAL_LOG_LEAK",
                 "SENSITIVE_DATA_LEAK", "SENSITIVE_DATA_IN_IMPLICIT_INTENT",
                 "CLEARTEXT_HTTP_DATA_LEAK", "WEBVIEW_URL_INJECTION", "INTENT_RESULT_PROXY",
-                "UNSAFE_REFLECTION", "UNTRUSTED_URI_EXTERNAL_COPY" -> Severity.HIGH
+                "UNSAFE_REFLECTION", "UNTRUSTED_URI_EXTERNAL_COPY",
+                "BROKEN_PERMISSION_CHECK", "UNSAFE_PENDING_INTENT", "IMPLICIT_SERVICE_START",
+                "EXTERNAL_STORAGE_APK_INSTALL", "RAW_SQL_INJECTION",
+                "WORLD_READABLE_WRITABLE_STORAGE" -> Severity.HIGH
 
-                "WEAK_MAC_ALGORITHM" -> Severity.MEDIUM
+                "WEAK_MAC_ALGORITHM", "STICKY_BROADCAST" -> Severity.MEDIUM
                 else -> Severity.MEDIUM
             }
 
@@ -416,7 +421,8 @@ class SecurityAnalyzer {
             "PATH_TRAVERSAL",
             "COMMAND_INJECTION",
             "UNSAFE_DESERIALIZATION",
-            "UNSAFE_REFLECTION"
+            "UNSAFE_REFLECTION",
+            "PRIVILEGED_SMS_INJECTION"
         )
     }
 }

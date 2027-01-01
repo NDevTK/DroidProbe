@@ -133,9 +133,30 @@ class SecurityFindingObserver(
             }
         }
 
-        // 3. Universal TLS properties: aggregate across all paths of checkServerTrusted / verify
+        // 3. Universal TLS properties & @JavascriptInterface sensitive return values
         val mm = source.methodMeta(ev.rootMethodId)
         val clsDesc = source.classDescriptor(ev.rootClassId)
+
+        val isJsBridgeReturn = mm.annotations.any { it.typeDescriptor == "Landroid/webkit/JavascriptInterface;" } ||
+            (resources.manifest.targetSdkVersion in 1..16 && mm.isPublic && !mm.isStatic && !mm.isConstructor && channels.isJsBridge(ev.rootClassId))
+        if (ev.emitSinks && ev.reachedReturn && !ev.threwException && isJsBridgeReturn) {
+            val retTaint = DomainOps.combinedTaint(ev.returnVal, ev.heap)
+            if (TaintBits.hasSensitiveData(retTaint)) {
+                val tags = DomainOps.combinedSourceTags(ev.returnVal, ev.heap).joinToString(", ")
+                recordFinding(
+                    DetectedFinding(
+                        category = "SENSITIVE_DATA_LEAK",
+                        title = "Sensitive Data Exposed via WebView JS Bridge",
+                        description = "WebView JS bridge method ${DexBytecodeSource.shortClassName(clsDesc)}.${mm.name}() returns sensitive data ($tags) directly to WebView JavaScript.",
+                        sourceClass = clsDesc,
+                        sourceMethod = mm.name,
+                        componentName = resolveComponentName(ev.rootClassId),
+                        evidence = "WebViewJSBridge.${mm.name}() -> addJavascriptInterface($tags)",
+                        sensitivityTier = TaintBits.highestSensitivityTier(retTaint)
+                    )
+                )
+            }
+        }
 
         if (mm.name == "checkServerTrusted" &&
             source.isSubclassOf(ev.rootClassId, "Ljavax/net/ssl/X509TrustManager;")
@@ -401,13 +422,15 @@ class SecurityFindingObserver(
             return
         }
 
-        // 3. SMS sinks
+        // 3. SMS sinks (sensitive exfiltration & attacker-controlled SMS privilege escalation)
         if ((dc == "Landroid/telephony/SmsManager;" || dc == "Landroid/telephony/gsm/SmsManager;") &&
             (mn == "sendTextMessage" || mn == "sendMultipartTextMessage" || mn == "sendDataMessage")
         ) {
+            val destArg = ev.args.getOrNull(1)
             val msgArg = ev.args.getOrNull(3) ?: ev.args.getOrNull(4)
-            val t = DomainOps.combinedTaint(msgArg, ev.heap)
-            if (TaintBits.hasSensitiveData(t)) {
+            val destTaint = DomainOps.combinedTaint(destArg, ev.heap)
+            val msgTaint = DomainOps.combinedTaint(msgArg, ev.heap)
+            if (TaintBits.hasSensitiveData(msgTaint)) {
                 val tags = DomainOps.combinedSourceTags(msgArg, ev.heap).joinToString(", ")
                 recordFinding(
                     DetectedFinding(
@@ -418,7 +441,21 @@ class SecurityFindingObserver(
                         sourceMethod = mName,
                         componentName = comp,
                         evidence = "SmsManager.$mn($tags)",
-                        sensitivityTier = TaintBits.highestSensitivityTier(t)
+                        sensitivityTier = TaintBits.highestSensitivityTier(msgTaint)
+                    )
+                )
+            }
+            if (TaintBits.hasAttackerInput(destTaint) || TaintBits.hasAttackerInput(msgTaint)) {
+                val tags = (DomainOps.combinedSourceTags(destArg, ev.heap) + DomainOps.combinedSourceTags(msgArg, ev.heap)).joinToString(", ")
+                recordFinding(
+                    DetectedFinding(
+                        category = "PRIVILEGED_SMS_INJECTION",
+                        title = "Attacker-Controlled SMS Dispatch",
+                        description = "Untrusted IPC input ($tags) controls destination or message in SmsManager.$mn(), enabling unauthorized SMS sending.",
+                        sourceClass = clsDesc,
+                        sourceMethod = mName,
+                        componentName = comp,
+                        evidence = "SmsManager.$mn(<$tags>)"
                     )
                 )
             }
@@ -479,7 +516,7 @@ class SecurityFindingObserver(
         }
         if ((dc == "Ljava/io/OutputStream;" || dc == "Ljava/io/FileOutputStream;" || dc == "Ljava/io/FileWriter;" ||
                 dc == "Ljava/io/BufferedWriter;" || dc == "Ljava/io/OutputStreamWriter;" || dc == "Ljava/io/PrintWriter;" ||
-                dc == "Ljava/io/DataOutputStream;" || dc == "Ljava/io/BufferedOutputStream;") &&
+                dc == "Ljava/io/PrintStream;" || dc == "Ljava/io/DataOutputStream;" || dc == "Ljava/io/BufferedOutputStream;") &&
             (mn == "write" || mn == "writeBytes" || mn == "writeUTF" || mn == "writeChars" || mn == "print" || mn == "println") && ev.args.size >= 2
         ) {
             val recvObj = if (ev.args[0].objId >= 0) ev.heap[ev.args[0].objId] else null
@@ -506,16 +543,29 @@ class SecurityFindingObserver(
         if ((dc == "Landroid/database/sqlite/SQLiteDatabase;" && (mn == "rawQuery" || mn == "execSQL" || mn == "query" || mn == "update" || mn == "delete")) ||
             (dc == "Landroid/database/sqlite/SQLiteQueryBuilder;" && mn == "query")
         ) {
+            val isDistinctQuery = dc == "Landroid/database/sqlite/SQLiteDatabase;" && mn == "query" &&
+                ev.paramDescriptors.firstOrNull() == "Z"
             val sqlArgIdx = when (mn) {
                 "rawQuery", "execSQL" -> 1
-                "query" -> 3
+                "query" -> if (isDistinctQuery) 4 else 3
                 "update" -> 3
                 "delete" -> 2
                 else -> -1
             }
+            val selArgsIdx = when (mn) {
+                "query" -> if (isDistinctQuery) 5 else 4
+                "update" -> 4
+                "delete" -> 3
+                else -> -1
+            }
             val sqlArg = if (sqlArgIdx >= 0) ev.args.getOrNull(sqlArgIdx) else null
             val t = DomainOps.combinedTaint(sqlArg, ev.heap)
-            if (TaintBits.hasAttackerInput(t) && (t and TaintBits.SQL_PARAMETERIZED) == 0L) {
+            val selArgs = if (selArgsIdx >= 0) ev.args.getOrNull(selArgsIdx) else null
+            val selArgsObj = selArgs?.let { if (it.objId >= 0) ev.heap[it.objId] else null }
+            val hasParameterizedArgs = selArgs != null && selArgs.isDefNonNull &&
+                (selArgsObj?.arrayLength ?: -1) != 0 &&
+                (t and TaintBits.BYTE_CONSTANT) == 0L
+            if (TaintBits.hasAttackerInput(t) && (t and TaintBits.SQL_PARAMETERIZED) == 0L && !hasParameterizedArgs) {
                 val isProv = source.isSubclassOf(ev.callerClassId, "Landroid/content/ContentProvider;")
                 val tags = DomainOps.combinedSourceTags(sqlArg, ev.heap).joinToString(", ")
                 recordFinding(
@@ -529,11 +579,34 @@ class SecurityFindingObserver(
                         evidence = "$dc.$mn($tags)"
                     )
                 )
+            } else if ((mn == "rawQuery" || mn == "execSQL") &&
+                (t and TaintBits.EDIT_TEXT_INPUT) != 0L &&
+                (t and TaintBits.BYTE_CONSTANT) != 0L &&
+                (t and TaintBits.SQL_PARAMETERIZED) == 0L
+            ) {
+                val bindArgs = ev.args.getOrNull(2)
+                val bindObj = bindArgs?.let { if (it.objId >= 0) ev.heap[it.objId] else null }
+                val hasBindArgs = bindArgs != null && !bindArgs.isDefNull &&
+                    (bindObj == null || (bindObj.arrayLength ?: -1) != 0)
+                if (!hasBindArgs) {
+                    val tags = DomainOps.combinedSourceTags(sqlArg, ev.heap).joinToString(", ")
+                    recordFinding(
+                        DetectedFinding(
+                            category = "RAW_SQL_INJECTION",
+                            title = "Unparameterized SQL Query from User Input",
+                            description = "User input ($tags) is concatenated directly into raw SQL in $dc.$mn() without bind parameters.",
+                            sourceClass = clsDesc,
+                            sourceMethod = mName,
+                            componentName = comp,
+                            evidence = "$dc.$mn($tags)"
+                        )
+                    )
+                }
             }
             return
         }
 
-        // 7. Intent Redirection, Result Proxy, URI Permission Grant Proxy, Implicit Intent Leak
+        // 7. Intent Redirection, Result Proxy, URI Permission Grant Proxy, Implicit Intent Leak, Implicit Service Start, External APK Install
         if (mn in INTENT_SINK_METHODS && isContextLike(dc)) {
             val intentVal = if (mn == "setResult") ev.args.lastOrNull() else ev.args.getOrNull(1)
             val intentObj = intentVal?.let { if (it.objId >= 0) ev.heap[it.objId] else null }
@@ -571,6 +644,53 @@ class SecurityFindingObserver(
             }
 
             val isIncomingIntentObj = intentObj != null && (intentObj.flags and ObjFlags.INTENT_INCOMING) != 0
+
+            // Implicit custom-action Service start/bind can be hijacked by any third-party Service
+            if ((mn == "startService" || mn == "startForegroundService" || mn == "bindService") &&
+                !isExplicitPinned && !isIncomingIntentObj
+            ) {
+                val actionStr = DomainOps.stringOf(intentObj?.fields?.get("\$action"), ev.heap)
+                if (actionStr != null &&
+                    !actionStr.startsWith("android.") &&
+                    !actionStr.startsWith("com.android.") &&
+                    !actionStr.startsWith("androidx.")
+                ) {
+                    recordFinding(
+                        DetectedFinding(
+                            category = "IMPLICIT_SERVICE_START",
+                            title = "Implicit Service Intent ($mn)",
+                            description = "$mn() uses an implicit Intent with custom action '$actionStr' without pinning a target package or component, allowing service hijacking.",
+                            sourceClass = clsDesc,
+                            sourceMethod = mName,
+                            componentName = comp,
+                            evidence = "$mn(action=$actionStr)"
+                        )
+                    )
+                }
+            }
+
+            // Installing an APK from world-writable external storage allows local tampering/hijacking
+            if (mn == "startActivity" || mn == "startActivityForResult") {
+                val mimeStr = DomainOps.stringOf(intentObj?.fields?.get("\$mime"), ev.heap)
+                if (mimeStr.equals("application/vnd.android.package-archive", ignoreCase = true)) {
+                    val dataVal = intentObj?.fields?.get("\$data")
+                    val dataObj = dataVal?.let { if (it.objId >= 0) ev.heap[it.objId] else null }
+                    if (((dataObj?.flags ?: 0) and ObjFlags.FILE_EXTERNAL) != 0) {
+                        recordFinding(
+                            DetectedFinding(
+                                category = "EXTERNAL_STORAGE_APK_INSTALL",
+                                title = "APK Installed from External Storage",
+                                description = "Activity launches package installer with an APK URI located on world-writable external storage.",
+                                sourceClass = clsDesc,
+                                sourceMethod = mName,
+                                componentName = comp,
+                                evidence = "$mn(application/vnd.android.package-archive, external-storage)"
+                            )
+                        )
+                    }
+                }
+            }
+
             val flags = intentObj?.fields?.get("\$flags")?.intVal ?: 0L
             val grantsUri = (flags and 0x3L) != 0L
             val dataTainted = TaintBits.hasAttackerInput(DomainOps.combinedTaint(intentObj?.fields?.get("\$data"), ev.heap))
@@ -603,7 +723,7 @@ class SecurityFindingObserver(
             return
         }
 
-        // 8. WebView URL injection & universal file access
+        // 8. WebView URL injection, universal file access & SSL error bypass
         if (dc == "Landroid/webkit/WebView;" && (mn == "loadUrl" || mn == "loadDataWithBaseURL")) {
             val urlArg = ev.args.getOrNull(1)
             val t = DomainOps.combinedTaint(urlArg, ev.heap)
@@ -621,6 +741,20 @@ class SecurityFindingObserver(
         ) {
             recordFinding(
                 DetectedFinding("WEBVIEW_UNIVERSAL_FILE_ACCESS", "WebView Universal File Access Enabled", "WebSettings.$mn(true) permits file:// pages to read arbitrary app files.", clsDesc, mName, comp, "WebSettings.$mn(true)")
+            )
+            return
+        }
+        if (dc == "Landroid/webkit/SslErrorHandler;" && mn == "proceed") {
+            recordFinding(
+                DetectedFinding(
+                    category = "WEBVIEW_SSL_ERROR_PROCEED",
+                    title = "WebView Ignores TLS Certificate Errors",
+                    description = "SslErrorHandler.proceed() ignores TLS/SSL certificate validation failures, enabling MitM attacks.",
+                    sourceClass = clsDesc,
+                    sourceMethod = mName,
+                    componentName = comp,
+                    evidence = "SslErrorHandler.proceed() in ${DexBytecodeSource.shortClassName(clsDesc)}.$mName()"
+                )
             )
             return
         }
@@ -669,6 +803,130 @@ class SecurityFindingObserver(
                     DetectedFinding("UNSAFE_REFLECTION", "Untrusted Reflective Class Loading", "Attacker-controlled class/DEX path ($tags) flows into $dc.$mn().", clsDesc, mName, comp, "$dc.$mn($tags)")
                 )
             }
+            return
+        }
+
+        // 12. Mutable Empty / Implicit PendingIntent (privilege escalation & intent hijacking)
+        if (dc == "Landroid/app/PendingIntent;" &&
+            (mn == "getActivity" || mn == "getService" || mn == "getForegroundService" || mn == "getBroadcast") &&
+            ev.args.size >= 4
+        ) {
+            val flagsVal = ev.args[3].intVal
+            val isImmutable = flagsVal != null && (flagsVal and 0x04000000L) != 0L
+            val isMutable = !isImmutable && (
+                (flagsVal != null && (flagsVal and 0x02000000L) != 0L) ||
+                    (flagsVal != null && resources.manifest.targetSdkVersion in 1..30)
+                )
+            if (isMutable) {
+                val intentVal = ev.args[2]
+                val intentObj = if (intentVal.objId >= 0) ev.heap[intentVal.objId] else null
+                if (intentObj != null) {
+                    val compField = intentObj.fields["\$compClass"]
+                    val pkgField = intentObj.fields["\$pkg"]
+                    val isExplicit = compField != null || pkgField != null ||
+                        (intentObj.flags and ObjFlags.INTENT_EXPLICIT) != 0
+                    if (!isExplicit) {
+                        val hasAction = intentObj.fields["\$action"] != null
+                        val hasData = intentObj.fields["\$data"] != null
+                        val isEmptyIntent = !hasAction && !hasData
+                        val hasExtras = intentObj.mapEntries.isNotEmpty() || intentObj.mapUnknown != null
+                        if (isEmptyIntent || hasExtras) {
+                            val reason = if (isEmptyIntent) "empty base Intent" else "implicit base Intent with extras"
+                            recordFinding(
+                                DetectedFinding(
+                                    category = "UNSAFE_PENDING_INTENT",
+                                    title = if (isEmptyIntent) "Mutable PendingIntent Wraps Empty Intent" else "Mutable Implicit PendingIntent with Extras",
+                                    description = "PendingIntent.$mn() creates a mutable PendingIntent wrapping an $reason, enabling unauthorized component launch or intent hijacking.",
+                                    sourceClass = clsDesc,
+                                    sourceMethod = mName,
+                                    componentName = comp,
+                                    evidence = "PendingIntent.$mn($reason, flags=0x${flagsVal.toString(16)})"
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+            return
+        }
+
+        // 13. Broken Runtime Permission Checks (check/enforce*Permission outside active Binder IPC)
+        if (isContextLike(dc) &&
+            (mn == "checkCallingOrSelfPermission" || mn == "enforceCallingOrSelfPermission" ||
+                mn == "checkPermission" || mn == "enforcePermission")
+        ) {
+            val rootName = source.methodMeta(ev.rootMethodId).name
+            val permStr = DomainOps.stringOf(ev.args.getOrNull(1), ev.heap)
+            val broken = when (mn) {
+                "enforceCallingOrSelfPermission" -> rootName in NON_BINDER_CALLBACKS
+                "checkCallingOrSelfPermission" -> rootName in NON_BINDER_IPC_CALLBACKS &&
+                    resources.isExportedComponent(ev.rootClassId) &&
+                    (permStr in resources.manifest.customPermissionProtectionLevels ||
+                        (permStr != null && !permStr.startsWith("android.permission.")))
+                "checkPermission", "enforcePermission" -> {
+                    val pidTags = DomainOps.combinedSourceTags(ev.args.getOrNull(2), ev.heap)
+                    val uidTags = DomainOps.combinedSourceTags(ev.args.getOrNull(3), ev.heap)
+                    rootName in NON_BINDER_CALLBACKS &&
+                        ("Binder.getCallingPid()" in pidTags || "Binder.getCallingUid()" in uidTags)
+                }
+                else -> false
+            }
+            if (broken) {
+                recordFinding(
+                    DetectedFinding(
+                        category = "BROKEN_PERMISSION_CHECK",
+                        title = "Ineffective Caller Permission Check ($mn)",
+                        description = "$mn(${permStr ?: "..."}) is called inside non-Binder callback $rootName(), where caller identity falls back to this app's own PID/UID.",
+                        sourceClass = clsDesc,
+                        sourceMethod = mName,
+                        componentName = comp,
+                        evidence = "$mn(${permStr ?: ""}) in ${DexBytecodeSource.shortClassName(clsDesc)}.$mName()"
+                    )
+                )
+            }
+            return
+        }
+
+        // 14. Sticky Broadcasts (deprecated, readable & modifiable by any app)
+        if (isContextLike(dc) &&
+            (mn == "sendStickyBroadcast" || mn == "sendStickyOrderedBroadcast" || mn == "sendStickyBroadcastAsUser")
+        ) {
+            recordFinding(
+                DetectedFinding(
+                    category = "STICKY_BROADCAST",
+                    title = "Insecure Sticky Broadcast ($mn)",
+                    description = "$mn() sends a sticky broadcast that can be read or forged by any application.",
+                    sourceClass = clsDesc,
+                    sourceMethod = mName,
+                    componentName = comp,
+                    evidence = "$mn() in ${DexBytecodeSource.shortClassName(clsDesc)}.$mName()"
+                )
+            )
+            return
+        }
+
+        // 15. World-readable / world-writable storage modes (MODE_WORLD_READABLE = 1, MODE_WORLD_WRITEABLE = 2)
+        if (isContextLike(dc) && (mn == "getSharedPreferences" || mn == "openFileOutput") && ev.args.size >= 3) {
+            val mode = ev.args[2].intVal
+            if (mode != null && (mode and 0x3L) != 0L) {
+                val targetName = DomainOps.stringOf(ev.args[1], ev.heap) ?: "<dynamic>"
+                val modeDesc = buildList {
+                    if ((mode and 0x1L) != 0L) add("MODE_WORLD_READABLE")
+                    if ((mode and 0x2L) != 0L) add("MODE_WORLD_WRITEABLE")
+                }.joinToString(" | ")
+                recordFinding(
+                    DetectedFinding(
+                        category = "WORLD_READABLE_WRITABLE_STORAGE",
+                        title = "World-Accessible Storage Mode ($modeDesc)",
+                        description = "$mn(\"$targetName\", $modeDesc) exposes app-private storage to any installed application.",
+                        sourceClass = clsDesc,
+                        sourceMethod = mName,
+                        componentName = comp,
+                        evidence = "$mn(\"$targetName\", $modeDesc) in ${DexBytecodeSource.shortClassName(clsDesc)}.$mName()"
+                    )
+                )
+            }
+            return
         }
     }
 
@@ -721,14 +979,23 @@ class SecurityFindingObserver(
         else -> false
     }
 
-    private fun isContextLike(dc: String): Boolean =
-        dc == "Landroid/content/Context;" ||
+    private fun isContextLike(dc: String): Boolean {
+        if (dc == "Landroid/content/Context;" ||
             dc == "Landroid/content/ContextWrapper;" ||
             dc == "Landroid/app/Activity;" ||
             dc == "Landroid/app/Service;" ||
             dc == "Landroid/app/Application;" ||
             dc == "Landroid/app/Fragment;" ||
             dc == "Landroidx/fragment/app/Fragment;"
+        ) return true
+        val cid = source.classIdOf(dc)
+        return cid >= 0 && (
+            source.isSubclassOf(cid, "Landroid/content/Context;") ||
+                source.isSubclassOf(cid, "Landroid/app/Activity;") ||
+                source.isSubclassOf(cid, "Landroid/app/Service;") ||
+                source.isSubclassOf(cid, "Landroid/app/Application;")
+            )
+    }
 
     companion object {
         private val BROKEN_CIPHERS = setOf(
@@ -741,6 +1008,12 @@ class SecurityFindingObserver(
         private val INTENT_SINK_METHODS = setOf(
             "startActivity", "startActivityForResult", "startService", "startForegroundService",
             "sendBroadcast", "sendOrderedBroadcast", "bindService", "setResult"
+        )
+        private val NON_BINDER_IPC_CALLBACKS = setOf(
+            "onStartCommand", "onHandleIntent", "onHandleWork", "onReceive"
+        )
+        private val NON_BINDER_CALLBACKS = NON_BINDER_IPC_CALLBACKS + setOf(
+            "onCreate", "onStart", "onResume", "onNewIntent", "onClick"
         )
     }
 }

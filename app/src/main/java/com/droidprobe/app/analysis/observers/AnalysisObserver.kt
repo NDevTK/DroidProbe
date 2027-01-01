@@ -32,7 +32,10 @@ class ApkResourceContext(
     val manifestComponentHierarchyIds: Set<Int>,
     val providerByClassId: Map<Int, ProviderComponent>,
     val receiverActionsByClassId: Map<Int, Set<String>>,
-    val hasManifestComponents: Boolean
+    val hasManifestComponents: Boolean,
+    val layoutFragmentsByResId: Map<Int, Set<Int>> = emptyMap(),
+    val layoutFragmentsByViewId: Map<Int, Set<Int>> = emptyMap(),
+    val layoutFragmentsByTag: Map<String, Set<Int>> = emptyMap()
 ) {
     fun resolveStringResource(resId: Int): String? = arsc.resolveId(resId)
 
@@ -110,6 +113,10 @@ class ApkResourceContext(
             val passwordViewIds = HashSet<Int>()
             val xmlOnClickMethods = HashSet<String>()
             val xmlLayoutClassIds = HashSet<Int>()
+            val layoutFragmentsByPath = HashMap<String, MutableSet<Int>>()
+            val layoutFragmentsByBaseName = HashMap<String, MutableSet<Int>>()
+            val layoutFragmentsByViewId = HashMap<Int, MutableSet<Int>>()
+            val layoutFragmentsByTag = HashMap<String, MutableSet<Int>>()
             val xmlFpPaths = ArrayList<FileProviderInfo>()
             val axml = AxmlParser()
 
@@ -228,7 +235,20 @@ class ApkResourceContext(
                                         val fragCls = ev.attributes["name"] ?: ev.attributes["class"]
                                         if (!fragCls.isNullOrEmpty() && '.' in fragCls) {
                                             val cid = source.classIdOf(DexBytecodeSource.javaToSmali(fragCls))
-                                            if (cid >= 0 && source.isDefinedInDex(cid)) xmlLayoutClassIds.add(cid)
+                                            if (cid >= 0 && source.isDefinedInDex(cid)) {
+                                                xmlLayoutClassIds.add(cid)
+                                                layoutFragmentsByPath.getOrPut(name) { LinkedHashSet() }.add(cid)
+                                                if (name.startsWith("res/layout")) {
+                                                    layoutFragmentsByBaseName.getOrPut(name.substringAfterLast('/')) { LinkedHashSet() }.add(cid)
+                                                }
+                                                ev.attributes["id"]?.let { parseResId(it) }?.let { vid ->
+                                                    layoutFragmentsByViewId.getOrPut(vid) { LinkedHashSet() }.add(cid)
+                                                }
+                                                ev.attributes["tag"]?.trim()?.takeIf { it.isNotEmpty() }?.let { rawTag ->
+                                                    val resolvedTag = arsc.resolveReference(rawTag) ?: rawTag
+                                                    layoutFragmentsByTag.getOrPut(resolvedTag) { LinkedHashSet() }.add(cid)
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -237,6 +257,25 @@ class ApkResourceContext(
                     }
                 } catch (e: Exception) {
                     Log.w(TAG, "Failed to scan XML resources in $path", e)
+                }
+            }
+
+            val layoutFragmentsByResId = HashMap<Int, Set<Int>>()
+            if (layoutFragmentsByPath.isNotEmpty()) {
+                for ((resId, resPath) in arsc.idToString) {
+                    val exact = layoutFragmentsByPath[resPath]
+                    val byBase = if (resPath.startsWith("res/layout")) {
+                        layoutFragmentsByBaseName[resPath.substringAfterLast('/')]
+                    } else null
+                    val merged = when {
+                        exact != null && byBase != null -> exact + byBase
+                        exact != null -> exact
+                        byBase != null -> byBase
+                        else -> null
+                    }
+                    if (!merged.isNullOrEmpty()) {
+                        layoutFragmentsByResId[resId] = merged
+                    }
                 }
             }
 
@@ -255,7 +294,10 @@ class ApkResourceContext(
                 manifestComponentHierarchyIds = manifestHierarchy,
                 providerByClassId = providerByClassId,
                 receiverActionsByClassId = receiverActionsByClassId,
-                hasManifestComponents = hasComponents
+                hasManifestComponents = hasComponents,
+                layoutFragmentsByResId = layoutFragmentsByResId,
+                layoutFragmentsByViewId = layoutFragmentsByViewId,
+                layoutFragmentsByTag = layoutFragmentsByTag
             )
         }
 
