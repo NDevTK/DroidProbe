@@ -2326,9 +2326,90 @@ class UnifiedEngineUnitTest {
         ) as ModelOutcome.Handled
         assertEquals("java.util", pkgName.returnVals.single().strVal)
     }
+
+    @Test
+    fun `BootJsonModels, BootAndroidModels, Number unboxing, and backed subList work accurately`() {
+        val apk = File("src/test/resources/testapp.apk")
+        assertTrue(apk.exists())
+        val manifest = ManifestAnalysis("com.droidprobe.testapp", emptyList(), emptyList(), emptyList(), emptyList(), emptyList())
+        val source = DexBytecodeSource.loadFromApks(listOf(apk.absolutePath))
+        val resources = ApkResourceContext.build(listOf(apk.absolutePath), manifest, source)
+        val channels = ChannelStore()
+        val models = RuntimeModels(source, resources, channels) {}
+        val cid = source.dexClassIds.first()
+        val mid = source.classMeta(cid).methodIds.first()
+        var nextId = 300
+        val alloc = { nextId++ }
+        fun call(
+            owner: String, name: String, params: Array<String>, ret: String,
+            isStatic: Boolean, args: List<SymVal>, heap: PersistentIntMap<HeapObj> = PersistentIntMap.empty(),
+            statics: PersistentIntMap<SymVal> = PersistentIntMap.empty()
+        ): ModelOutcome = models.tryModelInvoke(
+            callerMethodId = mid, callerClassId = cid, rootMethodId = mid, rootClassId = cid, instrIdx = 1,
+            calleeMethodId = source.internMethodDescriptor(owner, name, params.toList(), ret),
+            invokeKind = if (isStatic) com.droidprobe.app.analysis.ir.InvokeKind.STATIC else com.droidprobe.app.analysis.ir.InvokeKind.VIRTUAL,
+            args = args, heap = heap, statics = statics,
+            cryptoState = PathCryptoState.EMPTY, emitSinks = false, allocSiteId = alloc
+        )
+
+        // 1. JSONObject parsing + typed getters
+        val jOid = alloc()
+        var h = PersistentIntMap.empty<HeapObj>().put(jOid, HeapObj(source.internClassId("Lorg/json/JSONObject;")))
+        val jInit = call(
+            "Lorg/json/JSONObject;", "<init>", arrayOf("Ljava/lang/String;"), "V",
+            false, listOf(SymVal.obj(jOid), SymVal.strConst("""{"k":42,"arr":[1,"two"]}""")), h
+        ) as ModelOutcome.Handled
+        h = jInit.heap
+        val jInt = call("Lorg/json/JSONObject;", "getInt", arrayOf("Ljava/lang/String;"), "I", false, listOf(SymVal.obj(jOid), SymVal.strConst("k")), h) as ModelOutcome.Handled
+        assertEquals(42L, jInt.returnVals.single().intVal)
+        val jArr = call("Lorg/json/JSONObject;", "getJSONArray", arrayOf("Ljava/lang/String;"), "Lorg/json/JSONArray;", false, listOf(SymVal.obj(jOid), SymVal.strConst("arr")), jInt.heap) as ModelOutcome.Handled
+        val jArr1 = call("Lorg/json/JSONArray;", "getString", arrayOf("I"), "Ljava/lang/String;", false, listOf(jArr.returnVals.single(), SymVal.intConst(1L)), jArr.heap) as ModelOutcome.Handled
+        assertEquals("two", jArr1.returnVals.single().strVal)
+
+        // 2. Bundle -> Parcel -> Bundle round-trip
+        val bOid = alloc()
+        h = PersistentIntMap.empty<HeapObj>().put(bOid, HeapObj(source.internClassId("Landroid/os/Bundle;")))
+        h = (call("Landroid/os/BaseBundle;", "putString", arrayOf("Ljava/lang/String;", "Ljava/lang/String;"), "V", false, listOf(SymVal.obj(bOid), SymVal.strConst("user"), SymVal.strConst("alice")), h) as ModelOutcome.Handled).heap
+        h = (call("Landroid/os/BaseBundle;", "putInt", arrayOf("Ljava/lang/String;", "I"), "V", false, listOf(SymVal.obj(bOid), SymVal.strConst("age"), SymVal.intConst(31L)), h) as ModelOutcome.Handled).heap
+        val pObt = call("Landroid/os/Parcel;", "obtain", emptyArray(), "Landroid/os/Parcel;", true, emptyList(), h) as ModelOutcome.Handled
+        val pVal = pObt.returnVals.single()
+        h = (call("Landroid/os/Parcel;", "writeBundle", arrayOf("Landroid/os/Bundle;"), "V", false, listOf(pVal, SymVal.obj(bOid)), pObt.heap) as ModelOutcome.Handled).heap
+        h = (call("Landroid/os/Parcel;", "setDataPosition", arrayOf("I"), "V", false, listOf(pVal, SymVal.intConst(0L)), h) as ModelOutcome.Handled).heap
+        val readB = call("Landroid/os/Parcel;", "readBundle", emptyArray(), "Landroid/os/Bundle;", false, listOf(pVal), h) as ModelOutcome.Handled
+        val gotUser = call("Landroid/os/BaseBundle;", "getString", arrayOf("Ljava/lang/String;"), "Ljava/lang/String;", false, listOf(readB.returnVals.single(), SymVal.strConst("user")), readB.heap) as ModelOutcome.Handled
+        assertEquals("alice", gotUser.returnVals.single().strVal)
+        val gotAge = call("Landroid/os/BaseBundle;", "getInt", arrayOf("Ljava/lang/String;"), "I", false, listOf(readB.returnVals.single(), SymVal.strConst("age")), gotUser.heap) as ModelOutcome.Handled
+        assertEquals(31L, gotAge.returnVals.single().intVal)
+
+        // 3. SparseArray sorted key order
+        val saOid = alloc()
+        h = PersistentIntMap.empty<HeapObj>().put(saOid, HeapObj(source.internClassId("Landroid/util/SparseArray;")))
+        h = (call("Landroid/util/SparseArray;", "put", arrayOf("I", "Ljava/lang/Object;"), "V", false, listOf(SymVal.obj(saOid), SymVal.intConst(20L), SymVal.strConst("b")), h) as ModelOutcome.Handled).heap
+        h = (call("Landroid/util/SparseArray;", "put", arrayOf("I", "Ljava/lang/Object;"), "V", false, listOf(SymVal.obj(saOid), SymVal.intConst(5L), SymVal.strConst("a")), h) as ModelOutcome.Handled).heap
+        val k0 = call("Landroid/util/SparseArray;", "keyAt", arrayOf("I"), "I", false, listOf(SymVal.obj(saOid), SymVal.intConst(0L)), h) as ModelOutcome.Handled
+        assertEquals(5L, k0.returnVals.single().intVal)
+        val v0 = call("Landroid/util/SparseArray;", "valueAt", arrayOf("I"), "Ljava/lang/Object;", false, listOf(SymVal.obj(saOid), SymVal.intConst(0L)), k0.heap) as ModelOutcome.Handled
+        assertEquals("a", v0.returnVals.single().strVal)
+
+        // 4. java.lang.Number polymorphic unboxing
+        val fBox = call("Ljava/lang/Float;", "valueOf", arrayOf("F"), "Ljava/lang/Float;", true, listOf(SymVal.intConst(java.lang.Float.floatToRawIntBits(7.75f).toLong()))) as ModelOutcome.Handled
+        val fUnbox = call("Ljava/lang/Number;", "floatValue", emptyArray(), "F", false, listOf(fBox.returnVals.single()), fBox.heap) as ModelOutcome.Handled
+        assertEquals(7.75f, java.lang.Float.intBitsToFloat(fUnbox.returnVals.single().intVal!!.toInt()), 0.0f)
+        val dUnbox = call("Ljava/lang/Number;", "doubleValue", emptyArray(), "D", false, listOf(fBox.returnVals.single()), fBox.heap) as ModelOutcome.Handled
+        assertEquals(7.75, java.lang.Double.longBitsToDouble(dUnbox.returnVals.single().intVal!!), 0.0)
+
+        // 5. ArrayList backed subList mutation reflects into parent list
+        val lOid = alloc()
+        h = PersistentIntMap.empty<HeapObj>().put(
+            lOid,
+            HeapObj(
+                concreteClassId = source.internClassId("Ljava/util/ArrayList;"),
+                listEntries = listOf(SymVal.strConst("x"), SymVal.strConst("y"), SymVal.strConst("z"))
+            )
+        )
+        val sub = call("Ljava/util/ArrayList;", "subList", arrayOf("I", "I"), "Ljava/util/List;", false, listOf(SymVal.obj(lOid), SymVal.intConst(1L), SymVal.intConst(3L)), h) as ModelOutcome.Handled
+        val clr = call("Ljava/util/List;", "clear", emptyArray(), "V", false, listOf(sub.returnVals.single()), sub.heap) as ModelOutcome.Handled
+        val pSz = call("Ljava/util/ArrayList;", "size", emptyArray(), "I", false, listOf(SymVal.obj(lOid)), clr.heap) as ModelOutcome.Handled
+        assertEquals(1L, pSz.returnVals.single().intVal)
+    }
 }
-
-
-
-
-
