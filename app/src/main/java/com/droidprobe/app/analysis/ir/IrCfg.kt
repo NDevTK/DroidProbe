@@ -182,6 +182,26 @@ class IrCfg(
         leaders
     }
 
+    /**
+     * True for instructions where distinct paths can converge or a loop can cycle:
+     * CFG merge points (`predecessors.size > 1`), back-edge targets (`pred >= i`), and catch handlers.
+     */
+    val isMergeOrLoopHeader: BooleanArray by lazy(LazyThreadSafetyMode.NONE) {
+        val marks = BooleanArray(size)
+        for (i in 0 until size) {
+            val preds = predecessors[i]
+            if (preds.size > 1) {
+                marks[i] = true
+            } else if (preds.size == 1 && preds[0] >= i) {
+                marks[i] = true
+            }
+            for (h in handlersAt[i]) {
+                if (h.handlerIdx in 0 until size) marks[h.handlerIdx] = true
+            }
+        }
+        marks
+    }
+
     /** Reverse post-order rank over [allSuccessors]. */
     val rpoRank: IntArray by lazy(LazyThreadSafetyMode.NONE) {
         computeRpoRank(allSuccessors)

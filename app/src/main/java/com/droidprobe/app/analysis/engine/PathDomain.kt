@@ -250,8 +250,19 @@ data class SymVal(
         val BOOL_UNKNOWN = SymVal(nullness = Nullness.NON_NULL, intMin = 0L, intMax = 1L)
         val NON_NEG_INT = SymVal(nullness = Nullness.NON_NULL, intMin = 0L, intMax = Int.MAX_VALUE.toLong())
 
-        fun intConst(v: Long, taint: Long = TaintBits.NONE, tags: Set<String> = emptySet()): SymVal =
-            SymVal(
+        val INT_CONST_ZERO_NULL = SymVal(nullness = Nullness.NULL, intVal = 0L, intMin = 0L, intMax = 0L)
+        private const val SMALL_INT_MIN = -128
+        private const val SMALL_INT_MAX = 1024
+        private val SMALL_INT_CACHE: Array<SymVal> = Array(SMALL_INT_MAX - SMALL_INT_MIN + 1) { idx ->
+            val v = (idx + SMALL_INT_MIN).toLong()
+            SymVal(nullness = Nullness.NON_NULL, intVal = v, intMin = v, intMax = v)
+        }
+
+        fun intConst(v: Long, taint: Long = TaintBits.NONE, tags: Set<String> = emptySet()): SymVal {
+            if (taint == TaintBits.NONE && tags.isEmpty() && v in SMALL_INT_MIN.toLong()..SMALL_INT_MAX.toLong()) {
+                return SMALL_INT_CACHE[(v - SMALL_INT_MIN).toInt()]
+            }
+            return SymVal(
                 nullness = Nullness.NON_NULL,
                 intVal = v,
                 intMin = v,
@@ -259,6 +270,7 @@ data class SymVal(
                 taint = taint,
                 sourceTags = tags
             )
+        }
 
         fun intRange(min: Long, max: Long, taint: Long = TaintBits.NONE, tags: Set<String> = emptySet()): SymVal =
             if (min == max) intConst(min, taint, tags)
@@ -1060,9 +1072,9 @@ object DomainOps {
         }
         if (cond == CmpCond.EQ || cond == CmpCond.NE) {
             if (v.isDefNull) return cond == CmpCond.EQ
-            if (v.isDefNonNull && v.objId >= 0) return cond == CmpCond.NE
-            if (v.isDefNonNull && v.strVal != null) return cond == CmpCond.NE
-            if (v.isDefNonNull && v.classId >= 0) return cond == CmpCond.NE
+            if (v.isDefNonNull && (v.objId >= 0 || v.strVal != null || v.classId >= 0 || v.exactClassId >= 0)) {
+                return cond == CmpCond.NE
+            }
         }
         return null
     }

@@ -611,6 +611,10 @@ class ApiSpecFetcher {
 
     // --- Format detection & parsing ---
 
+    /** Parses a raw OpenAPI 3, Swagger 2, or Google Discovery JSON string into a [DiscoveryDocument]. */
+    fun parseSpecJson(rawJson: String, fallbackRootUrl: String): DiscoveryDocument? =
+        detectAndParse(JSONObject(rawJson), fallbackRootUrl)
+
     private fun detectAndParse(json: JSONObject, fallbackRootUrl: String): DiscoveryDocument? {
         val format = when {
             json.has("openapi") -> "openapi3"
@@ -713,6 +717,7 @@ class ApiSpecFetcher {
             servicePath = serverUrl.ifEmpty { "/" }
         }
 
+        val componentSchemas = json.optJSONObject("components")?.optJSONObject("schemas")
         return DiscoveryDocument(
             name = info?.optString("title", "")?.lowercase()?.replace(' ', '-') ?: "",
             version = info?.optString("version", "") ?: "",
@@ -720,11 +725,14 @@ class ApiSpecFetcher {
             description = info?.optString("description", "") ?: "",
             rootUrl = rootUrl,
             servicePath = servicePath,
-            resources = parseOpenApiPaths(json.optJSONObject("paths"))
+            resources = parseOpenApiPaths(json.optJSONObject("paths"), componentSchemas)
         )
     }
 
-    private fun parseOpenApiPaths(paths: JSONObject?): Map<String, DiscoveryResource> {
+    private fun parseOpenApiPaths(
+        paths: JSONObject?,
+        componentSchemas: JSONObject? = null
+    ): Map<String, DiscoveryResource> {
         if (paths == null) return emptyMap()
         // Group paths by first segment: /pets/{id} → "pets"
         val grouped = mutableMapOf<String, MutableMap<String, DiscoveryMethod>>()
@@ -737,18 +745,30 @@ class ApiSpecFetcher {
             for (httpMethod in listOf("get", "post", "put", "delete", "patch", "head", "options")) {
                 val opObj = pathObj.optJSONObject(httpMethod) ?: continue
                 val operationId = opObj.optString("operationId", "$httpMethod $pathStr")
+                val params = LinkedHashMap<String, DiscoveryParameter>()
+                params.putAll(
+                    parseOpenApiParameters(
+                        opObj.optJSONArray("parameters"),
+                        pathObj.optJSONArray("parameters"),
+                        componentSchemas
+                    )
+                )
+                val (bodyParams, bodyCt, hasBodyFromReq) = parseOpenApiRequestBody(opObj, componentSchemas)
+                for ((k, v) in bodyParams) {
+                    if (k !in params) params[k] = v
+                }
+                val hasSwaggerBody = params.values.any { it.location == "body" }
                 methods[operationId] = DiscoveryMethod(
                     id = operationId,
                     httpMethod = httpMethod.uppercase(),
                     path = pathStr,
                     description = opObj.optString("summary",
                         opObj.optString("description", "")),
-                    parameters = parseOpenApiParameters(
-                        opObj.optJSONArray("parameters"),
-                        pathObj.optJSONArray("parameters")  // path-level params
-                    ),
-                    parameterOrder = emptyList(),
-                    scopes = parseOpenApiScopes(opObj)
+                    parameters = params,
+                    parameterOrder = params.filter { it.value.location == "path" }.keys.toList(),
+                    scopes = parseOpenApiScopes(opObj),
+                    hasBody = hasBodyFromReq || hasSwaggerBody,
+                    bodyContentType = bodyCt ?: if (hasSwaggerBody) "application/json" else null
                 )
             }
         }
@@ -762,30 +782,144 @@ class ApiSpecFetcher {
         }.toMap()
     }
 
+    private fun parseOpenApiRequestBody(
+        opObj: JSONObject,
+        componentSchemas: JSONObject?
+    ): Triple<Map<String, DiscoveryParameter>, String?, Boolean> {
+        val reqBody = opObj.optJSONObject("requestBody") ?: return Triple(emptyMap(), null, false)
+        val content = reqBody.optJSONObject("content") ?: return Triple(emptyMap(), null, true)
+        val preferredTypes = listOf(
+            "application/json",
+            "application/x-www-form-urlencoded",
+            "multipart/form-data"
+        )
+        val chosenCt = preferredTypes.firstOrNull { content.has(it) }
+            ?: content.keys().asSequence().firstOrNull { it.endsWith("+json") }
+            ?: content.keys().asSequence().firstOrNull()
+            ?: return Triple(emptyMap(), null, true)
+        val mediaObj = content.optJSONObject(chosenCt) ?: return Triple(emptyMap(), chosenCt, true)
+        val schema = mediaObj.optJSONObject("schema") ?: return Triple(emptyMap(), chosenCt, true)
+        val out = LinkedHashMap<String, DiscoveryParameter>()
+        collectOpenApiSchemaBodyParams(schema, componentSchemas, prefix = "", depth = 0, visitedRefs = HashSet(), out = out)
+        return Triple(out, chosenCt, true)
+    }
+
+    private fun resolveSchemaRef(
+        schema: JSONObject,
+        componentSchemas: JSONObject?,
+        visitedRefs: MutableSet<String>
+    ): JSONObject {
+        var cur = schema
+        while (cur.has("\$ref")) {
+            val ref = cur.optString("\$ref", "")
+            if (ref.isEmpty() || !visitedRefs.add(ref)) break
+            val refName = ref.substringAfterLast('/')
+            val target = componentSchemas?.optJSONObject(refName) ?: break
+            cur = target
+        }
+        return cur
+    }
+
+    private fun collectOpenApiSchemaBodyParams(
+        rawSchema: JSONObject,
+        componentSchemas: JSONObject?,
+        prefix: String,
+        depth: Int,
+        visitedRefs: MutableSet<String>,
+        out: MutableMap<String, DiscoveryParameter>
+    ) {
+        if (depth > 4) return
+        val schema = resolveSchemaRef(rawSchema, componentSchemas, visitedRefs)
+        val allOf = schema.optJSONArray("allOf")
+        if (allOf != null) {
+            for (i in 0 until allOf.length()) {
+                val sub = allOf.optJSONObject(i) ?: continue
+                collectOpenApiSchemaBodyParams(sub, componentSchemas, prefix, depth, HashSet(visitedRefs), out)
+            }
+        }
+        val requiredSet = HashSet<String>()
+        schema.optJSONArray("required")?.let { reqArr ->
+            for (i in 0 until reqArr.length()) {
+                requiredSet.add(reqArr.optString(i, ""))
+            }
+        }
+        val props = schema.optJSONObject("properties") ?: return
+        for (propName in props.keys()) {
+            val rawProp = props.optJSONObject(propName) ?: continue
+            val prop = resolveSchemaRef(rawProp, componentSchemas, HashSet(visitedRefs))
+            val fieldKey = if (prefix.isEmpty()) propName else "$prefix.$propName"
+            val propType = prop.optString("type", if (prop.has("properties")) "object" else "string")
+            if (propType == "object" && prop.has("properties") && depth < 4) {
+                collectOpenApiSchemaBodyParams(prop, componentSchemas, fieldKey, depth + 1, HashSet(visitedRefs), out)
+                continue
+            }
+            val enums = LinkedHashSet<String>()
+            prop.optJSONArray("enum")?.let { arr ->
+                for (i in 0 until arr.length()) {
+                    val v = arr.opt(i)?.toString()
+                    if (!v.isNullOrEmpty() && v != "null") enums.add(v)
+                }
+            }
+            if (prop.has("example")) {
+                val ex = prop.opt("example")?.toString()
+                if (!ex.isNullOrEmpty() && ex != "null") enums.add(ex)
+            }
+            val defVal = if (prop.has("default")) prop.opt("default")?.toString()?.takeIf { it != "null" } else null
+            if (defVal != null && defVal.isNotEmpty()) enums.add(defVal)
+            out[fieldKey] = DiscoveryParameter(
+                name = fieldKey,
+                type = propType,
+                location = "body",
+                required = propName in requiredSet,
+                description = prop.optString("description", ""),
+                default = defVal ?: enums.firstOrNull(),
+                enumValues = enums.toList()
+            )
+        }
+    }
+
     private fun parseOpenApiParameters(
         opParams: org.json.JSONArray?,
-        pathParams: org.json.JSONArray?
+        pathParams: org.json.JSONArray?,
+        componentSchemas: JSONObject? = null
     ): Map<String, DiscoveryParameter> {
-        val result = mutableMapOf<String, DiscoveryParameter>()
+        val result = linkedMapOf<String, DiscoveryParameter>()
         // Path-level params first (can be overridden by operation-level)
         for (arr in listOf(pathParams, opParams)) {
             if (arr == null) continue
             for (i in 0 until arr.length()) {
                 val pJson = arr.getJSONObject(i)
-                val name = pJson.optString("name", "param$i")
+                val loc = pJson.optString("in", "query")
                 val schema = pJson.optJSONObject("schema")
+                if (loc == "body" && schema != null) {
+                    collectOpenApiSchemaBodyParams(schema, componentSchemas, prefix = "", depth = 0, visitedRefs = HashSet(), out = result)
+                    continue
+                }
+                val name = pJson.optString("name", "param$i")
+                val enums = LinkedHashSet<String>()
+                (schema?.optJSONArray("enum") ?: pJson.optJSONArray("enum"))?.let { eArr ->
+                    for (j in 0 until eArr.length()) {
+                        val v = eArr.opt(j)?.toString()
+                        if (!v.isNullOrEmpty() && v != "null") enums.add(v)
+                    }
+                }
+                val exampleVal = when {
+                    pJson.has("example") -> pJson.opt("example")?.toString()
+                    schema?.has("example") == true -> schema.opt("example")?.toString()
+                    else -> null
+                }?.takeIf { it.isNotEmpty() && it != "null" }
+                if (exampleVal != null) enums.add(exampleVal)
                 result[name] = DiscoveryParameter(
                     name = name,
                     type = schema?.optString("type", "string")
                         ?: pJson.optString("type", "string"),
-                    location = mapOpenApiLocation(pJson.optString("in", "query")),
+                    location = mapOpenApiLocation(loc),
                     required = pJson.optBoolean("required", false),
                     description = pJson.optString("description", ""),
                     default = schema?.let {
                         if (it.has("default")) it.get("default").toString() else null
                     } ?: if (pJson.has("default")) pJson.get("default").toString() else null,
-                    enumValues = schema?.optJSONArray("enum")?.let { parseStringArray(it) }
-                        ?: parseStringArray(pJson.optJSONArray("enum"))
+                    enumValues = enums.toList()
                 )
             }
         }
@@ -832,8 +966,7 @@ class ApiSpecFetcher {
             description = info?.optString("description", "") ?: "",
             rootUrl = rootUrl,
             servicePath = basePath,
-            resources = parseOpenApiPaths(json.optJSONObject("paths"))
-            // Swagger 2.0 paths have the same structure for our purposes
+            resources = parseOpenApiPaths(json.optJSONObject("paths"), json.optJSONObject("definitions"))
         )
     }
 
@@ -1035,54 +1168,122 @@ class ApiSpecFetcher {
 
     /**
      * Merge a virtual (DEX-synthesized) document into a remote spec document.
-     * Matching remote methods receive DEX-learned parameter examples (`enumValues`) and `source="both"`;
-     * virtual methods not already present in remote get added with `source="dex"`.
+     * Matching remote methods (by exact path or RFC 6570 `{param}` path-template match) receive
+     * DEX-learned parameter examples (`enumValues`), captured path parameter values, and `source="both"`;
+     * virtual methods not matched by any remote endpoint get added with `source="dex"`.
      */
     fun mergeDocuments(remote: DiscoveryDocument, virtual: DiscoveryDocument): DiscoveryDocument {
-        val virtualBySignature = HashMap<String, DiscoveryMethod>()
+        val virtualMethods = ArrayList<DiscoveryMethod>()
         fun collectVirtual(resources: Map<String, DiscoveryResource>) {
             for ((_, res) in resources) {
                 for ((_, method) in res.methods) {
-                    virtualBySignature["${method.httpMethod} ${method.path.ifEmpty { method.id }}"] = method
+                    virtualMethods.add(method)
                 }
                 collectVirtual(res.resources)
             }
         }
         collectVirtual(virtual.resources)
 
-        val remoteSignatures = mutableSetOf<String>()
+        val remoteExactSigs = HashSet<String>()
+        fun collectRemoteSigs(resources: Map<String, DiscoveryResource>) {
+            for ((_, res) in resources) {
+                for ((_, m) in res.methods) {
+                    remoteExactSigs.add(normalizedMethodSig(m.httpMethod, m.path.ifEmpty { m.id }))
+                }
+                collectRemoteSigs(res.resources)
+            }
+        }
+        collectRemoteSigs(remote.resources)
+
+        val matchedVirtualIndices = HashSet<Int>()
+
+        fun mergeSingleVirtualInto(
+            base: DiscoveryMethod,
+            vm: DiscoveryMethod,
+            capturedPathValues: Map<String, String>
+        ): DiscoveryMethod {
+            val mergedParams = LinkedHashMap(base.parameters)
+            for ((pName, vParam) in vm.parameters) {
+                val existing = mergedParams[pName]
+                if (existing != null) {
+                    val mergedEnums = (existing.enumValues + vParam.enumValues).distinct()
+                    mergedParams[pName] = existing.copy(
+                        type = if (existing.type == "string" && vParam.type != "string") vParam.type else existing.type,
+                        default = existing.default ?: vParam.default,
+                        enumValues = mergedEnums
+                    )
+                } else {
+                    mergedParams[pName] = vParam
+                }
+            }
+            for ((pName, capturedVal) in capturedPathValues) {
+                if (capturedVal.isEmpty() || capturedVal == "{*}" || "{*}" in capturedVal) continue
+                val existing = mergedParams[pName]
+                if (existing != null) {
+                    mergedParams[pName] = existing.copy(
+                        default = existing.default ?: capturedVal,
+                        enumValues = (existing.enumValues + capturedVal).distinct()
+                    )
+                } else {
+                    mergedParams[pName] = DiscoveryParameter(
+                        name = pName,
+                        type = "string",
+                        location = "path",
+                        required = true,
+                        description = "",
+                        default = capturedVal,
+                        enumValues = listOf(capturedVal)
+                    )
+                }
+            }
+            return base.copy(
+                source = "both",
+                parameters = mergedParams,
+                hasBody = base.hasBody || vm.hasBody,
+                bodyContentType = base.bodyContentType ?: vm.bodyContentType,
+                bodyExamples = (base.bodyExamples + vm.bodyExamples).distinct()
+            )
+        }
+
         fun mergeRemoteResources(resources: Map<String, DiscoveryResource>): Map<String, DiscoveryResource> {
             return resources.mapValues { (_, res) ->
                 res.copy(
                     methods = res.methods.mapValues { (_, m) ->
-                        val sig = "${m.httpMethod} ${m.path.ifEmpty { m.id }}"
-                        remoteSignatures.add(sig)
-                        val vm = virtualBySignature[sig]
-                        if (vm != null) {
-                            val mergedParams = LinkedHashMap(m.parameters)
-                            for ((pName, vParam) in vm.parameters) {
-                                val existing = mergedParams[pName]
-                                if (existing != null) {
-                                    val mergedEnums = (existing.enumValues + vParam.enumValues).distinct()
-                                    mergedParams[pName] = existing.copy(
-                                        default = existing.default ?: vParam.default,
-                                        enumValues = mergedEnums
-                                    )
-                                } else {
-                                    mergedParams[pName] = vParam
-                                }
+                        val remotePath = m.path.ifEmpty { m.id }
+                        val exactSig = normalizedMethodSig(m.httpMethod, remotePath)
+                        var current = m
+                        var matchedAny = false
+
+                        // 1. Exact verb + normalized path matches first
+                        virtualMethods.forEachIndexed { idx, vm ->
+                            val vmSig = normalizedMethodSig(vm.httpMethod, vm.path.ifEmpty { vm.id })
+                            if (vmSig == exactSig) {
+                                current = mergeSingleVirtualInto(current, vm, emptyMap())
+                                matchedVirtualIndices.add(idx)
+                                matchedAny = true
                             }
-                            m.copy(
-                                source = "both",
-                                parameters = mergedParams,
-                                hasBody = m.hasBody || vm.hasBody,
-                                bodyContentType = m.bodyContentType ?: vm.bodyContentType,
-                                bodyExamples = (m.bodyExamples + vm.bodyExamples).distinct()
-                            )
-                        } else if (m.source.isEmpty()) {
-                            m.copy(source = "spec")
-                        } else {
-                            m
+                        }
+
+                        // 2. Path-template matches (e.g. remote /v1/orders/{status} <- DEX /v1/orders/1 & /v1/orders/2)
+                        val rSegs = splitPathSegments(remotePath)
+                        if (rSegs.any { extractTemplateParamName(it) != null }) {
+                            virtualMethods.forEachIndexed { idx, vm ->
+                                val vmPath = vm.path.ifEmpty { vm.id }
+                                val vmSig = normalizedMethodSig(vm.httpMethod, vmPath)
+                                // Never steal a concrete virtual endpoint that has its own exact remote match
+                                if (vmSig in remoteExactSigs) return@forEachIndexed
+                                if (!vm.httpMethod.equals(m.httpMethod, ignoreCase = true)) return@forEachIndexed
+                                val captured = matchTemplateSegments(rSegs, splitPathSegments(vmPath)) ?: return@forEachIndexed
+                                current = mergeSingleVirtualInto(current, vm, captured)
+                                matchedVirtualIndices.add(idx)
+                                matchedAny = true
+                            }
+                        }
+
+                        when {
+                            matchedAny -> current
+                            current.source.isEmpty() -> current.copy(source = "spec")
+                            else -> current
                         }
                     },
                     resources = mergeRemoteResources(res.resources)
@@ -1092,11 +1293,14 @@ class ApiSpecFetcher {
 
         val taggedResources = mergeRemoteResources(remote.resources).toMutableMap()
 
-        // Add virtual methods that don't exist in remote
+        // Track remaining unmatched virtual methods by exact object identity/index
+        val matchedSet = HashSet<DiscoveryMethod>()
+        for (idx in matchedVirtualIndices) {
+            matchedSet.add(virtualMethods[idx])
+        }
+
         for ((resName, virtualRes) in virtual.resources) {
-            val newMethods = virtualRes.methods.filter { (_, m) ->
-                "${m.httpMethod} ${m.path.ifEmpty { m.id }}" !in remoteSignatures
-            }
+            val newMethods = virtualRes.methods.filter { (_, m) -> m !in matchedSet }
             if (newMethods.isEmpty()) continue
 
             val existing = taggedResources[resName]
@@ -1105,11 +1309,49 @@ class ApiSpecFetcher {
                     methods = existing.methods + newMethods
                 )
             } else {
-                taggedResources[resName] = virtualRes
+                taggedResources[resName] = virtualRes.copy(methods = newMethods)
             }
         }
 
         return remote.copy(resources = taggedResources)
+    }
+
+    private fun normalizedMethodSig(httpMethod: String, rawPath: String): String {
+        val normPath = "/" + splitPathSegments(rawPath).joinToString("/")
+        return "${httpMethod.uppercase()} $normPath"
+    }
+
+    private fun splitPathSegments(rawPath: String): List<String> =
+        rawPath.substringBefore('?').substringBefore('#').split('/').filter { it.isNotEmpty() }
+
+    private fun extractTemplateParamName(segment: String): String? {
+        if (segment.length >= 3 && segment.startsWith("{") && segment.endsWith("}")) {
+            val inner = segment.substring(1, segment.length - 1).trimStart('+')
+            if (inner.isNotEmpty() && inner != "*") return inner
+        }
+        return null
+    }
+
+    private fun matchTemplateSegments(
+        templateSegs: List<String>,
+        concreteSegs: List<String>
+    ): Map<String, String>? {
+        if (templateSegs.size != concreteSegs.size) return null
+        val captured = LinkedHashMap<String, String>()
+        for (i in templateSegs.indices) {
+            val tSeg = templateSegs[i]
+            val cSeg = concreteSegs[i]
+            val pName = extractTemplateParamName(tSeg)
+            if (pName != null) {
+                val cParam = extractTemplateParamName(cSeg)
+                if (cParam == null && cSeg != "{*}" && "{*}" !in cSeg) {
+                    captured[pName] = cSeg
+                }
+            } else if (tSeg != cSeg) {
+                return null
+            }
+        }
+        return captured
     }
 
     private fun computeCommonPrefix(paths: List<String>): String {

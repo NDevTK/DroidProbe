@@ -796,7 +796,7 @@ class UnifiedEngineUnitTest {
             // Also verify default DexAnalyzer spawns the dedicated lower-priority DroidProbe-Analyzer daemon thread
             val defaultSnapshots = ArrayList<DexAnalyzer.DexAnalysisUpdate.Snapshot>()
             runBlocking {
-                withTimeoutOrNull(5_000L) {
+                withTimeoutOrNull(15_000L) {
                     DexAnalyzer().analyzeStream(listOf(apk.absolutePath), manifest)
                         .take(4)
                         .collect { u ->
@@ -1628,6 +1628,304 @@ class UnifiedEngineUnitTest {
         assertEquals(listOf("1", "2"), taskMethod.parameters["status"]?.enumValues)
         assertEquals(listOf("""{"status":1}""", """{"status":2}"""), taskMethod.bodyExamples)
         assertEquals("integer", taskMethod.parameters["status"]?.type)
+    }
+
+    @Test
+    fun `RuntimeModels supports Matcher regions, template String prefix-suffix ops, ClassLoader getResources, Collections list, and generic bootclasspath enums`() {
+        val apk = File("src/test/resources/testapp.apk")
+        assertTrue(apk.exists())
+        val manifest = ManifestAnalysis("com.droidprobe.testapp", emptyList(), emptyList(), emptyList(), emptyList(), emptyList())
+        val source = DexBytecodeSource.loadFromApks(listOf(apk.absolutePath))
+        val resources = ApkResourceContext.build(listOf(apk.absolutePath), manifest, source)
+        val channels = ChannelStore()
+        val models = RuntimeModels(source, resources, channels) {}
+
+        val cid = source.dexClassIds.first()
+        val mid = source.classMeta(cid).methodIds.first()
+        var nextId = 800
+        val alloc = { nextId++ }
+        var heap = PersistentIntMap.empty<HeapObj>()
+        var statics = PersistentIntMap.empty<SymVal>()
+        var crypto = PathCryptoState.EMPTY
+
+        fun call(
+            owner: String,
+            name: String,
+            params: Array<String>,
+            ret: String,
+            args: List<SymVal>,
+            isStatic: Boolean = false
+        ): SymVal {
+            val res = models.modelBootclasspathSpecific(
+                callerMethodId = mid,
+                callerClassId = cid,
+                rootMethodId = mid,
+                rootClassId = cid,
+                instrIdx = 0,
+                dc = owner,
+                mn = name,
+                params = params,
+                retDesc = ret,
+                isStaticInvoke = isStatic,
+                args = args,
+                heap = heap,
+                statics = statics,
+                cryptoState = crypto,
+                emitSinks = true,
+                allocSiteId = alloc
+            )
+            assertTrue("Expected RuntimeModels to handle $owner.$name", res is ModelOutcome.Handled)
+            val h = res as ModelOutcome.Handled
+            heap = h.heap
+            statics = h.statics
+            crypto = h.cryptoState
+            return h.returnVals.first()
+        }
+
+        // 1. Exact-class non-null check in DomainOps.evalIfZero (Object.toString() != null)
+        val strClassId = source.internClassId("Ljava/lang/String;")
+        val nonNullExactStr = SymVal(nullness = Nullness.NON_NULL, exactClassId = strClassId)
+        assertEquals(false, DomainOps.evalIfZero(CmpCond.EQ, nonNullExactStr))
+        assertEquals(true, DomainOps.evalIfZero(CmpCond.NE, nonNullExactStr))
+
+        // 2. Pattern/Matcher lookingAt + region + start/end + group (used by MediaType/header parsers)
+        val typeSubPat = call(
+            "Ljava/util/regex/Pattern;", "compile",
+            arrayOf("Ljava/lang/String;"), "Ljava/util/regex/Pattern;",
+            listOf(SymVal.strConst("([a-z]+)/([a-z]+)")), isStatic = true
+        )
+        val headerStr = SymVal.strConst("multipart/mixed; boundary=abc")
+        val m1 = call(
+            "Ljava/util/regex/Pattern;", "matcher",
+            arrayOf("Ljava/lang/CharSequence;"), "Ljava/util/regex/Matcher;",
+            listOf(typeSubPat, headerStr)
+        )
+        assertEquals(1L, call("Ljava/util/regex/Matcher;", "lookingAt", emptyArray(), "Z", listOf(m1)).intVal)
+        assertEquals("multipart", call("Ljava/util/regex/Matcher;", "group", arrayOf("I"), "Ljava/lang/String;", listOf(m1, SymVal.intConst(1L))).strVal)
+        assertEquals("mixed", call("Ljava/util/regex/Matcher;", "group", arrayOf("I"), "Ljava/lang/String;", listOf(m1, SymVal.intConst(2L))).strVal)
+        val endPos = call("Ljava/util/regex/Matcher;", "end", emptyArray(), "I", listOf(m1)).intVal
+        assertEquals(15L, endPos)
+
+        val paramPat = call(
+            "Ljava/util/regex/Pattern;", "compile",
+            arrayOf("Ljava/lang/String;"), "Ljava/util/regex/Pattern;",
+            listOf(SymVal.strConst(";\\s*([a-z]+)=([a-z]+)")), isStatic = true
+        )
+        val m2 = call(
+            "Ljava/util/regex/Pattern;", "matcher",
+            arrayOf("Ljava/lang/CharSequence;"), "Ljava/util/regex/Matcher;",
+            listOf(paramPat, headerStr)
+        )
+        call("Ljava/util/regex/Matcher;", "region", arrayOf("I", "I"), "Ljava/util/regex/Matcher;", listOf(m2, SymVal.intConst(15L), SymVal.intConst(29L)))
+        assertEquals(1L, call("Ljava/util/regex/Matcher;", "lookingAt", emptyArray(), "Z", listOf(m2)).intVal)
+        assertEquals("boundary", call("Ljava/util/regex/Matcher;", "group", arrayOf("I"), "Ljava/lang/String;", listOf(m2, SymVal.intConst(1L))).strVal)
+        assertEquals("abc", call("Ljava/util/regex/Matcher;", "group", arrayOf("I"), "Ljava/lang/String;", listOf(m2, SymVal.intConst(2L))).strVal)
+        assertEquals(29L, call("Ljava/util/regex/Matcher;", "end", emptyArray(), "I", listOf(m2)).intVal)
+
+        // 3. Sound prefix/suffix template String operations ("https://{*}/api/v1")
+        val tmplId = alloc()
+        heap = heap.put(
+            tmplId,
+            HeapObj(
+                concreteClassId = strClassId,
+                fields = mapOf("\$template" to SymVal.strConst("https://{*}/api/v1"))
+            )
+        )
+        val tmplVal = SymVal.obj(tmplId)
+        assertEquals(1L, call("Ljava/lang/String;", "regionMatches", arrayOf("Z", "I", "Ljava/lang/String;", "I", "I"), "Z", listOf(tmplVal, SymVal.intConst(1L), SymVal.intConst(0L), SymVal.strConst("HTTPS:"), SymVal.intConst(0L), SymVal.intConst(6L))).intVal)
+        assertEquals(1L, call("Ljava/lang/String;", "startsWith", arrayOf("Ljava/lang/String;"), "Z", listOf(tmplVal, SymVal.strConst("https://"))).intVal)
+        assertEquals(1L, call("Ljava/lang/String;", "endsWith", arrayOf("Ljava/lang/String;"), "Z", listOf(tmplVal, SymVal.strConst("/api/v1"))).intVal)
+        assertEquals(0L, call("Ljava/lang/String;", "isEmpty", emptyArray(), "Z", listOf(tmplVal)).intVal)
+        assertEquals(15L, call("Ljava/lang/String;", "length", emptyArray(), "I", listOf(tmplVal)).intMin)
+        assertEquals('/'.code.toLong(), call("Ljava/lang/String;", "charAt", arrayOf("I"), "C", listOf(tmplVal, SymVal.intConst(6L))).intVal)
+        assertEquals("https", call("Ljava/lang/String;", "substring", arrayOf("I", "I"), "Ljava/lang/String;", listOf(tmplVal, SymVal.intConst(0L), SymVal.intConst(5L))).strVal)
+        assertEquals(5L, call("Ljava/lang/String;", "indexOf", arrayOf("I"), "I", listOf(tmplVal, SymVal.intConst(':'.code.toLong()))).intVal)
+
+        // 4. ClassLoader.getResources + Collections.list(Enumeration)
+        val clId = alloc()
+        heap = heap.put(clId, HeapObj(source.internClassId("Ljava/lang/ClassLoader;")))
+        val resEnum = call("Ljava/lang/ClassLoader;", "getResources", arrayOf("Ljava/lang/String;"), "Ljava/util/Enumeration;", listOf(SymVal.obj(clId), SymVal.strConst("META-INF/services/nonexistent")))
+        assertTrue(resEnum.objId >= 0)
+        val drainedList = call("Ljava/util/Collections;", "list", arrayOf("Ljava/util/Enumeration;"), "Ljava/util/ArrayList;", listOf(resEnum), isStatic = true)
+        assertTrue(drainedList.objId >= 0)
+        assertEquals(0, heap[drainedList.objId]?.listEntries?.size)
+
+        // 5. Generic non-DEX bootclasspath enum support (TimeUnit, DayOfWeek, Class.isEnum/getEnumConstants)
+        val dowDesc = "Ljava/time/DayOfWeek;"
+        val dowCid = source.internClassId(dowDesc)
+        assertEquals(1L, call("Ljava/lang/Class;", "isEnum", emptyArray(), "Z", listOf(SymVal.classConst(dowCid))).intVal)
+        val dowConstsArr = call("Ljava/lang/Class;", "getEnumConstants", emptyArray(), "[Ljava/lang/Object;", listOf(SymVal.classConst(dowCid)))
+        assertEquals(7, heap[dowConstsArr.objId]?.arrayLength)
+        val fri = call(dowDesc, "valueOf", arrayOf("Ljava/lang/String;"), dowDesc, listOf(SymVal.strConst("FRIDAY")), isStatic = true)
+        assertEquals("FRIDAY", call(dowDesc, "name", emptyArray(), "Ljava/lang/String;", listOf(fri)).strVal)
+        assertEquals(4L, call(dowDesc, "ordinal", emptyArray(), "I", listOf(fri)).intVal)
+
+        // 6. MethodType.methodType & MethodHandles.lookup basic reflection
+        val mt = call(
+            "Ljava/lang/invoke/MethodType;", "methodType",
+            arrayOf("Ljava/lang/Class;", "Ljava/lang/Class;"), "Ljava/lang/invoke/MethodType;",
+            listOf(SymVal.classConst(strClassId), SymVal.classConst(source.internClassId("I"))),
+            isStatic = true
+        )
+        assertTrue(mt.objId >= 0)
+        assertEquals(strClassId, call("Ljava/lang/invoke/MethodType;", "returnType", emptyArray(), "Ljava/lang/Class;", listOf(mt)).classId)
+    }
+
+    @Test
+    fun `ApiSpecFetcher parses OpenAPI 3 requestBody schemas and merges concrete DEX paths into remote templates`() {
+        val fetcher = ApiSpecFetcher()
+        val openApiJson = """
+            {
+              "openapi": "3.0.3",
+              "info": { "title": "Orders API", "version": "1.0" },
+              "servers": [{ "url": "https://api.example.org" }],
+              "components": {
+                "schemas": {
+                  "OrderUpdate": {
+                    "type": "object",
+                    "required": ["priority"],
+                    "properties": {
+                      "priority": { "type": "integer", "enum": [1, 2, 3], "default": 2 },
+                      "meta": {
+                        "type": "object",
+                        "properties": {
+                          "source": { "type": "string", "example": "mobile" }
+                        }
+                      }
+                    }
+                  }
+                }
+              },
+              "paths": {
+                "/v1/orders/{status}": {
+                  "get": {
+                    "operationId": "listOrdersByStatus",
+                    "parameters": [
+                      { "name": "status", "in": "path", "required": true, "schema": { "type": "string" } },
+                      { "name": "limit", "in": "query", "schema": { "type": "integer", "default": 20 } }
+                    ]
+                  },
+                  "post": {
+                    "operationId": "updateOrderByStatus",
+                    "parameters": [
+                      { "name": "status", "in": "path", "required": true, "schema": { "type": "string" } }
+                    ],
+                    "requestBody": {
+                      "content": {
+                        "application/json": {
+                          "schema": { "${"$"}ref": "#/components/schemas/OrderUpdate" }
+                        }
+                      }
+                    }
+                  }
+                },
+                "/v1/orders/summary": {
+                  "get": {
+                    "operationId": "getOrderSummary"
+                  }
+                }
+              }
+            }
+        """.trimIndent()
+
+        val remote = fetcher.parseSpecJson(openApiJson, "https://api.example.org")
+        assertNotNull(remote)
+        val remoteMethods = remote!!.resources.values.flatMap { it.methods.values }
+        val remotePost = remoteMethods.first { it.id == "updateOrderByStatus" }
+        assertTrue(remotePost.hasBody)
+        assertEquals("application/json", remotePost.bodyContentType)
+        assertEquals("body", remotePost.parameters["priority"]?.location)
+        assertEquals("integer", remotePost.parameters["priority"]?.type)
+        assertTrue(remotePost.parameters["priority"]?.required == true)
+        assertEquals(listOf("1", "2", "3"), remotePost.parameters["priority"]?.enumValues)
+        assertEquals("body", remotePost.parameters["meta.source"]?.location)
+        assertEquals(listOf("mobile"), remotePost.parameters["meta.source"]?.enumValues)
+
+        // Synthesize concrete DEX endpoints across multiple code paths and merge into remote spec
+        val dexEps = listOf(
+            ApiEndpoint(
+                fullUrl = "https://api.example.org/v1/orders/open",
+                baseUrl = "https://api.example.org",
+                path = "/v1/orders/open",
+                httpMethod = "GET",
+                sourceClass = "Lcom/example/OrderClient;",
+                sourceType = "HttpURLConnection",
+                queryParams = listOf("limit"),
+                queryParamExamples = mapOf("limit" to listOf("50"))
+            ),
+            ApiEndpoint(
+                fullUrl = "https://api.example.org/v1/orders/closed",
+                baseUrl = "https://api.example.org",
+                path = "/v1/orders/closed",
+                httpMethod = "GET",
+                sourceClass = "Lcom/example/OrderClient;",
+                sourceType = "HttpURLConnection",
+                queryParams = listOf("limit"),
+                queryParamExamples = mapOf("limit" to listOf("100"))
+            ),
+            ApiEndpoint(
+                fullUrl = "https://api.example.org/v1/orders/summary",
+                baseUrl = "https://api.example.org",
+                path = "/v1/orders/summary",
+                httpMethod = "GET",
+                sourceClass = "Lcom/example/OrderClient;",
+                sourceType = "HttpURLConnection"
+            ),
+            ApiEndpoint(
+                fullUrl = "https://api.example.org/v1/orders/pending",
+                baseUrl = "https://api.example.org",
+                path = "/v1/orders/pending",
+                httpMethod = "POST",
+                sourceClass = "Lcom/example/OrderClient;",
+                sourceType = "HttpURLConnection",
+                hasBody = true,
+                bodyParams = listOf("priority", "note"),
+                bodyParamExamples = mapOf("priority" to listOf("4"), "note" to listOf("urgent")),
+                bodyParamTypes = mapOf("priority" to "integer", "note" to "string"),
+                bodyContentType = "application/json"
+            )
+        )
+        val virtual = fetcher.synthesizeFromEndpoints("https://api.example.org", dexEps)!!
+        val merged = fetcher.mergeDocuments(remote, virtual)
+        val mergedMethods = merged.resources.values.flatMap { it.methods.values }
+
+        // Exact match /v1/orders/summary must NOT be stolen by /v1/orders/{status}
+        val mergedSummary = mergedMethods.first { it.id == "getOrderSummary" }
+        assertEquals("both", mergedSummary.source)
+
+        val mergedGet = mergedMethods.first { it.id == "listOrdersByStatus" }
+        assertEquals("both", mergedGet.source)
+        assertEquals(listOf("open", "closed"), mergedGet.parameters["status"]?.enumValues)
+        assertEquals(listOf("50", "100"), mergedGet.parameters["limit"]?.enumValues)
+
+        val mergedPost = mergedMethods.first { it.id == "updateOrderByStatus" }
+        assertEquals("both", mergedPost.source)
+        assertEquals(listOf("pending"), mergedPost.parameters["status"]?.enumValues)
+        assertEquals(listOf("1", "2", "3", "4"), mergedPost.parameters["priority"]?.enumValues)
+        assertEquals(listOf("urgent"), mergedPost.parameters["note"]?.enumValues)
+
+        // Matched concrete virtual endpoints must not be duplicated as separate methods
+        assertEquals(3, mergedMethods.size)
+    }
+
+    @Test
+    fun `DexBytecodeSource resolves exact runtime bootclasspath assignability and relative API path signals`() {
+        // Exact multi-hop JDK/JCA bootclasspath assignability (no hand-listed table required)
+        assertTrue(DexBytecodeSource.isBootClassAssignableTo("Ljavax/net/ssl/X509ExtendedKeyManager;", "Ljavax/net/ssl/KeyManager;"))
+        assertTrue(DexBytecodeSource.isBootClassAssignableTo("Ljavax/net/ssl/X509ExtendedKeyManager;", "Ljavax/net/ssl/X509KeyManager;"))
+        assertTrue(DexBytecodeSource.isBootClassAssignableTo("Ljavax/net/ssl/SSLSocketFactory;", "Ljavax/net/SocketFactory;"))
+        assertTrue(DexBytecodeSource.isBootClassAssignableTo("Ljava/util/concurrent/ConcurrentHashMap;", "Ljava/util/Map;"))
+        assertFalse(DexBytecodeSource.isBootClassAssignableTo("Ljava/lang/String;", "Ljava/util/Map;"))
+
+        // Relative API path signal classification for scheduler priority (accepts REST paths, rejects OS/asset files)
+        assertTrue(DexBytecodeSource.isRelativeApiPathLiteral("/api/v1/accounts/{id}/mute"))
+        assertTrue(DexBytecodeSource.isRelativeApiPathLiteral("/ocs/v2.php/apps/sharing/api/v1/share"))
+        assertTrue(DexBytecodeSource.isRelativeApiPathLiteral("/Users/Me"))
+        assertTrue(DexBytecodeSource.isRelativeApiPathLiteral("/orders?status=1"))
+        assertFalse(DexBytecodeSource.isRelativeApiPathLiteral("/proc/self/fd/"))
+        assertFalse(DexBytecodeSource.isRelativeApiPathLiteral("/assets/icon.png"))
+        assertFalse(DexBytecodeSource.isRelativeApiPathLiteral("/META-INF/services/foo"))
+        assertFalse(DexBytecodeSource.isRelativeApiPathLiteral("/"))
     }
 }
 

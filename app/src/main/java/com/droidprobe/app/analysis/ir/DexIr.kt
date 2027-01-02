@@ -51,7 +51,7 @@ enum class IrOp {
 
 enum class CmpCond { EQ, NE, LT, GE, GT, LE }
 
-enum class InvokeKind { VIRTUAL, SUPER, DIRECT, STATIC, INTERFACE }
+enum class InvokeKind { VIRTUAL, SUPER, DIRECT, STATIC, INTERFACE, POLYMORPHIC }
 
 enum class ArithOp {
     NEG_INT, NOT_INT, NEG_LONG, NOT_LONG,
@@ -150,6 +150,10 @@ class IrMethod(
         IrCfg(instructions, switchTables, tryBlocks)
     }
 
+    val isLeafMethod: Boolean by lazy(LazyThreadSafetyMode.NONE) {
+        instructions.none { it.op == IrOp.INVOKE }
+    }
+
     /** Returns the destination register of an immediately following `MOVE_RESULT*` instruction, or -1. */
     fun moveResultRegAfter(invokeIdx: Int): Int {
         val next = invokeIdx + 1
@@ -164,6 +168,10 @@ data class IrAnnotation(
     val typeDescriptor: String,
     val elements: Map<String, Any?>
 )
+
+data class IrTypeRef(val descriptor: String)
+
+data class IrEnumRef(val ownerDescriptor: String, val fieldName: String)
 
 /** Interned metadata for a DEX-defined or external class descriptor. */
 class IrClassMeta(

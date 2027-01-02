@@ -2,12 +2,14 @@ package com.droidprobe.app.analysis.ir
 
 import android.util.Log
 import com.android.tools.smali.dexlib2.AccessFlags
+import com.android.tools.smali.dexlib2.AnnotationVisibility
 import com.android.tools.smali.dexlib2.DexFileFactory
 import com.android.tools.smali.dexlib2.Opcode
 import com.android.tools.smali.dexlib2.dexbacked.DexBackedClassDef
 import com.android.tools.smali.dexlib2.dexbacked.DexBackedDexFile
 import com.android.tools.smali.dexlib2.dexbacked.DexBackedMethod
 import com.android.tools.smali.dexlib2.iface.Annotation
+import com.android.tools.smali.dexlib2.iface.instruction.DualReferenceInstruction
 import com.android.tools.smali.dexlib2.iface.instruction.FiveRegisterInstruction
 import com.android.tools.smali.dexlib2.iface.instruction.Instruction
 import com.android.tools.smali.dexlib2.iface.instruction.NarrowLiteralInstruction
@@ -21,15 +23,18 @@ import com.android.tools.smali.dexlib2.iface.instruction.TwoRegisterInstruction
 import com.android.tools.smali.dexlib2.iface.instruction.WideLiteralInstruction
 import com.android.tools.smali.dexlib2.iface.instruction.formats.ArrayPayload
 import com.android.tools.smali.dexlib2.iface.reference.FieldReference
+import com.android.tools.smali.dexlib2.iface.reference.MethodProtoReference
 import com.android.tools.smali.dexlib2.iface.reference.MethodReference
 import com.android.tools.smali.dexlib2.iface.reference.StringReference
 import com.android.tools.smali.dexlib2.iface.reference.TypeReference
+import com.android.tools.smali.dexlib2.iface.value.AnnotationEncodedValue
 import com.android.tools.smali.dexlib2.iface.value.ArrayEncodedValue
 import com.android.tools.smali.dexlib2.iface.value.BooleanEncodedValue
 import com.android.tools.smali.dexlib2.iface.value.ByteEncodedValue
 import com.android.tools.smali.dexlib2.iface.value.CharEncodedValue
 import com.android.tools.smali.dexlib2.iface.value.DoubleEncodedValue
 import com.android.tools.smali.dexlib2.iface.value.EncodedValue
+import com.android.tools.smali.dexlib2.iface.value.EnumEncodedValue
 import com.android.tools.smali.dexlib2.iface.value.FloatEncodedValue
 import com.android.tools.smali.dexlib2.iface.value.IntEncodedValue
 import com.android.tools.smali.dexlib2.iface.value.LongEncodedValue
@@ -64,6 +69,12 @@ class DexBytecodeSource private constructor(
     private val classes = ArrayList<IrClassMeta>(2048)
     private val classToId = HashMap<String, Int>(2048)
     private val dexClassIdList = ArrayList<Int>(2048)
+    private val backedClasses = ArrayList<DexBackedClassDef?>(2048)
+    private val classAnnotationsCache = HashMap<Int, List<IrAnnotation>>(128)
+    private val annotationDefaultsCache = HashMap<Int, Map<String, Any?>>(64)
+    private val methodThrowsCache = HashMap<Int, Array<String>>(128)
+    private val methodGenericSigCache = HashMap<Int, String>(128)
+    private val fieldGenericSigCache = HashMap<Long, String>(128)
 
     private val methods = ArrayList<IrMethodMeta>(8192)
     private val methodKeyToId = HashMap<Long, Int>(8192) // (classId << 32) | sigId
@@ -82,6 +93,12 @@ class DexBytecodeSource private constructor(
     private val clinitByClass = HashMap<Int, Int>(512)
     private val noArgInitByClass = HashMap<Int, Int>(1024)
     private val methodApproxSizeCache = HashMap<Int, Int>(1024)
+    private val methodAlwaysThrowsCache = HashMap<Int, Boolean>(1024)
+    private val fieldAnnotationsCache = HashMap<Long, List<IrAnnotation>>(128)
+    private val proxyFactoryIfacesCache = HashMap<Int, IntArray>(16)
+    private val simplestInitCache = HashMap<Int, Int>(1024)
+    private val proxyFactoryCallersCache = HashMap<Int, IntArray>(16)
+    private val methodsReturningClassCache = HashMap<Int, IntArray>(32)
 
     /** All DEX-defined class IDs (uniformly includes all bytecode in base + split APKs). */
     val dexClassIds: IntArray
@@ -108,6 +125,7 @@ class DexBytecodeSource private constructor(
         for (cls in rawClassDefs) {
             val cid = internClassStub(cls.type, isDefinedInDex = true)
             if (!seenDexClasses.add(cid)) continue
+            backedClasses[cid] = cls
             dexClassIdList.add(cid)
 
             val supId = cls.superclass?.let { internClassStub(it, isDefinedInDex = false) } ?: -1
@@ -213,6 +231,131 @@ class DexBytecodeSource private constructor(
         return if (anyNonEmpty) out else EMPTY_PARAM_ANNOS
     }
 
+    /** Lazily decodes runtime-visible annotations on class [classId]. */
+    fun classAnnotations(classId: Int): List<IrAnnotation> {
+        classAnnotationsCache[classId]?.let { return it }
+        val cls = backedClasses.getOrNull(classId)
+        val result = if (cls == null) emptyList() else convertAnnotations(cls.annotations)
+        classAnnotationsCache[classId] = result
+        return result
+    }
+
+    /** Lazily decodes default member values declared via `dalvik.annotation.AnnotationDefault` on `@interface` [classId]. */
+    fun annotationDefaults(classId: Int): Map<String, Any?> {
+        annotationDefaultsCache[classId]?.let { return it }
+        val cls = backedClasses.getOrNull(classId)
+        var out: LinkedHashMap<String, Any?>? = null
+        if (cls != null) {
+            for (ann in cls.annotations) {
+                if (ann.type == "Ldalvik/annotation/AnnotationDefault;") {
+                    for (el in ann.elements) {
+                        if (el.name == "value") {
+                            val sub = el.value as? AnnotationEncodedValue ?: continue
+                            val map = LinkedHashMap<String, Any?>(sub.elements.size)
+                            for (subEl in sub.elements) {
+                                map[subEl.name] = decodeAnnotationValue(subEl.value)
+                            }
+                            out = map
+                        }
+                    }
+                }
+            }
+        }
+        val result: Map<String, Any?> = out ?: emptyMap()
+        annotationDefaultsCache[classId] = result
+        return result
+    }
+
+    /** Lazily decodes declared checked exceptions from `dalvik.annotation.Throws` on method [methodId]. */
+    fun methodThrowsDescriptors(methodId: Int): Array<String> {
+        methodThrowsCache[methodId]?.let { return it }
+        val m = backedMethods.getOrNull(methodId)
+        var out: ArrayList<String>? = null
+        if (m != null) {
+            for (ann in m.annotations) {
+                if (ann.type == "Ldalvik/annotation/Throws;") {
+                    for (el in ann.elements) {
+                        if (el.name == "value") {
+                            val arr = (el.value as? ArrayEncodedValue)?.value ?: continue
+                            val list = out ?: ArrayList<String>(arr.size).also { out = it }
+                            for (item in arr) {
+                                val t = (item as? TypeEncodedValue)?.value ?: continue
+                                list.add(strings[internString(t)])
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        val result = out?.toTypedArray() ?: EMPTY_STRINGS
+        methodThrowsCache[methodId] = result
+        return result
+    }
+
+    /** Lazily decodes JVMS generic signature from `dalvik.annotation.Signature` on method [methodId]. */
+    fun methodGenericSignature(methodId: Int): String? {
+        methodGenericSigCache[methodId]?.let { return it.ifEmpty { null } }
+        val m = backedMethods.getOrNull(methodId)
+        val sig = if (m != null) extractDalvikSignature(m.annotations) else null
+        methodGenericSigCache[methodId] = sig ?: ""
+        return sig
+    }
+
+    /** Lazily decodes JVMS generic signature from `dalvik.annotation.Signature` on field [fieldName] of [classId]. */
+    fun fieldGenericSignature(classId: Int, fieldName: String): String? {
+        val key = packKey(classId, internString(fieldName))
+        fieldGenericSigCache[key]?.let { return it.ifEmpty { null } }
+        val cls = backedClasses.getOrNull(classId)
+        var sig: String? = null
+        if (cls != null) {
+            for (f in cls.fields) {
+                if (f.name == fieldName) {
+                    sig = extractDalvikSignature(f.annotations)
+                    break
+                }
+            }
+        }
+        fieldGenericSigCache[key] = sig ?: ""
+        return sig
+    }
+
+    /** Lazily decodes runtime annotations on field [fieldName] of [classId]. */
+    fun fieldAnnotations(classId: Int, fieldName: String): List<IrAnnotation> {
+        val key = packKey(classId, internString(fieldName))
+        fieldAnnotationsCache[key]?.let { return it }
+        val cls = backedClasses.getOrNull(classId)
+        var res: List<IrAnnotation> = emptyList()
+        if (cls != null) {
+            for (f in cls.fields) {
+                if (f.name == fieldName) {
+                    res = convertAnnotations(f.annotations)
+                    break
+                }
+            }
+        }
+        fieldAnnotationsCache[key] = res
+        return res
+    }
+
+    private fun extractDalvikSignature(annotations: Set<com.android.tools.smali.dexlib2.iface.Annotation>): String? {
+        for (ann in annotations) {
+            if (ann.type == "Ldalvik/annotation/Signature;") {
+                for (el in ann.elements) {
+                    if (el.name == "value") {
+                        val arr = (el.value as? ArrayEncodedValue)?.value ?: continue
+                        val sb = StringBuilder(arr.size * 8)
+                        for (item in arr) {
+                            val s = (item as? StringEncodedValue)?.value ?: continue
+                            sb.append(s)
+                        }
+                        if (sb.isNotEmpty()) return sb.toString()
+                    }
+                }
+            }
+        }
+        return null
+    }
+
     private fun setMethodSigId(methodId: Int, sigId: Int) {
         if (methodId >= methodSigIds.size) {
             var newSize = methodSigIds.size * 2
@@ -269,6 +412,7 @@ class DexBytecodeSource private constructor(
         } else -1
         val id = classes.size
         classToId[descriptor] = id
+        backedClasses.add(null)
         classes.add(
             IrClassMeta(
                 classId = id,
@@ -337,6 +481,58 @@ class DexBytecodeSource private constructor(
             setMethodSigId(newId, sigId)
             newId
         }
+        return id
+    }
+
+    fun internMethodDescriptor(
+        ownerDesc: String,
+        name: String,
+        paramDescsList: List<String>,
+        retDesc: String
+    ): Int {
+        val cid = internClassStub(ownerDesc, false)
+        val mName = strings[internString(name)]
+        val sigId = internSignature(mName, paramDescsList, retDesc)
+        val packed = packKey(cid, sigId)
+        methodKeyToId[packed]?.let { return it }
+
+        val id = methods.size
+        val paramIds: IntArray
+        val paramDescs: Array<String>
+        if (paramDescsList.isEmpty()) {
+            paramIds = EMPTY_INTS
+            paramDescs = EMPTY_STRINGS
+        } else {
+            paramIds = IntArray(paramDescsList.size)
+            paramDescs = Array(paramDescsList.size) { i ->
+                val pid = internClassStub(paramDescsList[i], false)
+                paramIds[i] = pid
+                classes[pid].descriptor
+            }
+        }
+        val retId = internClassStub(retDesc, false)
+        methods.add(
+            IrMethodMeta(
+                methodId = id,
+                definingClassId = cid,
+                name = mName,
+                paramTypeIds = paramIds,
+                paramDescriptors = paramDescs,
+                returnTypeId = retId,
+                returnDescriptor = classes[retId].descriptor,
+                signature = sigs[sigId],
+                isStatic = false,
+                isPublic = true,
+                isAbstract = false,
+                hasImplementation = false,
+                annotations = emptyList(),
+                accessFlags = 0,
+                isDeclared = false
+            )
+        )
+        backedMethods.add(null)
+        methodKeyToId[packed] = id
+        setMethodSigId(id, sigId)
         return id
     }
 
@@ -494,6 +690,45 @@ class DexBytecodeSource private constructor(
     fun getClinitMethodId(classId: Int): Int = clinitByClass[classId] ?: -1
     fun getNoArgInitMethodId(classId: Int): Int = noArgInitByClass[classId] ?: -1
 
+    /**
+     * Returns the 0-arg `<init>()` of [classId] if present, otherwise the simplest non-synthetic
+     * parameterized `<init>(...)` (preferring non-default-marker constructors with fewest params,
+     * then fewest bytecode instructions). Used so classes without a 0-arg constructor still run
+     * their field initializers (e.g., `new ConcurrentHashMap()`, `by lazy { ... }`, sentinels).
+     */
+    fun getSimplestInitMethodId(classId: Int): Int {
+        noArgInitByClass[classId]?.let { return it }
+        simplestInitCache[classId]?.let { return it }
+        if (classId !in classes.indices || !classes[classId].isDefinedInDex) return -1
+        var bestMid = -1
+        var bestIsSynth = true
+        var bestParams = Int.MAX_VALUE
+        var bestInstrs = Int.MAX_VALUE
+        for (mid in classes[classId].methodIds) {
+            val m = methods[mid]
+            if (!m.isConstructor || !m.hasImplementation) continue
+            val isSynth = (m.accessFlags and 0x1000) != 0 ||
+                m.paramDescriptors.any { it == "Lkotlin/jvm/internal/DefaultConstructorMarker;" }
+            val pCount = m.paramDescriptors.size
+            val instrs = methodApproxInstructionCount(mid)
+            val better = when {
+                bestMid < 0 -> true
+                !isSynth && bestIsSynth -> true
+                isSynth && !bestIsSynth -> false
+                pCount != bestParams -> pCount < bestParams
+                else -> instrs < bestInstrs
+            }
+            if (better) {
+                bestMid = mid
+                bestIsSynth = isSynth
+                bestParams = pCount
+                bestInstrs = instrs
+            }
+        }
+        simplestInitCache[classId] = bestMid
+        return bestMid
+    }
+
     fun directSubtypeIds(classId: Int): List<Int> = directSubtypes[classId] ?: emptyList()
 
     /** Checks whether [classId] is equal to or inherits/implements [ancestorDescriptor] via PriorityQueue BFS. */
@@ -558,6 +793,13 @@ class DexBytecodeSource private constructor(
                     if (visited.add(iface)) queue.add((depth + 1) to iface)
                 }
                 if (!meta.isDefinedInDex) {
+                    if (!classes[ancestorId].isDefinedInDex &&
+                        meta.descriptor != "Ljava/lang/Object;" &&
+                        isBootClassAssignableTo(meta.descriptor, ancDesc)
+                    ) {
+                        hit = true
+                        break
+                    }
                     val bootIfaces = BOOTCLASSPATH_INTERFACES[meta.descriptor]
                     if (bootIfaces != null) {
                         for (biDesc in bootIfaces) {
@@ -866,11 +1108,12 @@ class DexBytecodeSource private constructor(
         for (ins in impl.instructions) {
             when (ins.opcode) {
                 Opcode.CONST_STRING, Opcode.CONST_STRING_JUMBO -> {
-                    if ((flags and SIGNAL_HTTP_URL) == 0) {
+                    if ((flags and (SIGNAL_HTTP_URL or SIGNAL_API_PATH)) != (SIGNAL_HTTP_URL or SIGNAL_API_PATH)) {
                         val s = ((ins as? ReferenceInstruction)?.reference as? StringReference)?.string ?: continue
-                        if (isHttpUrlLiteral(s)) {
+                        if ((flags and SIGNAL_HTTP_URL) == 0 && isHttpUrlLiteral(s)) {
                             flags = flags or SIGNAL_HTTP_URL
-                            if (flags == (SIGNAL_HTTP_URL or SIGNAL_BOOT_NET)) return flags
+                        } else if ((flags and SIGNAL_API_PATH) == 0 && isRelativeApiPathLiteral(s)) {
+                            flags = flags or SIGNAL_API_PATH
                         }
                     }
                 }
@@ -879,26 +1122,29 @@ class DexBytecodeSource private constructor(
                 Opcode.INVOKE_DIRECT, Opcode.INVOKE_DIRECT_RANGE,
                 Opcode.INVOKE_STATIC, Opcode.INVOKE_STATIC_RANGE,
                 Opcode.INVOKE_INTERFACE, Opcode.INVOKE_INTERFACE_RANGE -> {
+                    val r = (ins as? ReferenceInstruction)?.reference as? MethodReference ?: continue
                     if ((flags and SIGNAL_BOOT_NET) == 0) {
-                        val r = (ins as? ReferenceInstruction)?.reference as? MethodReference ?: continue
-                        val hit = when (r.definingClass) {
+                        val netHit = when (r.definingClass) {
                             "Ljava/net/URL;",
-                            "Ljava/net/URI;",
                             "Ljava/net/URLConnection;",
                             "Ljava/net/HttpURLConnection;",
                             "Ljavax/net/ssl/HttpsURLConnection;",
                             "Ljava/net/Socket;",
-                            "Ljavax/net/ssl/SSLSocket;",
-                            "Landroid/util/JsonWriter;",
-                            "Landroid/net/Uri\$Builder;" -> true
+                            "Ljavax/net/ssl/SSLSocket;" -> true
                             "Ljava/lang/reflect/Proxy;" -> r.name == "newProxyInstance"
-                            "Landroid/net/Uri;" -> r.name == "parse"
                             else -> r.definingClass.startsWith("Lorg/apache/http/") && !isDefinedInDex(classIdOf(r.definingClass))
                         }
-                        if (hit) {
-                            flags = flags or SIGNAL_BOOT_NET
-                            if (flags == (SIGNAL_HTTP_URL or SIGNAL_BOOT_NET)) return flags
+                        if (netHit) flags = flags or SIGNAL_BOOT_NET
+                    }
+                    if ((flags and SIGNAL_URI_OR_JSON) == 0) {
+                        val uriHit = when (r.definingClass) {
+                            "Ljava/net/URI;",
+                            "Landroid/util/JsonWriter;",
+                            "Landroid/net/Uri\$Builder;" -> true
+                            "Landroid/net/Uri;" -> r.name == "parse"
+                            else -> false
                         }
+                        if (uriHit) flags = flags or SIGNAL_URI_OR_JSON
                     }
                 }
                 else -> Unit
@@ -907,7 +1153,8 @@ class DexBytecodeSource private constructor(
         return flags
     }
 
-    fun hasBootNetworkOrUrlSignal(methodId: Int): Boolean = bootNetworkSignalFlags(methodId) != 0
+    fun hasBootNetworkOrUrlSignal(methodId: Int): Boolean =
+        (bootNetworkSignalFlags(methodId) and (SIGNAL_HTTP_URL or SIGNAL_BOOT_NET or SIGNAL_API_PATH)) != 0
 
     /** Cached bounded instruction count (capped at 129) for fair-BFS polymorphic target priority tie-breaking. */
     fun methodApproxInstructionCount(methodId: Int): Int {
@@ -921,6 +1168,213 @@ class DexBytecodeSource private constructor(
         }
         methodApproxSizeCache[methodId] = count
         return count
+    }
+
+    /**
+     * Pure bytecode check: returns `true` iff [methodId] has an implementation with at least one
+     * `throw` instruction and zero `return*` instructions (e.g., `CompletedContinuation.getContext()`
+     * or `UnsupportedOperationException` stubs). Used to deprioritize always-throwing targets during
+     * polymorphic dispatch without dropping them.
+     */
+    fun methodAlwaysThrows(methodId: Int): Boolean {
+        methodAlwaysThrowsCache[methodId]?.let { return it }
+        val impl = backedMethods.getOrNull(methodId)?.implementation ?: return false
+        var sawThrow = false
+        for (ins in impl.instructions) {
+            when (ins.opcode) {
+                Opcode.RETURN_VOID, Opcode.RETURN, Opcode.RETURN_WIDE, Opcode.RETURN_OBJECT -> {
+                    methodAlwaysThrowsCache[methodId] = false
+                    return false
+                }
+                Opcode.THROW -> sawThrow = true
+                else -> Unit
+            }
+        }
+        methodAlwaysThrowsCache[methodId] = sawThrow
+        return sawThrow
+    }
+
+    private fun isInvokeOpcode(op: Opcode): Boolean = when (op) {
+        Opcode.INVOKE_VIRTUAL, Opcode.INVOKE_VIRTUAL_RANGE,
+        Opcode.INVOKE_SUPER, Opcode.INVOKE_SUPER_RANGE,
+        Opcode.INVOKE_DIRECT, Opcode.INVOKE_DIRECT_RANGE,
+        Opcode.INVOKE_STATIC, Opcode.INVOKE_STATIC_RANGE,
+        Opcode.INVOKE_INTERFACE, Opcode.INVOKE_INTERFACE_RANGE -> true
+        else -> false
+    }
+
+    private fun binarySearchDexSection(section: List<String>, target: String): Boolean {
+        if (section.isEmpty()) return false
+        for (i in target.indices) {
+            if (target[i].code >= 0x80) return true
+        }
+        var lo = 0
+        var hi = section.size - 1
+        while (lo <= hi) {
+            val mid = (lo + hi) ushr 1
+            val cmp = section[mid].compareTo(target)
+            when {
+                cmp == 0 -> return true
+                cmp < 0 -> lo = mid + 1
+                else -> hi = mid - 1
+            }
+        }
+        return false
+    }
+
+    private fun collectOwnerHierarchyDescs(classId: Int): Set<String> {
+        val out = LinkedHashSet<String>(8)
+        out.add(classes[classId].descriptor)
+        for (anc in ancestorIds(classId)) {
+            val d = classes[anc].descriptor
+            if (d != "Ljava/lang/Object;") out.add(d)
+        }
+        val work = ArrayList<Int>(4)
+        work.add(classId)
+        val seen = HashSet<Int>(8)
+        seen.add(classId)
+        while (work.isNotEmpty()) {
+            val cur = work.removeAt(work.size - 1)
+            for (sub in directSubtypeIds(cur)) {
+                if (seen.add(sub)) {
+                    out.add(classes[sub].descriptor)
+                    work.add(sub)
+                }
+            }
+        }
+        return out
+    }
+
+    /**
+     * Pure DEX callsite discovery for a generic dynamic-proxy factory [factoryMethodId] (a method
+     * that invoked `java.lang.reflect.Proxy.newProxyInstance` with a symbolic `Class<?>` parameter):
+     * scans DEX bytecode lazily for all DEX-defined interfaces whose `const-class` is referenced in
+     * a direct caller (or 1-hop delegating caller) of [factoryMethodId].
+     */
+    fun findProxyFactoryInterfaces(factoryMethodId: Int): IntArray {
+        proxyFactoryIfacesCache[factoryMethodId]?.let { return it }
+        if (factoryMethodId !in methods.indices) return EMPTY_INTS
+        val fm = methods[factoryMethodId]
+        val ownerDesc = classes[fm.definingClassId].descriptor
+        val mName = fm.name
+        val pCount = fm.paramDescriptors.size
+
+        val targetOwners = collectOwnerHierarchyDescs(fm.definingClassId)
+        val dexRelevant = java.util.IdentityHashMap<DexBackedDexFile, Boolean>(dexFiles.size * 2)
+        for (df in dexFiles) {
+            val ok = binarySearchDexSection(df.stringSection, mName) &&
+                targetOwners.any { binarySearchDexSection(df.typeSection, it) }
+            dexRelevant[df] = ok
+        }
+
+        val directIfaces = LinkedHashSet<Int>()
+        val directCallers = LinkedHashSet<Int>()
+        val wrapperMethods = ArrayList<IrMethodMeta>()
+        for (mid in methods.indices) {
+            val bm = backedMethods.getOrNull(mid) ?: continue
+            if (dexRelevant[bm.dexFile] == false) continue
+            val impl = bm.implementation ?: continue
+            var callsFactory = false
+            for (ins in impl.instructions) {
+                if (!isInvokeOpcode(ins.opcode)) continue
+                val r = (ins as? ReferenceInstruction)?.reference as? MethodReference ?: continue
+                if (r.name == mName && r.parameterTypes.size == pCount &&
+                    (r.definingClass == ownerDesc || r.definingClass in targetOwners)
+                ) {
+                    callsFactory = true
+                    break
+                }
+            }
+            if (!callsFactory) continue
+            directCallers.add(mid)
+            var foundConstIface = false
+            for (ins in impl.instructions) {
+                if (ins.opcode == Opcode.CONST_CLASS) {
+                    val t = ((ins as? ReferenceInstruction)?.reference as? TypeReference)?.type ?: continue
+                    val cid = classIdOf(t)
+                    if (cid >= 0 && classes[cid].isDefinedInDex && (classes[cid].accessFlags and 0x0200) != 0) {
+                        directIfaces.add(cid)
+                        foundConstIface = true
+                    }
+                }
+            }
+            val callerMeta = methods[mid]
+            if (!foundConstIface && callerMeta.paramDescriptors.any { it == "Ljava/lang/Class;" }) {
+                wrapperMethods.add(callerMeta)
+            }
+        }
+        // 1-hop delegating wrappers that forward a Class<?> parameter into factoryMethodId
+        if (wrapperMethods.isNotEmpty()) {
+            val wrapperTargets = HashMap<String, MutableList<Pair<String, Int>>>()
+            val wrapperNames = HashSet<String>(wrapperMethods.size * 2)
+            val wrapperOwners = HashSet<String>(wrapperMethods.size * 2)
+            for (wm in wrapperMethods) {
+                val wd = classes[wm.definingClassId].descriptor
+                wrapperNames.add(wm.name)
+                wrapperOwners.add(wd)
+                wrapperTargets.getOrPut(wm.name) { ArrayList() }.add(wd to wm.paramDescriptors.size)
+            }
+            val wrapperDexRelevant = java.util.IdentityHashMap<DexBackedDexFile, Boolean>(dexFiles.size * 2)
+            for (df in dexFiles) {
+                val ok = wrapperNames.any { binarySearchDexSection(df.stringSection, it) } &&
+                    wrapperOwners.any { binarySearchDexSection(df.typeSection, it) }
+                wrapperDexRelevant[df] = ok
+            }
+            for (mid in methods.indices) {
+                val bm = backedMethods.getOrNull(mid) ?: continue
+                if (wrapperDexRelevant[bm.dexFile] == false) continue
+                val impl = bm.implementation ?: continue
+                var callsWrapper = false
+                for (ins in impl.instructions) {
+                    if (!isInvokeOpcode(ins.opcode)) continue
+                    val r = (ins as? ReferenceInstruction)?.reference as? MethodReference ?: continue
+                    val cands = wrapperTargets[r.name] ?: continue
+                    if (cands.any { (wd, wp) -> wp == r.parameterTypes.size && r.definingClass == wd }) {
+                        callsWrapper = true
+                        break
+                    }
+                }
+                if (!callsWrapper) continue
+                directCallers.add(mid)
+                for (ins in impl.instructions) {
+                    if (ins.opcode == Opcode.CONST_CLASS) {
+                        val t = ((ins as? ReferenceInstruction)?.reference as? TypeReference)?.type ?: continue
+                        val cid = classIdOf(t)
+                        if (cid >= 0 && classes[cid].isDefinedInDex && (classes[cid].accessFlags and 0x0200) != 0) {
+                            directIfaces.add(cid)
+                        }
+                    }
+                }
+            }
+        }
+        val out = if (directIfaces.isEmpty()) EMPTY_INTS else directIfaces.toIntArray()
+        proxyFactoryIfacesCache[factoryMethodId] = out
+        proxyFactoryCallersCache[factoryMethodId] = if (directCallers.isEmpty()) EMPTY_INTS else directCallers.toIntArray()
+        return out
+    }
+
+    /** Returns direct (and 1-hop wrapper) DEX callers of a proxy factory method discovered by [findProxyFactoryInterfaces]. */
+    fun findProxyFactoryCallers(factoryMethodId: Int): IntArray {
+        proxyFactoryCallersCache[factoryMethodId]?.let { return it }
+        findProxyFactoryInterfaces(factoryMethodId)
+        return proxyFactoryCallersCache[factoryMethodId] ?: EMPTY_INTS
+    }
+
+    /** Pure bytecode scan: returns all concrete DEX methods whose return type is [classId]. */
+    fun findMethodsReturningClass(classId: Int): IntArray {
+        methodsReturningClassCache[classId]?.let { return it }
+        if (classId !in classes.indices || !classes[classId].isDefinedInDex) return EMPTY_INTS
+        val targetDesc = classes[classId].descriptor
+        val out = ArrayList<Int>()
+        for (mid in methods.indices) {
+            val m = methods[mid]
+            if (m.hasImplementation && !m.isConstructor && !m.isClinit && m.returnDescriptor == targetDesc) {
+                out.add(mid)
+            }
+        }
+        val res = if (out.isEmpty()) EMPTY_INTS else out.toIntArray()
+        methodsReturningClassCache[classId] = res
+        return res
     }
 
     /** Metadata-only affinity check: true if [classId] declares a field/method signature or shares package/outer-class with [targetClassId]. */
@@ -1264,6 +1718,26 @@ class DexBytecodeSource private constructor(
                 )
             }
 
+            Opcode.INVOKE_POLYMORPHIC, Opcode.INVOKE_POLYMORPHIC_RANGE -> {
+                val dual = ins as DualReferenceInstruction
+                val mRef = dual.reference as MethodReference
+                val proto = dual.reference2 as MethodProtoReference
+                val protoStr = buildString {
+                    append('(')
+                    for (p in proto.parameterTypes) append(p)
+                    append(')')
+                    append(proto.returnType)
+                }
+                IrInstr(
+                    IrOp.INVOKE,
+                    refId = internMethodRef(mRef),
+                    targetIdx = internString(protoStr),
+                    invokeKind = InvokeKind.POLYMORPHIC,
+                    args = extractArgs(ins),
+                    canThrow = true
+                )
+            }
+
             Opcode.NEG_INT, Opcode.NOT_INT, Opcode.NEG_LONG, Opcode.NOT_LONG,
             Opcode.NEG_FLOAT, Opcode.NEG_DOUBLE,
             Opcode.INT_TO_LONG, Opcode.INT_TO_FLOAT, Opcode.INT_TO_DOUBLE,
@@ -1438,6 +1912,7 @@ class DexBytecodeSource private constructor(
         if (raw.isEmpty()) return emptyList()
         var out: ArrayList<IrAnnotation>? = null
         for (anno in raw) {
+            if (anno.visibility != AnnotationVisibility.RUNTIME) continue
             val type = anno.type
             if (isCompilerMetadataAnnotation(type)) continue
             val map = LinkedHashMap<String, Any?>(anno.elements.size)
@@ -1455,7 +1930,6 @@ class DexBytecodeSource private constructor(
             type == "Lkotlin/Metadata;" ||
             type == "Lkotlin/coroutines/jvm/internal/DebugMetadata;" ||
             type == "Lkotlin/jvm/internal/SourceDebugExtension;" ||
-            type == "Ljava/lang/Deprecated;" ||
             type == "Ljava/lang/Override;" ||
             type == "Ljava/lang/SuppressWarnings;"
 
@@ -1467,9 +1941,20 @@ class DexBytecodeSource private constructor(
         is ByteEncodedValue -> v.value.toLong()
         is CharEncodedValue -> v.value.code.toLong()
         is BooleanEncodedValue -> v.value
-        is FloatEncodedValue -> v.value.toDouble()
+        is FloatEncodedValue -> v.value
         is DoubleEncodedValue -> v.value
-        is TypeEncodedValue -> v.value
+        is TypeEncodedValue -> IrTypeRef(strings[internString(v.value)])
+        is EnumEncodedValue -> IrEnumRef(
+            strings[internString(v.value.definingClass)],
+            strings[internString(v.value.name)]
+        )
+        is AnnotationEncodedValue -> {
+            val map = LinkedHashMap<String, Any?>(v.elements.size)
+            for (el in v.elements) {
+                map[el.name] = decodeAnnotationValue(el.value)
+            }
+            IrAnnotation(strings[internString(v.type)], map)
+        }
         is ArrayEncodedValue -> v.value.mapNotNull { decodeAnnotationValue(it) }
         else -> null
     }
@@ -1781,7 +2266,20 @@ class DexBytecodeSource private constructor(
             "Ljava/util/HashMap;" to "Ljava/util/AbstractMap;",
             "Ljava/util/LinkedHashMap;" to "Ljava/util/HashMap;",
             "Ljava/util/TreeMap;" to "Ljava/util/AbstractMap;",
-            "Ljava/util/concurrent/ConcurrentHashMap;" to "Ljava/util/AbstractMap;"
+            "Ljava/util/concurrent/ConcurrentHashMap;" to "Ljava/util/AbstractMap;",
+            "Ljava/util/AbstractQueue;" to "Ljava/util/AbstractCollection;",
+            "Ljava/util/PriorityQueue;" to "Ljava/util/AbstractQueue;",
+            "Ljava/util/concurrent/PriorityBlockingQueue;" to "Ljava/util/AbstractQueue;",
+            "Ljava/util/concurrent/ArrayBlockingQueue;" to "Ljava/util/AbstractQueue;",
+            "Ljava/util/concurrent/LinkedBlockingQueue;" to "Ljava/util/AbstractQueue;",
+            "Ljava/lang/VirtualMachineError;" to "Ljava/lang/Error;",
+            "Ljava/lang/OutOfMemoryError;" to "Ljava/lang/VirtualMachineError;",
+            "Ljava/lang/StackOverflowError;" to "Ljava/lang/VirtualMachineError;",
+            "Ljava/lang/reflect/ParameterizedType;" to "Ljava/lang/reflect/Type;",
+            "Ljava/lang/reflect/GenericArrayType;" to "Ljava/lang/reflect/Type;",
+            "Ljava/lang/reflect/TypeVariable;" to "Ljava/lang/reflect/Type;",
+            "Ljava/lang/reflect/WildcardType;" to "Ljava/lang/reflect/Type;",
+            "Ljava/lang/Class;" to "Ljava/lang/reflect/Type;"
         )
 
         private val OBJECT_PUBLIC_METHOD_SIGS: Set<String> = setOf(
@@ -1868,6 +2366,21 @@ class DexBytecodeSource private constructor(
 
         const val SIGNAL_HTTP_URL = 1
         const val SIGNAL_BOOT_NET = 2
+        const val SIGNAL_URI_OR_JSON = 4
+        const val SIGNAL_API_PATH = 8
+
+        private val LOCAL_FS_OR_ASSET_PREFIXES = arrayOf(
+            "/proc/", "/sys/", "/dev/", "/system/", "/data/", "/etc/", "/storage/", "/sdcard/",
+            "/mnt/", "/vendor/", "/product/", "/apex/", "/tmp/", "/var/", "/usr/", "/bin/", "/lib/",
+            "/cache/", "/files/", "/databases/", "/shared_prefs/", "/META-INF/", "/res/", "/assets/",
+            "/android_asset/", "/android_res/", "/oem/", "/odm/"
+        )
+
+        private val NON_API_FILE_SUFFIXES = arrayOf(
+            ".dex", ".jar", ".so", ".apk", ".xml", ".png", ".jpg", ".jpeg", ".webp", ".svg",
+            ".ttf", ".otf", ".woff", ".woff2", ".class", ".properties", ".db", ".sqlite",
+            ".log", ".tmp", ".bak", ".pem", ".crt", ".cer", ".key", ".jks", ".bks", ".glsl"
+        )
 
         val BOOT_NETWORK_TYPE_DESCS: Set<String> = setOf(
             "Ljava/net/URL;",
@@ -1892,6 +2405,99 @@ class DexBytecodeSource private constructor(
             val authority = afterScheme.substringBefore('/').substringBefore('?').substringBefore('#')
             val host = authority.substringAfterLast('@').substringBefore(':')
             return host.isNotEmpty() && ('.' in host || host == "localhost") && host.none { it.isWhitespace() }
+        }
+
+        /**
+         * Pure RFC 3986 relative API-path literal heuristic used exclusively for scheduler priority
+         * (never emits endpoints directly; all endpoints are discovered by bytecode execution).
+         */
+        fun isRelativeApiPathLiteral(s: String): Boolean {
+            val n = s.length
+            if (n < 5 || n > 120 || s[0] != '/' || s[1] == '/') return false
+            for (p in LOCAL_FS_OR_ASSET_PREFIXES) {
+                if (s.startsWith(p)) return false
+            }
+            var qIdx = -1
+            var openBrace = -1
+            var hasTemplateParam = false
+            var hasQueryEq = false
+            var segCount = 0
+            var segStart = -1
+            var firstSegStart = -1
+            for (i in 0 until n) {
+                val c = s[i]
+                val ok = (c in 'a'..'z') || (c in 'A'..'Z') || (c in '0'..'9') ||
+                    c == '/' || c == '_' || c == '-' || c == '.' || c == '~' ||
+                    c == '{' || c == '}' || c == '?' || c == '=' || c == '&' ||
+                    c == ':' || c == '%' || c == '+'
+                if (!ok) return false
+                if (qIdx < 0) {
+                    if (c == '?') {
+                        qIdx = i
+                    } else if (c == '/') {
+                        segStart = -1
+                    } else {
+                        if (segStart < 0) {
+                            if (c == '.') return false
+                            segStart = i
+                            if (firstSegStart < 0) firstSegStart = i
+                            segCount++
+                        }
+                        if (c == '{' && openBrace < 0) {
+                            openBrace = i
+                        } else if (c == '}' && openBrace >= 0) {
+                            hasTemplateParam = true
+                        }
+                    }
+                } else if (c == '=') {
+                    hasQueryEq = true
+                }
+            }
+            if (segCount == 0 || firstSegStart < 0) return false
+            val f0 = s[firstSegStart]
+            if (f0 !in 'a'..'z' && f0 !in 'A'..'Z') return false
+            val pathEnd = if (qIdx >= 0) qIdx else n
+            for (suf in NON_API_FILE_SUFFIXES) {
+                val sl = suf.length
+                if (pathEnd >= sl && s.regionMatches(pathEnd - sl, suf, 0, sl, ignoreCase = true)) {
+                    return false
+                }
+            }
+            return hasTemplateParam || hasQueryEq || segCount >= 2
+        }
+
+        private val bootClassNotFoundSentinel = Any()
+        private val bootClassCache = java.util.concurrent.ConcurrentHashMap<String, Any>()
+
+        private fun loadBootClass(desc: String): Class<*>? {
+            if (!desc.startsWith("L") || !desc.endsWith(";")) return null
+            val cached = bootClassCache[desc]
+            if (cached != null) return if (cached === bootClassNotFoundSentinel) null else cached as Class<*>
+            val javaName = desc.substring(1, desc.length - 1).replace('/', '.')
+            val cls: Class<*>? = try {
+                Class.forName(javaName, false, DexBytecodeSource::class.java.classLoader)
+            } catch (_: ClassNotFoundException) {
+                null
+            } catch (_: LinkageError) {
+                null
+            }
+            bootClassCache[desc] = cls ?: bootClassNotFoundSentinel
+            return cls
+        }
+
+        /**
+         * Exact subtyping check between two non-DEX bootclasspath descriptors using the active
+         * JVM/Android runtime class hierarchy (covers all JDK/Android classes like
+         * `X509ExtendedKeyManager -> X509KeyManager -> KeyManager`, `SSLSocketFactory -> SocketFactory`,
+         * `java.util.logging.*`, `java.nio.*`, `java.security.*`, etc.).
+         */
+        fun isBootClassAssignableTo(subDesc: String, ancDesc: String): Boolean {
+            if (subDesc == ancDesc) return true
+            if (subDesc == "Ljava/lang/Object;") return false
+            if (ancDesc == "Ljava/lang/Object;") return subDesc.startsWith("L") || subDesc.startsWith("[")
+            val subCls = loadBootClass(subDesc) ?: return false
+            val ancCls = loadBootClass(ancDesc) ?: return false
+            return ancCls.isAssignableFrom(subCls)
         }
     }
 }
