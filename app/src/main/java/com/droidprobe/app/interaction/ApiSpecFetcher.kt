@@ -9,6 +9,10 @@ import com.droidprobe.app.data.model.DiscoveryResource
 import com.droidprobe.app.data.model.ExecutionResult
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.OutputStreamWriter
@@ -35,6 +39,7 @@ class ApiSpecFetcher {
 
     companion object {
         private const val TAG = "ApiSpecFetcher"
+        private val PRETTY_JSON = Json { prettyPrint = true }
 
         /** Well-known spec document paths to probe, in priority order. */
         private val SPEC_PATHS = listOf(
@@ -420,13 +425,17 @@ class ApiSpecFetcher {
             when (param?.location) {
                 "path" -> path = path.replace("{+$name}", value).replace("{$name}", value)
                 "header" -> headerParams[name] = value
+                "body" -> Unit
                 else -> queryParams[name] = value
             }
         }
 
         val isGoogleApi = rootUrl.contains("googleapis.com") || rootUrl.contains("clients6.google.com")
         val declaresKeyQueryParam = method.parameters["key"]?.location == "query" ||
-            ("key" in method.parameters && method.parameters["key"]?.location != "header" && method.parameters["key"]?.location != "path")
+            ("key" in method.parameters &&
+                method.parameters["key"]?.location != "header" &&
+                method.parameters["key"]?.location != "path" &&
+                method.parameters["key"]?.location != "body")
 
         // Only attach ?key= when targeting Google APIs (Maps/Places/Cloud accept it)
         // or when the endpoint schema explicitly declares a `key` query parameter.
@@ -473,6 +482,56 @@ class ApiSpecFetcher {
         return RequestSpec(url = fullPath + queryString, headers = headers)
     }
 
+    fun buildRequestBodyFromParams(method: DiscoveryMethod, params: Map<String, String>): String {
+        val bodyEntries = method.parameters.values
+            .filter { it.location == "body" }
+            .map { it.name to (params[it.name] ?: "") }
+        if (bodyEntries.isEmpty()) return ""
+        val isForm = method.bodyContentType?.contains("x-www-form-urlencoded", ignoreCase = true) == true
+        if (isForm) {
+            return bodyEntries.joinToString("&") { (k, v) ->
+                "${java.net.URLEncoder.encode(k, "UTF-8")}=${java.net.URLEncoder.encode(v, "UTF-8")}"
+            }
+        }
+        val paramTypes = method.parameters.mapValues { it.value.type }
+        val root = linkedMapOf<String, Any>()
+        for ((key, value) in bodyEntries) {
+            val segments = key.split('.').filter { it.isNotEmpty() }
+            if (segments.isEmpty()) continue
+            var cur: MutableMap<String, Any> = root
+            for (i in 0 until segments.lastIndex) {
+                val seg = segments[i]
+                @Suppress("UNCHECKED_CAST")
+                val existing = cur[seg] as? MutableMap<String, Any>
+                if (existing != null) {
+                    cur = existing
+                } else {
+                    val child = linkedMapOf<String, Any>()
+                    cur[seg] = child
+                    cur = child
+                }
+            }
+            cur[segments.last()] = key to value
+        }
+        fun toJsonPrimitive(fullKey: String, raw: String): JsonPrimitive = when (paramTypes[fullKey]) {
+            "boolean" -> raw.trim().lowercase().toBooleanStrictOrNull()?.let { JsonPrimitive(it) } ?: JsonPrimitive(raw)
+            "integer" -> raw.trim().toLongOrNull()?.let { JsonPrimitive(it) } ?: JsonPrimitive(raw)
+            "number" -> raw.trim().toDoubleOrNull()?.takeIf { it.isFinite() }?.let { JsonPrimitive(it) } ?: JsonPrimitive(raw)
+            else -> JsonPrimitive(raw)
+        }
+        fun toJsonElement(map: Map<String, Any>): JsonObject = JsonObject(
+            map.mapValues { (_, v) ->
+                @Suppress("UNCHECKED_CAST")
+                when (v) {
+                    is Map<*, *> -> toJsonElement(v as Map<String, Any>)
+                    is Pair<*, *> -> toJsonPrimitive(v.first as String, v.second as String)
+                    else -> JsonPrimitive(v.toString())
+                }
+            }
+        )
+        return PRETTY_JSON.encodeToString(JsonElement.serializer(), toJsonElement(root))
+    }
+
     suspend fun executeMethod(
         rootUrl: String,
         servicePath: String,
@@ -501,10 +560,11 @@ class ApiSpecFetcher {
                     setRequestProperty(headerName, headerValue)
                 }
 
-                if (requestBody != null && method.httpMethod in listOf("POST", "PUT", "PATCH")) {
+                val canSendBody = method.hasBody || method.httpMethod in listOf("POST", "PUT", "PATCH")
+                if (requestBody != null && canSendBody) {
                     doOutput = true
-                    if ("Content-Type" !in spec.headers) {
-                        setRequestProperty("Content-Type", "application/json")
+                    if (spec.headers.keys.none { it.equals("Content-Type", ignoreCase = true) }) {
+                        setRequestProperty("Content-Type", method.bodyContentType ?: "application/json")
                     }
                 }
             }
@@ -822,10 +882,11 @@ class ApiSpecFetcher {
     fun synthesizeFromEndpoints(baseUrl: String, endpoints: List<ApiEndpoint>): DiscoveryDocument? {
         if (endpoints.isEmpty()) return null
 
-        // Filter out useless literal endpoints with no real path, params, method, or @Url flag
+        // Filter out useless literal endpoints with no real path, params, method, body, or @Url flag
         val useful = endpoints.filter { ep ->
             val hasPath = ep.path.trimStart('/').isNotEmpty()
-            val hasParams = ep.queryParams.isNotEmpty() || ep.pathParams.isNotEmpty()
+            val hasParams = ep.queryParams.isNotEmpty() || ep.pathParams.isNotEmpty() ||
+                ep.headerParams.isNotEmpty() || ep.bodyParams.isNotEmpty() || ep.hasBody
             val hasMethod = ep.httpMethod != null
             hasPath || hasParams || hasMethod || ep.isDynamicUrl
         }
@@ -853,16 +914,15 @@ class ApiSpecFetcher {
             }
             val methods = grouped.getOrPut(tag) { mutableMapOf() }
 
-            val httpMethod = ep.httpMethod ?: "GET"
+            val httpMethod = ep.httpMethod ?: if (ep.hasBody || ep.bodyParams.isNotEmpty()) "POST" else "GET"
             val methodId = if (ep.isDynamicUrl) {
                 "$httpMethod @Url ${ep.methodName ?: "url"}"
             } else {
                 "$httpMethod ${ep.path}"
             }
-            if (methodId in methods) continue
 
-            // Build parameters from Retrofit annotations + path placeholders
-            val params = mutableMapOf<String, DiscoveryParameter>()
+            // Build parameters from extracted path placeholders, query, header, and body fields
+            val params = linkedMapOf<String, DiscoveryParameter>()
             val pathParamPattern = Regex("\\{\\+?([^}]+)\\}")
             for (match in pathParamPattern.findAll(ep.path)) {
                 val name = match.groupValues[1]
@@ -899,6 +959,41 @@ class ApiSpecFetcher {
                     enumValues = examples
                 )
             }
+            for (name in ep.bodyParams) {
+                val examples = ep.bodyParamExamples[name] ?: emptyList()
+                val defaultVal = examples.firstOrNull()
+                val paramType = ep.bodyParamTypes[name] ?: "string"
+                params[name] = DiscoveryParameter(
+                    name = name, type = paramType, location = "body",
+                    required = false, description = "", default = defaultVal,
+                    enumValues = examples
+                )
+            }
+
+            val existingMethod = methods[methodId]
+            if (existingMethod != null) {
+                val mergedParams = LinkedHashMap(existingMethod.parameters)
+                for ((pName, newParam) in params) {
+                    val cur = mergedParams[pName]
+                    if (cur != null) {
+                        mergedParams[pName] = cur.copy(
+                            type = if (cur.type == "string" && newParam.type != "string") newParam.type else cur.type,
+                            default = cur.default ?: newParam.default,
+                            enumValues = (cur.enumValues + newParam.enumValues).distinct()
+                        )
+                    } else {
+                        mergedParams[pName] = newParam
+                    }
+                }
+                methods[methodId] = existingMethod.copy(
+                    parameters = mergedParams,
+                    parameterOrder = mergedParams.filter { it.value.location == "path" }.keys.toList(),
+                    hasBody = existingMethod.hasBody || ep.hasBody || ep.bodyParams.isNotEmpty(),
+                    bodyContentType = existingMethod.bodyContentType ?: ep.bodyContentType,
+                    bodyExamples = (existingMethod.bodyExamples + ep.bodyExamples).distinct()
+                )
+                continue
+            }
 
             val sourceClass = ep.sourceClass
                 .removePrefix("L").removeSuffix(";").replace('/', '.')
@@ -917,7 +1012,9 @@ class ApiSpecFetcher {
                 parameterOrder = params.filter { it.value.location == "path" }.keys.toList(),
                 scopes = emptyList(),
                 source = "dex",
-                hasBody = ep.hasBody
+                hasBody = ep.hasBody || ep.bodyParams.isNotEmpty(),
+                bodyContentType = ep.bodyContentType,
+                bodyExamples = ep.bodyExamples
             )
         }
 
@@ -975,7 +1072,13 @@ class ApiSpecFetcher {
                                     mergedParams[pName] = vParam
                                 }
                             }
-                            m.copy(source = "both", parameters = mergedParams)
+                            m.copy(
+                                source = "both",
+                                parameters = mergedParams,
+                                hasBody = m.hasBody || vm.hasBody,
+                                bodyContentType = m.bodyContentType ?: vm.bodyContentType,
+                                bodyExamples = (m.bodyExamples + vm.bodyExamples).distinct()
+                            )
                         } else if (m.source.isEmpty()) {
                             m.copy(source = "spec")
                         } else {

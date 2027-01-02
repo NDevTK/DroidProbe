@@ -783,11 +783,12 @@ private fun EndpointRow(endpoint: com.droidprobe.app.data.model.ApiEndpoint) {
                 }
             }
         }
-        // Show extracted params (query, path, header)
+        // Show extracted params (query, path, header, body)
         val paramParts = mutableListOf<String>()
         if (endpoint.queryParams.isNotEmpty()) paramParts.add("query: ${endpoint.queryParams.joinToString()}")
         if (endpoint.pathParams.isNotEmpty()) paramParts.add("path: ${endpoint.pathParams.joinToString()}")
         if (endpoint.headerParams.isNotEmpty()) paramParts.add("headers: ${endpoint.headerParams.joinToString()}")
+        if (endpoint.bodyParams.isNotEmpty()) paramParts.add("body: ${endpoint.bodyParams.joinToString()}")
         if (paramParts.isNotEmpty()) {
             Text(
                 text = paramParts.joinToString(" | "),

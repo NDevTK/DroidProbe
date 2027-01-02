@@ -45,6 +45,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ExposedDropdownMenuAnchorType
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SuggestionChip
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
@@ -654,10 +655,17 @@ private fun MethodDetail(
                 }
             }
 
-            // Parameters
+            // Parameters (path -> query -> header -> body)
             val sortedParams = method.parameters.values.sortedWith(
-                compareByDescending<com.droidprobe.app.data.model.DiscoveryParameter> { it.required }
-                    .thenBy { if (it.location == "path") 0 else 1 }
+                compareBy<com.droidprobe.app.data.model.DiscoveryParameter> {
+                    when (it.location) {
+                        "path" -> 0
+                        "query" -> 1
+                        "header" -> 2
+                        "body" -> 3
+                        else -> 4
+                    }
+                }.thenByDescending { it.required }
                     .thenBy { it.name }
             )
 
@@ -685,12 +693,40 @@ private fun MethodDetail(
                 )
             }
 
-            // Request body for POST/PUT/PATCH
-            if (method.httpMethod in listOf("POST", "PUT", "PATCH")) {
+            // Request body for POST/PUT/PATCH or any method with learned body
+            if (method.hasBody || method.httpMethod in listOf("POST", "PUT", "PATCH")) {
+                if (method.bodyExamples.isNotEmpty()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState())
+                            .padding(vertical = 2.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Body examples:",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        method.bodyExamples.forEachIndexed { idx, example ->
+                            SuggestionChip(
+                                onClick = { onBodyChange(example) },
+                                label = {
+                                    Text(
+                                        text = if (method.bodyExamples.size == 1) "Load example" else "Example ${idx + 1}",
+                                        style = MaterialTheme.typography.labelSmall
+                                    )
+                                }
+                            )
+                        }
+                    }
+                }
+                val bodyTypeLabel = method.bodyContentType ?: "application/json"
                 OutlinedTextField(
                     value = requestBody,
                     onValueChange = onBodyChange,
-                    label = { Text("Request Body (JSON)") },
+                    label = { Text("Request Body ($bodyTypeLabel)") },
                     modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
                     minLines = 3,
                     maxLines = 8,

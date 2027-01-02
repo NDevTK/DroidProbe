@@ -277,6 +277,7 @@ class ChannelStore {
         private const val KIND_MESSENGER_CALLER = 17
         private const val KIND_ACTIVITY_TARGET_RESULT = 18
         private const val KIND_ACTIVITY_CALL_EXTRA = 19
+        private const val KIND_ENUM_CONST = 20
 
         fun fieldKey(fieldId: Int, receiverClassId: Int = -1, ownerScopeId: Int = -1) =
             ChannelKey(KIND_FIELD, fieldId, receiverClassId, null, null, ownerScopeId)
@@ -298,5 +299,6 @@ class ChannelStore {
         fun clipboardKey() = ChannelKey(KIND_CLIPBOARD, 0, -1, null, null)
         fun appFileKey(name: String) = ChannelKey(KIND_APP_FILE, 0, -1, name, null)
         fun viewPropKey(key: String) = ChannelKey(KIND_VIEW_PROP, 0, -1, key, null)
+        fun enumConstKey(enumClassId: Int) = ChannelKey(KIND_ENUM_CONST, enumClassId, -1, null, null)
     }
 }

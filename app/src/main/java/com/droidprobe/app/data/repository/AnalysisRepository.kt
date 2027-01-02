@@ -35,7 +35,7 @@ class AnalysisRepository(
         private const val PERSIST_INTERVAL_MS = 4000L
 
         // Bump whenever analysis logic or serialized models change.
-        const val ANALYSIS_VERSION = 22
+        const val ANALYSIS_VERSION = 23
     }
 
     private val json = Json { ignoreUnknownKeys = true }

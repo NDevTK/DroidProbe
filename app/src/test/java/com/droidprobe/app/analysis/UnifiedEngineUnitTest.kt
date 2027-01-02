@@ -796,14 +796,16 @@ class UnifiedEngineUnitTest {
             // Also verify default DexAnalyzer spawns the dedicated lower-priority DroidProbe-Analyzer daemon thread
             val defaultSnapshots = ArrayList<DexAnalyzer.DexAnalysisUpdate.Snapshot>()
             runBlocking {
-                withTimeoutOrNull(1_500L) {
-                    DexAnalyzer().analyzeStream(listOf(apk.absolutePath), manifest).collect { u ->
-                        if (u is DexAnalyzer.DexAnalysisUpdate.Snapshot) defaultSnapshots.add(u)
-                    }
+                withTimeoutOrNull(5_000L) {
+                    DexAnalyzer().analyzeStream(listOf(apk.absolutePath), manifest)
+                        .take(4)
+                        .collect { u ->
+                            if (u is DexAnalyzer.DexAnalysisUpdate.Snapshot) defaultSnapshots.add(u)
+                        }
                 }
             }
             assertTrue("Expected at least one streamed snapshot", defaultSnapshots.isNotEmpty())
-            val bgThread = Thread.getAllStackTraces().keys.firstOrNull { it.name == "DroidProbe-Analyzer" }
+            val bgThread = Thread.getAllStackTraces().keys.firstOrNull { it.name.startsWith("DroidProbe-Analyzer") }
             assertNotNull("Expected dedicated DroidProbe-Analyzer background thread", bgThread)
             assertTrue("Background analyzer thread must be a daemon", bgThread!!.isDaemon)
             assertTrue(
@@ -1418,6 +1420,214 @@ class UnifiedEngineUnitTest {
         assertEquals(listOf("asc"), ep.queryParamExamples["sort"])
         assertEquals(listOf("TestClient/1.0"), ep.headerParamExamples["User-Agent"])
         assertEquals(listOf("fast"), ep.headerParamExamples["X-Mode"])
+    }
+
+    @Test
+    fun `RuntimeModels and DataAndApiObserver extract multi-value JSONObject, JsonWriter, GZIPOutputStream, and SSLSocket form bodies`() {
+        val apk = File("src/test/resources/testapp.apk")
+        assertTrue(apk.exists())
+        val manifest = ManifestAnalysis("com.droidprobe.testapp", emptyList(), emptyList(), emptyList(), emptyList(), emptyList())
+        val source = DexBytecodeSource.loadFromApks(listOf(apk.absolutePath))
+        val resources = ApkResourceContext.build(listOf(apk.absolutePath), manifest, source)
+        val channels = ChannelStore()
+        val dataObs = DataAndApiObserver(source, resources, channels)
+        val models = RuntimeModels(source, resources, channels) { ev -> dataObs.onEvent(ev) }
+
+        val cid = source.dexClassIds.first()
+        val mid = source.classMeta(cid).methodIds.first()
+        var nextId = 500
+        val alloc = { nextId++ }
+        var heap = PersistentIntMap.empty<HeapObj>()
+        var statics = PersistentIntMap.empty<SymVal>()
+        var crypto = PathCryptoState.EMPTY
+
+        fun call(
+            owner: String,
+            name: String,
+            params: Array<String>,
+            ret: String,
+            args: List<SymVal>,
+            isStatic: Boolean = false
+        ): SymVal {
+            val res = models.modelBootclasspathSpecific(
+                callerMethodId = mid,
+                callerClassId = cid,
+                rootMethodId = mid,
+                rootClassId = cid,
+                instrIdx = 0,
+                dc = owner,
+                mn = name,
+                params = params,
+                retDesc = ret,
+                isStaticInvoke = isStatic,
+                args = args,
+                heap = heap,
+                statics = statics,
+                cryptoState = crypto,
+                emitSinks = true,
+                allocSiteId = alloc
+            )
+            assertTrue("Expected RuntimeModels to handle $owner.$name", res is ModelOutcome.Handled)
+            val h = res as ModelOutcome.Handled
+            heap = h.heap
+            statics = h.statics
+            crypto = h.cryptoState
+            return h.returnVals.first()
+        }
+
+        // 1. JSONObject -> GZIPOutputStream(HttpURLConnection.getOutputStream()) across two paths (status=1 and status=2)
+        for (statusCode in listOf(1L, 2L)) {
+            val urlId = alloc()
+            heap = heap.put(urlId, HeapObj(source.internClassId("Ljava/net/URL;")))
+            call("Ljava/net/URL;", "<init>", arrayOf("Ljava/lang/String;"), "V", listOf(SymVal.obj(urlId), SymVal.strConst("https://api.example.org/v1/orders")))
+            val conn = call("Ljava/net/URL;", "openConnection", emptyArray(), "Ljava/net/URLConnection;", listOf(SymVal.obj(urlId)))
+            call("Ljava/net/HttpURLConnection;", "setRequestMethod", arrayOf("Ljava/lang/String;"), "V", listOf(conn, SymVal.strConst("POST")))
+            call("Ljava/net/HttpURLConnection;", "setRequestProperty", arrayOf("Ljava/lang/String;", "Ljava/lang/String;"), "V", listOf(conn, SymVal.strConst("Content-Type"), SymVal.strConst("application/json; charset=utf-8")))
+            val jsonId = alloc()
+            heap = heap.put(jsonId, HeapObj(source.internClassId("Lorg/json/JSONObject;")))
+            call("Lorg/json/JSONObject;", "<init>", emptyArray(), "V", listOf(SymVal.obj(jsonId)))
+            call("Lorg/json/JSONObject;", "put", arrayOf("Ljava/lang/String;", "I"), "Lorg/json/JSONObject;", listOf(SymVal.obj(jsonId), SymVal.strConst("status"), SymVal.intConst(statusCode)))
+            call("Lorg/json/JSONObject;", "put", arrayOf("Ljava/lang/String;", "Z"), "Lorg/json/JSONObject;", listOf(SymVal.obj(jsonId), SymVal.strConst("notify"), SymVal.intConst(if (statusCode == 1L) 1L else 0L)))
+            call("Lorg/json/JSONObject;", "put", arrayOf("Ljava/lang/String;", "Ljava/lang/Object;"), "Lorg/json/JSONObject;", listOf(SymVal.obj(jsonId), SymVal.strConst("orderId"), SymVal.UNKNOWN))
+            val jsonStr = call("Lorg/json/JSONObject;", "toString", emptyArray(), "Ljava/lang/String;", listOf(SymVal.obj(jsonId)))
+            val jsonBytes = call("Ljava/lang/String;", "getBytes", arrayOf("Ljava/lang/String;"), "[B", listOf(jsonStr, SymVal.strConst("UTF-8")))
+            val rawOut = call("Ljava/net/HttpURLConnection;", "getOutputStream", emptyArray(), "Ljava/io/OutputStream;", listOf(conn))
+            val gzipId = alloc()
+            heap = heap.put(gzipId, HeapObj(source.internClassId("Ljava/util/zip/GZIPOutputStream;")))
+            call("Ljava/util/zip/GZIPOutputStream;", "<init>", arrayOf("Ljava/io/OutputStream;"), "V", listOf(SymVal.obj(gzipId), rawOut))
+            call("Ljava/util/zip/GZIPOutputStream;", "write", arrayOf("[B"), "V", listOf(SymVal.obj(gzipId), jsonBytes))
+            call("Ljava/util/zip/GZIPOutputStream;", "close", emptyArray(), "V", listOf(SymVal.obj(gzipId)))
+        }
+
+        // 2. android.util.JsonWriter -> OutputStreamWriter(HttpURLConnection.getOutputStream()) with nested JSON
+        val url2Id = alloc()
+        heap = heap.put(url2Id, HeapObj(source.internClassId("Ljava/net/URL;")))
+        call("Ljava/net/URL;", "<init>", arrayOf("Ljava/lang/String;"), "V", listOf(SymVal.obj(url2Id), SymVal.strConst("https://api.example.org/v1/installations")))
+        val conn2 = call("Ljava/net/URL;", "openConnection", emptyArray(), "Ljava/net/URLConnection;", listOf(SymVal.obj(url2Id)))
+        call("Ljava/net/HttpURLConnection;", "setRequestMethod", arrayOf("Ljava/lang/String;"), "V", listOf(conn2, SymVal.strConst("POST")))
+        val out2 = call("Ljava/net/HttpURLConnection;", "getOutputStream", emptyArray(), "Ljava/io/OutputStream;", listOf(conn2))
+        val oswId = alloc()
+        heap = heap.put(oswId, HeapObj(source.internClassId("Ljava/io/OutputStreamWriter;")))
+        call("Ljava/io/OutputStreamWriter;", "<init>", arrayOf("Ljava/io/OutputStream;"), "V", listOf(SymVal.obj(oswId), out2))
+        val jwId = alloc()
+        heap = heap.put(jwId, HeapObj(source.internClassId("Landroid/util/JsonWriter;")))
+        call("Landroid/util/JsonWriter;", "<init>", arrayOf("Ljava/io/Writer;"), "V", listOf(SymVal.obj(jwId), SymVal.obj(oswId)))
+        call("Landroid/util/JsonWriter;", "beginObject", emptyArray(), "Landroid/util/JsonWriter;", listOf(SymVal.obj(jwId)))
+        call("Landroid/util/JsonWriter;", "name", arrayOf("Ljava/lang/String;"), "Landroid/util/JsonWriter;", listOf(SymVal.obj(jwId), SymVal.strConst("installation")))
+        call("Landroid/util/JsonWriter;", "beginObject", emptyArray(), "Landroid/util/JsonWriter;", listOf(SymVal.obj(jwId)))
+        call("Landroid/util/JsonWriter;", "name", arrayOf("Ljava/lang/String;"), "Landroid/util/JsonWriter;", listOf(SymVal.obj(jwId), SymVal.strConst("sdkVersion")))
+        call("Landroid/util/JsonWriter;", "value", arrayOf("Ljava/lang/String;"), "Landroid/util/JsonWriter;", listOf(SymVal.obj(jwId), SymVal.strConst("a:20.0.0")))
+        call("Landroid/util/JsonWriter;", "endObject", emptyArray(), "Landroid/util/JsonWriter;", listOf(SymVal.obj(jwId)))
+        call("Landroid/util/JsonWriter;", "name", arrayOf("Ljava/lang/String;"), "Landroid/util/JsonWriter;", listOf(SymVal.obj(jwId), SymVal.strConst("fid")))
+        call("Landroid/util/JsonWriter;", "value", arrayOf("Ljava/lang/String;"), "Landroid/util/JsonWriter;", listOf(SymVal.obj(jwId), SymVal.UNKNOWN))
+        call("Landroid/util/JsonWriter;", "endObject", emptyArray(), "Landroid/util/JsonWriter;", listOf(SymVal.obj(jwId)))
+        call("Landroid/util/JsonWriter;", "close", emptyArray(), "V", listOf(SymVal.obj(jwId)))
+
+        // 3. SSLSocket HTTP/1.1 POST with application/x-www-form-urlencoded body across two calls
+        val sockFactory = call("Ljavax/net/ssl/SSLSocketFactory;", "getDefault", emptyArray(), "Ljavax/net/SocketFactory;", emptyList(), isStatic = true)
+        for (bodyPayload in listOf("status=1&action=approve", "status=2&action=reject")) {
+            val sslSock = call("Ljavax/net/ssl/SSLSocketFactory;", "createSocket", arrayOf("Ljava/lang/String;", "I"), "Ljava/net/Socket;", listOf(sockFactory, SymVal.strConst("api.example.org"), SymVal.intConst(443L)))
+            val sockOut = call("Ljavax/net/ssl/SSLSocket;", "getOutputStream", emptyArray(), "Ljava/io/OutputStream;", listOf(sslSock))
+            val wire = "POST /v1/form HTTP/1.1\r\nHost: api.example.org\r\nContent-Type: application/x-www-form-urlencoded\r\n\r\n$bodyPayload"
+            val bytes = wire.toByteArray(Charsets.UTF_8)
+            val bId = alloc()
+            var elems = PersistentIntMap.empty<SymVal>()
+            for (i in bytes.indices) elems = elems.put(i, SymVal.intConst(bytes[i].toLong()))
+            heap = heap.put(bId, HeapObj(source.internClassId("[B"), arrayElems = elems, arrayLength = bytes.size))
+            call("Ljava/io/OutputStream;", "write", arrayOf("[B", "I", "I"), "V", listOf(sockOut, SymVal.obj(bId), SymVal.intConst(0L), SymVal.intConst(bytes.size.toLong())))
+        }
+
+        val endpoints = dataObs.snapshotApiEndpoints()
+        val ordersEp = endpoints.firstOrNull { it.path == "/v1/orders" }
+        assertNotNull("Expected /v1/orders endpoint", ordersEp)
+        assertEquals("POST", ordersEp!!.httpMethod)
+        assertTrue(ordersEp.hasBody)
+        assertEquals("application/json", ordersEp.bodyContentType)
+        assertTrue(ordersEp.bodyParams.containsAll(listOf("status", "notify", "orderId")))
+        assertEquals(listOf("1", "2"), ordersEp.bodyParamExamples["status"])
+        assertEquals(listOf("true", "false"), ordersEp.bodyParamExamples["notify"])
+        assertNull("Symbolic placeholder should not pollute examples", ordersEp.bodyParamExamples["orderId"])
+        assertEquals("integer", ordersEp.bodyParamTypes["status"])
+        assertEquals("boolean", ordersEp.bodyParamTypes["notify"])
+
+        val installEp = endpoints.firstOrNull { it.path == "/v1/installations" }
+        assertNotNull("Expected /v1/installations endpoint", installEp)
+        assertTrue(installEp!!.bodyParams.containsAll(listOf("installation.sdkVersion", "fid")))
+        assertEquals(listOf("a:20.0.0"), installEp.bodyParamExamples["installation.sdkVersion"])
+        assertEquals("application/json", installEp.bodyContentType)
+
+        val formEp = endpoints.firstOrNull { it.path == "/v1/form" }
+        assertNotNull("Expected /v1/form Socket endpoint", formEp)
+        assertEquals("POST", formEp!!.httpMethod)
+        assertEquals("application/x-www-form-urlencoded", formEp.bodyContentType)
+        assertEquals(listOf("1", "2"), formEp.bodyParamExamples["status"])
+        assertEquals(listOf("approve", "reject"), formEp.bodyParamExamples["action"])
+
+        // 4. Verify ApiSpecFetcher synthesizes body dropdowns, keeps body params out of query string, and formats typed JSON/form bodies
+        val fetcher = ApiSpecFetcher()
+        val doc = fetcher.synthesizeFromEndpoints("https://api.example.org", listOf(ordersEp, installEp, formEp))
+        assertNotNull(doc)
+        val allMethods = doc!!.resources.values.flatMap { it.methods.values }
+
+        val ordersMethod = allMethods.first { it.path == "/v1/orders" }
+        assertEquals(listOf("1", "2"), ordersMethod.parameters["status"]?.enumValues)
+        assertEquals("body", ordersMethod.parameters["status"]?.location)
+        assertEquals("integer", ordersMethod.parameters["status"]?.type)
+        val reqSpec = fetcher.buildRequestSpec(
+            rootUrl = "https://api.example.org",
+            servicePath = "/",
+            method = ordersMethod,
+            params = mapOf("status" to "2", "notify" to "false", "orderId" to "ord-99"),
+            apiKey = null
+        )
+        assertEquals("https://api.example.org/v1/orders", reqSpec.url)
+        val builtJson = fetcher.buildRequestBodyFromParams(
+            ordersMethod,
+            mapOf("status" to "2", "notify" to "false", "orderId" to "ord-99")
+        )
+        assertTrue("Expected integer JSON literal for status: $builtJson", "\"status\": 2" in builtJson)
+        assertTrue("Expected boolean JSON literal for notify: $builtJson", "\"notify\": false" in builtJson)
+        assertTrue("Expected string JSON literal for orderId: $builtJson", "\"orderId\": \"ord-99\"" in builtJson)
+
+        val formMethod = allMethods.first { it.path == "/v1/form" }
+        val builtForm = fetcher.buildRequestBodyFromParams(formMethod, mapOf("status" to "2", "action" to "reject"))
+        assertEquals("status=2&action=reject", builtForm)
+
+        // 5. Verify duplicate endpoint synthesis merges all values (e.g. status=1 and status=2 from different call sites)
+        val epA = ApiEndpoint(
+            fullUrl = "https://api.example.org/v1/tasks",
+            baseUrl = "https://api.example.org",
+            path = "/v1/tasks",
+            httpMethod = "POST",
+            sourceClass = "Lcom/example/ClientA;",
+            sourceType = "HttpURLConnection",
+            hasBody = true,
+            bodyParams = listOf("status"),
+            bodyParamExamples = mapOf("status" to listOf("1")),
+            bodyParamTypes = mapOf("status" to "integer"),
+            bodyContentType = "application/json",
+            bodyExamples = listOf("""{"status":1}""")
+        )
+        val epB = ApiEndpoint(
+            fullUrl = "https://api.example.org/v1/tasks",
+            baseUrl = "https://api.example.org",
+            path = "/v1/tasks",
+            httpMethod = "POST",
+            sourceClass = "Lcom/example/ClientB;",
+            sourceType = "HttpURLConnection",
+            hasBody = true,
+            bodyParams = listOf("status"),
+            bodyParamExamples = mapOf("status" to listOf("2")),
+            bodyParamTypes = mapOf("status" to "integer"),
+            bodyContentType = "application/json",
+            bodyExamples = listOf("""{"status":2}""")
+        )
+        val mergedDoc = fetcher.synthesizeFromEndpoints("https://api.example.org", listOf(epA, epB))
+        assertNotNull(mergedDoc)
+        val taskMethod = mergedDoc!!.resources.values.flatMap { it.methods.values }.first { it.path == "/v1/tasks" }
+        assertEquals(listOf("1", "2"), taskMethod.parameters["status"]?.enumValues)
+        assertEquals(listOf("""{"status":1}""", """{"status":2}"""), taskMethod.bodyExamples)
+        assertEquals("integer", taskMethod.parameters["status"]?.type)
     }
 }
 

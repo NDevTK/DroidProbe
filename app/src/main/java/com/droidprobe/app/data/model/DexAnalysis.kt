@@ -26,7 +26,12 @@ data class ApiEndpoint(
     val hasBody: Boolean = false,
     val queryParamExamples: Map<String, List<String>> = emptyMap(),
     val pathParamExamples: Map<String, List<String>> = emptyMap(),
-    val headerParamExamples: Map<String, List<String>> = emptyMap()
+    val headerParamExamples: Map<String, List<String>> = emptyMap(),
+    val bodyParams: List<String> = emptyList(),
+    val bodyParamExamples: Map<String, List<String>> = emptyMap(),
+    val bodyParamTypes: Map<String, String> = emptyMap(),
+    val bodyContentType: String? = null,
+    val bodyExamples: List<String> = emptyList()
 )
 
 @Serializable

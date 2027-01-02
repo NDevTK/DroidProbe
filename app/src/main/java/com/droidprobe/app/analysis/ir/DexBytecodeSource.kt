@@ -81,6 +81,7 @@ class DexBytecodeSource private constructor(
     private val subclassCache = HashMap<Long, Boolean>(4096)
     private val clinitByClass = HashMap<Int, Int>(512)
     private val noArgInitByClass = HashMap<Int, Int>(1024)
+    private val methodApproxSizeCache = HashMap<Int, Int>(1024)
 
     /** All DEX-defined class IDs (uniformly includes all bytecode in base + split APKs). */
     val dexClassIds: IntArray
@@ -854,37 +855,94 @@ class DexBytecodeSource private constructor(
 
     /**
      * Pure-bytecode scheduling signal applied uniformly to all DEX methods (zero library names
-     * or package filters): returns true if [methodId] loads a non-XML `http(s)://` URL literal
-     * or directly invokes a true Android OS / JDK bootclasspath network, URI, or dynamic-proxy API.
+     * or package filters): returns bitmask of [SIGNAL_HTTP_URL] (loads non-XML `http(s)://` literal)
+     * and [SIGNAL_BOOT_NET] (directly invokes a true Android OS / JDK bootclasspath network, URI,
+     * JSON streaming, or dynamic-proxy API).
      */
-    fun hasBootNetworkOrUrlSignal(methodId: Int): Boolean {
-        val m = backedMethods.getOrNull(methodId) ?: return false
-        val impl = m.implementation ?: return false
+    fun bootNetworkSignalFlags(methodId: Int): Int {
+        val m = backedMethods.getOrNull(methodId) ?: return 0
+        val impl = m.implementation ?: return 0
+        var flags = 0
         for (ins in impl.instructions) {
             when (ins.opcode) {
                 Opcode.CONST_STRING, Opcode.CONST_STRING_JUMBO -> {
-                    val s = ((ins as? ReferenceInstruction)?.reference as? StringReference)?.string ?: continue
-                    if (isHttpUrlLiteral(s)) return true
+                    if ((flags and SIGNAL_HTTP_URL) == 0) {
+                        val s = ((ins as? ReferenceInstruction)?.reference as? StringReference)?.string ?: continue
+                        if (isHttpUrlLiteral(s)) {
+                            flags = flags or SIGNAL_HTTP_URL
+                            if (flags == (SIGNAL_HTTP_URL or SIGNAL_BOOT_NET)) return flags
+                        }
+                    }
                 }
                 Opcode.INVOKE_VIRTUAL, Opcode.INVOKE_VIRTUAL_RANGE,
                 Opcode.INVOKE_SUPER, Opcode.INVOKE_SUPER_RANGE,
                 Opcode.INVOKE_DIRECT, Opcode.INVOKE_DIRECT_RANGE,
                 Opcode.INVOKE_STATIC, Opcode.INVOKE_STATIC_RANGE,
                 Opcode.INVOKE_INTERFACE, Opcode.INVOKE_INTERFACE_RANGE -> {
-                    val r = (ins as? ReferenceInstruction)?.reference as? MethodReference ?: continue
-                    when (r.definingClass) {
-                        "Ljava/net/URL;",
-                        "Ljava/net/URI;",
-                        "Ljava/net/HttpURLConnection;",
-                        "Ljavax/net/ssl/HttpsURLConnection;",
-                        "Ljava/net/Socket;",
-                        "Ljavax/net/ssl/SSLSocket;",
-                        "Landroid/net/Uri\$Builder;" -> return true
-                        "Ljava/lang/reflect/Proxy;" -> if (r.name == "newProxyInstance") return true
-                        "Landroid/net/Uri;" -> if (r.name == "parse") return true
+                    if ((flags and SIGNAL_BOOT_NET) == 0) {
+                        val r = (ins as? ReferenceInstruction)?.reference as? MethodReference ?: continue
+                        val hit = when (r.definingClass) {
+                            "Ljava/net/URL;",
+                            "Ljava/net/URI;",
+                            "Ljava/net/URLConnection;",
+                            "Ljava/net/HttpURLConnection;",
+                            "Ljavax/net/ssl/HttpsURLConnection;",
+                            "Ljava/net/Socket;",
+                            "Ljavax/net/ssl/SSLSocket;",
+                            "Landroid/util/JsonWriter;",
+                            "Landroid/net/Uri\$Builder;" -> true
+                            "Ljava/lang/reflect/Proxy;" -> r.name == "newProxyInstance"
+                            "Landroid/net/Uri;" -> r.name == "parse"
+                            else -> r.definingClass.startsWith("Lorg/apache/http/") && !isDefinedInDex(classIdOf(r.definingClass))
+                        }
+                        if (hit) {
+                            flags = flags or SIGNAL_BOOT_NET
+                            if (flags == (SIGNAL_HTTP_URL or SIGNAL_BOOT_NET)) return flags
+                        }
                     }
                 }
                 else -> Unit
+            }
+        }
+        return flags
+    }
+
+    fun hasBootNetworkOrUrlSignal(methodId: Int): Boolean = bootNetworkSignalFlags(methodId) != 0
+
+    /** Cached bounded instruction count (capped at 129) for fair-BFS polymorphic target priority tie-breaking. */
+    fun methodApproxInstructionCount(methodId: Int): Int {
+        irMethodCache[methodId]?.let { return it.instructions.size.coerceAtMost(129) }
+        methodApproxSizeCache[methodId]?.let { return it }
+        val impl = backedMethods.getOrNull(methodId)?.implementation ?: return 129
+        var count = 0
+        for (ins in impl.instructions) {
+            count++
+            if (count >= 129) break
+        }
+        methodApproxSizeCache[methodId] = count
+        return count
+    }
+
+    /** Metadata-only affinity check: true if [classId] declares a field/method signature or shares package/outer-class with [targetClassId]. */
+    fun classReferencesType(classId: Int, targetClassId: Int): Boolean {
+        if (classId < 0 || targetClassId < 0 || classId !in classes.indices || targetClassId !in classes.indices) return false
+        if (classId == targetClassId) return true
+        val cls = classes[classId]
+        val targetDesc = classes[targetClassId].descriptor
+        val clsDesc = cls.descriptor
+        val clsPkgEnd = clsDesc.lastIndexOf('/')
+        val tgtPkgEnd = targetDesc.lastIndexOf('/')
+        if (clsPkgEnd > 0 && clsPkgEnd == tgtPkgEnd && clsDesc.regionMatches(0, targetDesc, 0, clsPkgEnd)) {
+            return true
+        }
+        for (fid in cls.fieldIds) {
+            if (fields[fid].typeDescriptor == targetDesc) return true
+        }
+        for (mid in cls.methodIds) {
+            val mm = methods[mid]
+            if (mm.returnDescriptor == targetDesc) return true
+            for (pd in mm.paramDescriptors) {
+                if (pd == targetDesc) return true
             }
         }
         return false
@@ -1808,13 +1866,18 @@ class DexBytecodeSource private constructor(
             "Ljava/util/concurrent/ThreadPoolExecutor;" to arrayOf("Ljava/util/concurrent/ExecutorService;")
         )
 
+        const val SIGNAL_HTTP_URL = 1
+        const val SIGNAL_BOOT_NET = 2
+
         val BOOT_NETWORK_TYPE_DESCS: Set<String> = setOf(
             "Ljava/net/URL;",
             "Ljava/net/URI;",
+            "Ljava/net/URLConnection;",
             "Ljava/net/HttpURLConnection;",
             "Ljavax/net/ssl/HttpsURLConnection;",
             "Ljava/net/Socket;",
-            "Ljavax/net/ssl/SSLSocket;"
+            "Ljavax/net/ssl/SSLSocket;",
+            "Landroid/util/JsonWriter;"
         )
 
         fun isHttpUrlLiteral(s: String): Boolean {

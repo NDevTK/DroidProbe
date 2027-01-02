@@ -27,7 +27,9 @@ data class DiscoveryMethod(
     val parameterOrder: List<String>,
     val scopes: List<String>,
     val source: String = "",
-    val hasBody: Boolean = false
+    val hasBody: Boolean = false,
+    val bodyContentType: String? = null,
+    val bodyExamples: List<String> = emptyList()
 )
 
 data class DiscoveryParameter(

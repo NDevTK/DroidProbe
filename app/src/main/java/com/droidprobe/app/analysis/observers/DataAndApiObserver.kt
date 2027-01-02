@@ -14,13 +14,21 @@ import com.droidprobe.app.data.model.ContentResolverQueryInfo
 import com.droidprobe.app.data.model.CrudOperationInfo
 import com.droidprobe.app.data.model.DeepLinkInfo
 import com.droidprobe.app.data.model.SensitiveString
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import java.net.URLDecoder
 
 /**
  * Thin declarative observer extracting data & API surfaces from the unified fair-BFS engine:
  * - Strictly separated ContentProvider `content://` URIs vs Deep-Link URIs
  * - Match-code scoped ContentProvider columns, query params/values/defaults, CRUD ops, and ContentResolver queries/calls
- * - Pure bootclasspath HTTP/network endpoints & examples from `java.net.URL`, `java.net.URI`, `HttpURLConnection`/`HttpsURLConnection`,
- *   `android.net.Uri`/`Uri.Builder`, `Socket`/`SSLSocket` HTTP wire output streams, and Android legacy `org.apache.http`
+ * - Pure bootclasspath HTTP/network endpoints, parameters, request bodies & examples from `java.net.URL`, `java.net.URI`,
+ *   `HttpURLConnection`/`HttpsURLConnection`, `android.net.Uri`/`Uri.Builder`, `Socket`/`SSLSocket` HTTP wire output streams,
+ *   `android.util.JsonWriter`, `org.json.JSONObject`/`JSONArray`, and Android legacy `org.apache.http`
  * - Public APK-embedded API keys & tokens (from `rawDexStrings` + `resources.arsc`) linked with HTTP URLs
  */
 class DataAndApiObserver(
@@ -85,7 +93,12 @@ class DataAndApiObserver(
         val queryParams: LinkedHashSet<String> = LinkedHashSet(),
         val headerParams: LinkedHashSet<String> = LinkedHashSet(),
         val queryParamExamples: LinkedHashMap<String, LinkedHashSet<String>> = LinkedHashMap(),
-        val headerParamExamples: LinkedHashMap<String, LinkedHashSet<String>> = LinkedHashMap()
+        val headerParamExamples: LinkedHashMap<String, LinkedHashSet<String>> = LinkedHashMap(),
+        val bodyParams: LinkedHashSet<String> = LinkedHashSet(),
+        val bodyParamExamples: LinkedHashMap<String, LinkedHashSet<String>> = LinkedHashMap(),
+        val bodyParamTypes: LinkedHashMap<String, String> = LinkedHashMap(),
+        var bodyContentType: String? = null,
+        val bodyExamples: LinkedHashSet<String> = LinkedHashSet()
     )
 
     private class PendingHttpBuilder {
@@ -95,6 +108,11 @@ class DataAndApiObserver(
         val headerParams = LinkedHashSet<String>()
         val queryParamExamples = LinkedHashMap<String, LinkedHashSet<String>>()
         val headerParamExamples = LinkedHashMap<String, LinkedHashSet<String>>()
+        val bodyParams = LinkedHashSet<String>()
+        val bodyParamExamples = LinkedHashMap<String, LinkedHashSet<String>>()
+        val bodyParamTypes = LinkedHashMap<String, String>()
+        var bodyContentType: String? = null
+        val bodyExamples = LinkedHashSet<String>()
     }
 
     private val rawContentUris = LinkedHashSet<String>()
@@ -405,8 +423,13 @@ class DataAndApiObserver(
                     if (!hn.isNullOrBlank() && connUrl != null && isValidHttpUrl(connUrl)) {
                         val ep = recordHttpEndpoint(connUrl, null, callerDesc, callerMethodName, "HttpURLConnection")
                         ep.headerParams.add(hn)
-                        if (!hv.isNullOrBlank() && ep.headerParamExamples.getOrPut(hn) { LinkedHashSet() }.add(hv)) {
-                            exampleDiscoveryCount++
+                        if (!hv.isNullOrBlank()) {
+                            if (ep.headerParamExamples.getOrPut(hn) { LinkedHashSet() }.add(hv)) {
+                                exampleDiscoveryCount++
+                            }
+                            if (hn.equals("Content-Type", ignoreCase = true) && ep.bodyContentType == null) {
+                                ep.bodyContentType = hv.substringBefore(';').trim()
+                            }
                         }
                     }
                 }
@@ -422,7 +445,7 @@ class DataAndApiObserver(
         }
         if (dc.startsWith("Lorg/apache/http/") && !source.isDefinedInDex(source.classIdOf(dc))) {
             val reqObj = ev.args.firstOrNull()?.objId?.takeIf { it >= 0 }?.let { ev.heap[it] }
-            val url = reqObj?.stringContent ?: DomainOps.stringOf(ev.args.getOrNull(1), ev.heap)
+            val url = reqObj?.stringContent ?: DomainOps.stringOrTemplateOf(ev.args.getOrNull(1), ev.heap)
             val verb = when {
                 dc.endsWith("HttpGet;") -> "GET"
                 dc.endsWith("HttpPost;") -> "POST"
@@ -430,7 +453,7 @@ class DataAndApiObserver(
                 dc.endsWith("HttpDelete;") -> "DELETE"
                 else -> null
             }
-            if (url != null && (url.startsWith("http://") || url.startsWith("https://")) && !isXmlNamespaceUrl(url)) {
+            if (url != null && isValidHttpUrl(url)) {
                 allUrlStrings.add(url)
                 val ep = recordHttpEndpoint(url, verb, callerDesc, callerMethodName, "HttpClient", hasBody = verb == "POST" || verb == "PUT")
                 if ((mn == "setHeader" || mn == "addHeader") && ev.args.size >= 3) {
@@ -438,26 +461,66 @@ class DataAndApiObserver(
                     val hv = DomainOps.stringOf(ev.args[2], ev.heap)
                     if (!hn.isNullOrBlank()) {
                         ep.headerParams.add(hn)
-                        if (!hv.isNullOrBlank() && ep.headerParamExamples.getOrPut(hn) { LinkedHashSet() }.add(hv)) {
-                            exampleDiscoveryCount++
+                        if (!hv.isNullOrBlank()) {
+                            if (ep.headerParamExamples.getOrPut(hn) { LinkedHashSet() }.add(hv)) {
+                                exampleDiscoveryCount++
+                            }
+                            if (hn.equals("Content-Type", ignoreCase = true) && ep.bodyContentType == null) {
+                                ep.bodyContentType = hv.substringBefore(';').trim()
+                            }
                         }
                         if (hv != null) linkKeysInString(hv, url)
                     }
+                }
+                val rawBody = reqObj?.fields?.get("\$body")?.strVal
+                val bodyCt = reqObj?.fields?.get("\$bodyContentType")?.strVal
+                if (!rawBody.isNullOrBlank()) {
+                    recordRequestBody(ep, rawBody, bodyCt)
                 }
                 linkKeysInString(url, url)
             }
             return
         }
-        if ((dc == "Ljava/io/OutputStream;" || dc == "Ljava/io/BufferedOutputStream;" || dc == "Ljava/io/DataOutputStream;" ||
-                dc == "Ljava/io/Writer;" || dc == "Ljava/io/OutputStreamWriter;" || dc == "Ljava/io/BufferedWriter;" ||
-                dc == "Ljava/io/PrintWriter;" || dc == "Ljava/io/PrintStream;") &&
-            (mn == "write" || mn == "writeBytes" || mn == "writeUTF" || mn == "print" || mn == "println" || mn == "append")
-        ) {
+        val isStreamOutWrite = (dc == "Ljava/io/OutputStream;" || dc == "Ljava/io/BufferedOutputStream;" ||
+            dc == "Ljava/io/DataOutputStream;" || dc == "Ljava/io/FilterOutputStream;" ||
+            dc == "Ljava/util/zip/GZIPOutputStream;" || dc == "Ljava/util/zip/DeflaterOutputStream;" ||
+            dc == "Ljava/io/Writer;" || dc == "Ljava/io/OutputStreamWriter;" || dc == "Ljava/io/BufferedWriter;" ||
+            dc == "Ljava/io/PrintWriter;" || dc == "Ljava/io/PrintStream;") &&
+            (mn == "write" || mn == "writeBytes" || mn == "writeUTF" || mn == "writeChars" ||
+                mn == "print" || mn == "println" || mn == "append" || mn == "flush" || mn == "close" || mn == "finish")
+        val isJsonWriterOut = dc == "Landroid/util/JsonWriter;" &&
+            (mn == "endObject" || mn == "endArray" || mn == "value" || mn == "nullValue" || mn == "flush" || mn == "close")
+        if (isStreamOutWrite || isJsonWriterOut) {
             val outObj = ev.args.firstOrNull()?.objId?.takeIf { it >= 0 }?.let { ev.heap[it] } ?: return
             if (outObj.fields.containsKey("\$isSocketOut")) {
                 val wireBuf = outObj.fields["\$wireBuf"]?.strVal ?: DomainOps.stringOf(ev.args.getOrNull(1), ev.heap)
                 if (wireBuf != null) {
                     parseSocketHttpWire(wireBuf, outObj, callerDesc, callerMethodName)
+                }
+            } else if (outObj.fields.containsKey("\$httpConn")) {
+                val connSym = outObj.fields["\$httpConn"]
+                val connObj = connSym?.objId?.takeIf { it >= 0 }?.let { ev.heap[it] }
+                val connUrl = DomainOps.stringOrTemplateOf(connSym, ev.heap)
+                    ?: outObj.fields["\$httpUrl"]?.strVal
+                    ?: outObj.stringContent
+                    ?: outObj.fields["\$template"]?.strVal
+                val verb = connObj?.fields?.get("\$httpMethod")?.strVal
+                    ?: outObj.fields["\$httpMethod"]?.strVal
+                val ct = connObj?.fields?.get("\$contentType")?.strVal
+                    ?: outObj.fields["\$contentType"]?.strVal
+                val wireBuf = outObj.fields["\$wireBuf"]?.strVal
+                    ?: if (!isJsonWriterOut) DomainOps.stringOrTemplateOf(ev.args.getOrNull(1), ev.heap) else null
+                if (connUrl != null && isValidHttpUrl(connUrl) && !wireBuf.isNullOrBlank()) {
+                    allUrlStrings.add(connUrl)
+                    val ep = recordHttpEndpoint(
+                        fullUrl = connUrl,
+                        httpMethod = verb,
+                        sourceClass = callerDesc,
+                        methodName = callerMethodName,
+                        sourceType = "HttpURLConnection",
+                        hasBody = true
+                    )
+                    recordRequestBody(ep, wireBuf, ct)
                 }
             }
         }
@@ -502,8 +565,10 @@ class DataAndApiObserver(
     private fun mergePendingIntoEndpoint(pending: PendingHttpBuilder, ep: MutableHttpEndpoint) {
         if (ep.httpMethod == null && pending.httpMethod != null) ep.httpMethod = pending.httpMethod
         if (pending.hasBody) ep.hasBody = true
+        if (ep.bodyContentType == null && pending.bodyContentType != null) ep.bodyContentType = pending.bodyContentType
         ep.queryParams.addAll(pending.queryParams)
         ep.headerParams.addAll(pending.headerParams)
+        ep.bodyParams.addAll(pending.bodyParams)
         for ((k, vals) in pending.queryParamExamples) {
             val dest = ep.queryParamExamples.getOrPut(k) { LinkedHashSet() }
             for (v in vals) if (dest.add(v)) exampleDiscoveryCount++
@@ -514,6 +579,19 @@ class DataAndApiObserver(
                 if (dest.add(v)) exampleDiscoveryCount++
                 linkKeysInString(v, ep.fullUrl)
             }
+        }
+        for ((k, vals) in pending.bodyParamExamples) {
+            val dest = ep.bodyParamExamples.getOrPut(k) { LinkedHashSet() }
+            for (v in vals) {
+                if (dest.add(v)) exampleDiscoveryCount++
+                linkKeysInString(v, ep.fullUrl)
+            }
+        }
+        for ((k, t) in pending.bodyParamTypes) {
+            ep.bodyParamTypes.putIfAbsent(k, t)
+        }
+        for (b in pending.bodyExamples) {
+            if (ep.bodyExamples.size < 5 && ep.bodyExamples.add(b)) exampleDiscoveryCount++
         }
     }
 
@@ -659,8 +737,23 @@ class DataAndApiObserver(
         val m = HTTP_WIRE_REQUEST_REGEX.find(wireBuf) ?: return
         val verb = m.groupValues[1].uppercase()
         val rawTarget = m.groupValues[2]
-        val lines = wireBuf.substring(m.range.first).split("\r\n", "\n")
+        val reqText = wireBuf.substring(m.range.first)
+        val sepIdxCrlf = reqText.indexOf("\r\n\r\n")
+        val sepIdxLf = if (sepIdxCrlf < 0) reqText.indexOf("\n\n") else -1
+        val headerBlock = when {
+            sepIdxCrlf >= 0 -> reqText.substring(0, sepIdxCrlf)
+            sepIdxLf >= 0 -> reqText.substring(0, sepIdxLf)
+            else -> reqText
+        }
+        val rawBodyPart = when {
+            sepIdxCrlf >= 0 -> reqText.substring(sepIdxCrlf + 4)
+            sepIdxLf >= 0 -> reqText.substring(sepIdxLf + 2)
+            else -> ""
+        }
+        val lines = headerBlock.split("\r\n", "\n")
         var hostHeader: String? = null
+        var contentTypeHeader: String? = null
+        var isChunked = false
         val headers = ArrayList<Pair<String, String>>()
         for (i in 1 until lines.size) {
             val line = lines[i]
@@ -673,6 +766,11 @@ class DataAndApiObserver(
                 hostHeader = hv
             } else if (hn.isNotEmpty()) {
                 headers.add(hn to hv)
+                if (hn.equals("Content-Type", ignoreCase = true) && hv.isNotEmpty()) {
+                    contentTypeHeader = hv
+                } else if (hn.equals("Transfer-Encoding", ignoreCase = true) && "chunked" in hv.lowercase()) {
+                    isChunked = true
+                }
             }
         }
         val fullUrl = when {
@@ -699,7 +797,7 @@ class DataAndApiObserver(
             sourceClass = callerDesc,
             methodName = callerMethodName,
             sourceType = "Socket",
-            hasBody = verb in setOf("POST", "PUT", "PATCH")
+            hasBody = verb in setOf("POST", "PUT", "PATCH") || rawBodyPart.isNotBlank()
         )
         for ((hn, hv) in headers) {
             ep.headerParams.add(hn)
@@ -708,7 +806,226 @@ class DataAndApiObserver(
             }
             if (hv.isNotEmpty()) linkKeysInString(hv, fullUrl)
         }
+        if (contentTypeHeader != null && ep.bodyContentType == null) {
+            ep.bodyContentType = contentTypeHeader.substringBefore(';').trim()
+        }
+        if (rawBodyPart.isNotBlank()) {
+            val decodedBody = if (isChunked) decodeChunkedBody(rawBodyPart) else rawBodyPart
+            if (decodedBody.isNotBlank()) {
+                recordRequestBody(ep, decodedBody, contentTypeHeader)
+            }
+        }
         linkKeysInString(fullUrl, fullUrl)
+    }
+
+    private fun decodeChunkedBody(raw: String): String {
+        val sb = StringBuilder(raw.length)
+        var pos = 0
+        while (pos < raw.length) {
+            val nl = raw.indexOf("\r\n", pos).takeIf { it >= 0 } ?: raw.indexOf('\n', pos)
+            if (nl < 0) {
+                sb.append(raw.substring(pos))
+                break
+            }
+            val sizeHex = raw.substring(pos, nl).substringBefore(';').trim()
+            val chunkLen = sizeHex.toIntOrNull(16) ?: return raw
+            if (chunkLen <= 0) break
+            val dataStart = if (raw.startsWith("\r\n", nl)) nl + 2 else nl + 1
+            val dataEnd = (dataStart + chunkLen).coerceAtMost(raw.length)
+            sb.append(raw, dataStart, dataEnd)
+            pos = dataEnd
+            if (raw.startsWith("\r\n", pos)) pos += 2 else if (pos < raw.length && raw[pos] == '\n') pos += 1
+        }
+        return sb.toString()
+    }
+
+    private fun recordRequestBody(ep: MutableHttpEndpoint, rawBody: String, contentTypeHint: String?) {
+        val trimmed = rawBody.trim()
+        if (trimmed.isEmpty()) return
+        ep.hasBody = true
+        val ctNorm = contentTypeHint?.substringBefore(';')?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+        if (ctNorm != null && ep.bodyContentType == null) {
+            ep.bodyContentType = ctNorm
+        }
+
+        // 1. JSON body (application/json, *+json, or complete JSON object/array)
+        val looksLikeJson = (trimmed.startsWith("{") && trimmed.endsWith("}")) ||
+            (trimmed.startsWith("[") && trimmed.endsWith("]"))
+        if (looksLikeJson) {
+            val elem = try {
+                Json.parseToJsonElement(trimmed)
+            } catch (_: kotlinx.serialization.SerializationException) {
+                null
+            }
+            if (elem != null) {
+                if (ep.bodyContentType == null) ep.bodyContentType = "application/json"
+                collectJsonBodyFields(ep, elem, prefix = "", depth = 0)
+                if (trimmed.length <= 1024 && ep.bodyExamples.size < 5 && ep.bodyExamples.add(trimmed)) {
+                    exampleDiscoveryCount++
+                }
+                linkKeysInString(trimmed, ep.fullUrl)
+                return
+            }
+        }
+
+        // 2. Multipart form-data body
+        if (ctNorm == "multipart/form-data" || "Content-Disposition: form-data;" in rawBody) {
+            if (ep.bodyContentType == null) ep.bodyContentType = "multipart/form-data"
+            parseMultipartBody(ep, rawBody, contentTypeHint)
+            return
+        }
+
+        // 3. application/x-www-form-urlencoded body
+        val isExplicitForm = ctNorm == "application/x-www-form-urlencoded"
+        val looksLikeForm = !trimmed.startsWith("{") && !trimmed.startsWith("[") && !trimmed.startsWith("<") &&
+            '=' in trimmed && trimmed.none { it == '\r' || it == '\n' } &&
+            FORM_BODY_REGEX.matches(trimmed)
+        if (isExplicitForm || looksLikeForm) {
+            if (ep.bodyContentType == null) ep.bodyContentType = "application/x-www-form-urlencoded"
+            var parsedAny = false
+            for (pair in trimmed.split('&')) {
+                if (pair.isEmpty()) continue
+                val eq = pair.indexOf('=')
+                if (eq <= 0) continue
+                val rawK = pair.substring(0, eq)
+                val rawV = pair.substring(eq + 1)
+                val k = decodeFormComponent(rawK).trim()
+                val v = decodeFormComponent(rawV).trim()
+                if (k.isEmpty() || k == "{*}" || "{*}" in k) continue
+                parsedAny = true
+                if (ep.bodyParams.add(k)) exampleDiscoveryCount++
+                if (v.isNotEmpty() && v != "{*}" && "{*}" !in v && v.length <= 200) {
+                    val dest = ep.bodyParamExamples.getOrPut(k) { LinkedHashSet() }
+                    if (dest.add(v)) exampleDiscoveryCount++
+                    linkKeysInString(v, ep.fullUrl)
+                }
+            }
+            if (parsedAny && trimmed.length <= 1024 && ep.bodyExamples.size < 5 && ep.bodyExamples.add(trimmed)) {
+                exampleDiscoveryCount++
+            }
+            return
+        }
+
+        // 4. Other explicit text/XML/GraphQL body
+        if (ctNorm != null && trimmed.length <= 1024 && trimmed.none { it.code < 0x09 || (it.code in 0x0E..0x1F) }) {
+            if (ep.bodyExamples.size < 5 && ep.bodyExamples.add(trimmed)) {
+                exampleDiscoveryCount++
+            }
+            linkKeysInString(trimmed, ep.fullUrl)
+        }
+    }
+
+    private fun collectJsonBodyFields(ep: MutableHttpEndpoint, elem: JsonElement, prefix: String, depth: Int) {
+        if (depth > 4) return
+        when (elem) {
+            is JsonObject -> {
+                for ((k, v) in elem) {
+                    if (k.isBlank() || k == "{*}" || "{*}" in k) continue
+                    val fieldKey = if (prefix.isEmpty()) k else "$prefix.$k"
+                    when (v) {
+                        is JsonNull -> {
+                            if (ep.bodyParams.add(fieldKey)) exampleDiscoveryCount++
+                        }
+                        is JsonPrimitive -> {
+                            if (ep.bodyParams.add(fieldKey)) exampleDiscoveryCount++
+                            val rawVal = v.content
+                            val isPlaceholder = rawVal == "{*}" || "{*}" in rawVal
+                            if (!isPlaceholder) {
+                                val inferredType = inferJsonPrimitiveType(v)
+                                val prevType = ep.bodyParamTypes[fieldKey]
+                                if (prevType == null || (prevType == "string" && inferredType != "string" && ep.bodyParamExamples[fieldKey].isNullOrEmpty())) {
+                                    ep.bodyParamTypes[fieldKey] = inferredType
+                                }
+                            }
+                            if (rawVal.isNotEmpty() && !isPlaceholder && rawVal.length <= 200) {
+                                val dest = ep.bodyParamExamples.getOrPut(fieldKey) { LinkedHashSet() }
+                                if (dest.add(rawVal)) exampleDiscoveryCount++
+                                linkKeysInString(rawVal, ep.fullUrl)
+                            }
+                        }
+                        is JsonObject -> {
+                            if (v.isEmpty()) {
+                                if (ep.bodyParams.add(fieldKey)) exampleDiscoveryCount++
+                            } else {
+                                collectJsonBodyFields(ep, v, fieldKey, depth + 1)
+                            }
+                        }
+                        is JsonArray -> {
+                            if (ep.bodyParams.add(fieldKey)) exampleDiscoveryCount++
+                            for (item in v) {
+                                when (item) {
+                                    is JsonPrimitive -> {
+                                        if (item !is JsonNull) {
+                                            val rawVal = item.content
+                                            if (rawVal.isNotEmpty() && rawVal != "{*}" && "{*}" !in rawVal && rawVal.length <= 200) {
+                                                val dest = ep.bodyParamExamples.getOrPut(fieldKey) { LinkedHashSet() }
+                                                if (dest.add(rawVal)) exampleDiscoveryCount++
+                                            }
+                                        }
+                                    }
+                                    is JsonObject -> collectJsonBodyFields(ep, item, fieldKey, depth + 1)
+                                    else -> Unit
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            is JsonArray -> {
+                for (item in elem) {
+                    if (item is JsonObject) collectJsonBodyFields(ep, item, prefix, depth + 1)
+                }
+            }
+            else -> Unit
+        }
+    }
+
+    private fun inferJsonPrimitiveType(v: JsonPrimitive): String = when {
+        v.isString -> "string"
+        v.content == "true" || v.content == "false" -> "boolean"
+        v.content.toLongOrNull() != null -> "integer"
+        v.content.toDoubleOrNull() != null -> "number"
+        else -> "string"
+    }
+
+    private fun parseMultipartBody(ep: MutableHttpEndpoint, rawBody: String, contentTypeHint: String?) {
+        val boundary = contentTypeHint
+            ?.let { MULTIPART_BOUNDARY_REGEX.find(it)?.groupValues?.getOrNull(1)?.trim('"') }
+            ?: rawBody.lineSequence().firstOrNull { it.startsWith("--") && it.length > 2 }?.removePrefix("--")?.trim()
+            ?: return
+        val parts = rawBody.split("--$boundary")
+        for (part in parts) {
+            val trimmedPart = part.trim()
+            if (trimmedPart.isEmpty() || trimmedPart == "--") continue
+            val sepCrlf = trimmedPart.indexOf("\r\n\r\n")
+            val sepLf = if (sepCrlf < 0) trimmedPart.indexOf("\n\n") else -1
+            val headerSection = when {
+                sepCrlf >= 0 -> trimmedPart.substring(0, sepCrlf)
+                sepLf >= 0 -> trimmedPart.substring(0, sepLf)
+                else -> trimmedPart
+            }
+            val bodySection = when {
+                sepCrlf >= 0 -> trimmedPart.substring(sepCrlf + 4).trim()
+                sepLf >= 0 -> trimmedPart.substring(sepLf + 2).trim()
+                else -> ""
+            }
+            val name = MULTIPART_NAME_REGEX.find(headerSection)?.groupValues?.getOrNull(1) ?: continue
+            if (name.isBlank() || "{*}" in name) continue
+            if (ep.bodyParams.add(name)) exampleDiscoveryCount++
+            if (bodySection.isNotEmpty() && bodySection != "{*}" && "{*}" !in bodySection &&
+                bodySection.length <= 200 && bodySection.none { it.code < 0x09 || (it.code in 0x0E..0x1F) }
+            ) {
+                val dest = ep.bodyParamExamples.getOrPut(name) { LinkedHashSet() }
+                if (dest.add(bodySection)) exampleDiscoveryCount++
+                linkKeysInString(bodySection, ep.fullUrl)
+            }
+        }
+    }
+
+    private fun decodeFormComponent(s: String): String = try {
+        URLDecoder.decode(s, "UTF-8")
+    } catch (_: IllegalArgumentException) {
+        s
     }
 
     fun snapshotApiEndpoints(): List<ApiEndpoint> {
@@ -727,7 +1044,12 @@ class DataAndApiObserver(
                     headerParams = e.headerParams.toList(),
                     hasBody = e.hasBody,
                     queryParamExamples = e.queryParamExamples.mapValues { it.value.toList() },
-                    headerParamExamples = e.headerParamExamples.mapValues { it.value.toList() }
+                    headerParamExamples = e.headerParamExamples.mapValues { it.value.toList() },
+                    bodyParams = e.bodyParams.toList(),
+                    bodyParamExamples = e.bodyParamExamples.mapValues { it.value.toList() },
+                    bodyParamTypes = e.bodyParamTypes.toMap(),
+                    bodyContentType = e.bodyContentType,
+                    bodyExamples = e.bodyExamples.toList()
                 )
             )
         }
@@ -741,6 +1063,9 @@ class DataAndApiObserver(
 
     companion object {
         private val HTTP_WIRE_REQUEST_REGEX = Regex("(GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS)\\s+(\\S+)\\s+HTTP/1\\.[01]")
+        private val FORM_BODY_REGEX = Regex("^[A-Za-z0-9_.\\-%\\[\\]]+=[^&\\s]*(?:&[A-Za-z0-9_.\\-%\\[\\]]+=[^&\\s]*)*$")
+        private val MULTIPART_BOUNDARY_REGEX = Regex("boundary=([^;\\s]+)", RegexOption.IGNORE_CASE)
+        private val MULTIPART_NAME_REGEX = Regex("""name="([^"]+)"""")
         private val GOOGLE_API_KEY_REGEX = Regex("^AIza[0-9A-Za-z_-]{35}$")
         private val STRIPE_KEY_REGEX = Regex("^(?:sk|pk|rk)_(?:live|test)_[0-9a-zA-Z]{24,}$")
         private val SLACK_TOKEN_REGEX = Regex("^xox[baprs]-[0-9a-zA-Z-]{10,}$")

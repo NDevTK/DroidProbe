@@ -46,15 +46,20 @@ fun SuggestableTextField(
         )
     } else {
         var expanded by remember { mutableStateOf(false) }
+        var isFiltering by remember { mutableStateOf(false) }
 
         ExposedDropdownMenuBox(
             expanded = expanded,
-            onExpandedChange = { expanded = it }
+            onExpandedChange = {
+                expanded = it
+                if (it) isFiltering = false
+            }
         ) {
             OutlinedTextField(
                 value = value,
                 onValueChange = {
                     onValueChange(it)
+                    isFiltering = true
                     expanded = true
                 },
                 label = { Text(label) },
@@ -68,14 +73,21 @@ fun SuggestableTextField(
                 keyboardOptions = KeyboardOptions(keyboardType = keyboardType)
             )
 
-            // Filter suggestions based on current text
-            val filtered = if (value.isBlank()) suggestedValues
-            else suggestedValues.filter { it.contains(value, ignoreCase = true) }
+            // Show all discovered values when opening the dropdown or when the current value
+            // already matches a suggestion; only filter while actively typing a partial value.
+            val filtered = if (!isFiltering || value.isBlank() || suggestedValues.any { it.equals(value, ignoreCase = true) }) {
+                suggestedValues
+            } else {
+                suggestedValues.filter { it.contains(value, ignoreCase = true) }
+            }
 
             if (filtered.isNotEmpty()) {
                 ExposedDropdownMenu(
                     expanded = expanded,
-                    onDismissRequest = { expanded = false }
+                    onDismissRequest = {
+                        expanded = false
+                        isFiltering = false
+                    }
                 ) {
                     filtered.forEach { suggestion ->
                         DropdownMenuItem(
@@ -83,6 +95,7 @@ fun SuggestableTextField(
                             onClick = {
                                 onValueChange(suggestion)
                                 expanded = false
+                                isFiltering = false
                             }
                         )
                     }

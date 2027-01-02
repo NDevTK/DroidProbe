@@ -316,13 +316,28 @@ class ApiExplorerViewModel(
         val defaults = method.parameters.mapValues { (_, param) ->
             param.default ?: ""
         }
+        val hasBodyParams = method.parameters.values.any { it.location == "body" }
+        val initialBody = when {
+            hasBodyParams -> fetcher.buildRequestBodyFromParams(method, defaults)
+            method.bodyExamples.isNotEmpty() -> method.bodyExamples.first()
+            else -> ""
+        }
         _uiState.update {
-            it.copy(selectedMethod = method, paramValues = defaults, requestBody = "", executionResult = null)
+            it.copy(selectedMethod = method, paramValues = defaults, requestBody = initialBody, executionResult = null)
         }
     }
 
     fun updateParam(name: String, value: String) {
-        _uiState.update { it.copy(paramValues = it.paramValues + (name to value)) }
+        _uiState.update { state ->
+            val updatedParams = state.paramValues + (name to value)
+            val method = state.selectedMethod
+            val updatedBody = if (method != null && method.parameters[name]?.location == "body") {
+                fetcher.buildRequestBodyFromParams(method, updatedParams)
+            } else {
+                state.requestBody
+            }
+            state.copy(paramValues = updatedParams, requestBody = updatedBody)
+        }
     }
 
     fun updateRequestBody(body: String) {
@@ -336,7 +351,8 @@ class ApiExplorerViewModel(
 
         viewModelScope.launch {
             _uiState.update { it.copy(isExecuting = true, executionResult = null) }
-            val body = if (method.httpMethod in listOf("POST", "PUT", "PATCH") && state.requestBody.isNotBlank()) {
+            val canSendBody = method.hasBody || method.httpMethod in listOf("POST", "PUT", "PATCH")
+            val body = if (canSendBody && state.requestBody.isNotBlank()) {
                 state.requestBody
             } else null
 

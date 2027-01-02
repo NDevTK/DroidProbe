@@ -60,6 +60,7 @@ class UnifiedEngine(
     private val scheduledInflatedFragments = HashSet<Long>(64)
     private val scheduledClickListeners = HashSet<Long>(128)
     private val scheduledProxies = HashSet<Long>(128)
+    private val publishedEnumClasses = HashSet<Int>(64)
     private val asyncEpByTarget = HashMap<Long, EntrypointQueue>(64)
 
     private val arrayOobClassId = source.internClassId("Ljava/lang/ArrayIndexOutOfBoundsException;")
@@ -114,20 +115,24 @@ class UnifiedEngine(
      */
     fun stepQuantum(): Boolean {
         // 1. Drain high-priority metadata-only class scans (depth <= 1: manifest components,
-        //    security callbacks, Retrofit interfaces, @JavascriptInterface, layouts, touched classes).
+        //    security callbacks, bootclasspath network types, @JavascriptInterface, layouts, touched classes).
         val hiScan = pollNextScanItem(maxDepth = 1)
         if (hiScan != null) {
             scanClass(hiScan.classId)
             return true
         }
 
-        // 2. Interleave 1 background metadata-only class scan every EXEC_QUANTA_PER_BG_SCAN
-        //    execution quanta so background discovery never freezes active execution.
+        // 2. Interleave a small batch of background metadata-only class scans every EXEC_QUANTA_PER_BG_SCAN
+        //    execution quanta so large multi-DEX APKs discover all classes rapidly without freezing active execution.
         if (execQuantaSinceBgScan >= EXEC_QUANTA_PER_BG_SCAN) {
-            val bgScan = pollNextScanItem(maxDepth = Int.MAX_VALUE)
-            if (bgScan != null) {
-                execQuantaSinceBgScan = 0
+            var scanned = 0
+            while (scanned < BG_SCAN_BATCH) {
+                val bgScan = pollNextScanItem(maxDepth = Int.MAX_VALUE) ?: break
                 scanClass(bgScan.classId)
+                scanned++
+            }
+            if (scanned > 0) {
+                execQuantaSinceBgScan = 0
                 return true
             }
         }
@@ -370,11 +375,35 @@ class UnifiedEngine(
         val isAsyncOrView = !isUnregisteredManifestComp && !isManifestSuper && isAsyncOrViewType(classId)
         val isStandaloneLibMode = !resources.hasManifestComponents && !hasMainMethod
 
-        val declaredSigs = HashSet<Int>(clsMeta.methodIds.size * 2)
-        for (mid in clsMeta.methodIds) {
+        val canHaveNetSignal = !isManifestSuper && !isUnregisteredManifestComp
+        val methodIds = clsMeta.methodIds
+        val netFlags = IntArray(methodIds.size)
+        var classHasStaticUrl = canHaveNetSignal &&
+            clsMeta.staticInitialValues.values.any { it is String && DexBytecodeSource.isHttpUrlLiteral(it) }
+        var classHasNetSignal = classHasStaticUrl
+        if (canHaveNetSignal) {
+            for (i in methodIds.indices) {
+                val mid = methodIds[i]
+                val mm = source.methodMeta(mid)
+                if (!mm.hasImplementation) continue
+                val f = source.bootNetworkSignalFlags(mid)
+                if (f != 0) {
+                    netFlags[i] = f
+                    classHasNetSignal = true
+                    if (mm.isClinit && (f and DexBytecodeSource.SIGNAL_HTTP_URL) != 0) {
+                        classHasStaticUrl = true
+                    }
+                }
+            }
+        }
+
+        val declaredSigs = HashSet<Int>(methodIds.size * 2)
+        for (i in methodIds.indices) {
+            val mid = methodIds[i]
             declaredSigs.add(source.methodSigId(mid))
             val mm = source.methodMeta(mid)
             if (!mm.hasImplementation) continue
+            val hasNetSig = netFlags[i] != 0
 
             val isMain = mm.name == "main" && mm.isStatic &&
                 (mm.paramDescriptors.isEmpty() || (mm.paramDescriptors.size == 1 && mm.paramDescriptors[0] == "[Ljava/lang/String;"))
@@ -415,22 +444,21 @@ class UnifiedEngine(
                 mm.isClinit ->
                     enqueueEntrypoint(
                         mid,
-                        if (source.hasBootNetworkOrUrlSignal(mid)) SchedGroup.HELPER else SchedGroup.BACKGROUND,
+                        if (hasNetSig || classHasNetSignal) SchedGroup.NETWORK else SchedGroup.BACKGROUND,
                         emitSinks = false,
                         receiverClassId = classId,
                         skipIfCalledAsCallee = true,
                         isClinitRoot = true
                     )
-                !isManifestSuper && !isUnregisteredManifestComp && !mm.isConstructor &&
-                    source.hasBootNetworkOrUrlSignal(mid) ->
+                canHaveNetSignal && !mm.isConstructor && (hasNetSig || classHasStaticUrl) ->
                     enqueueEntrypoint(
                         mid,
-                        SchedGroup.HELPER,
+                        SchedGroup.NETWORK,
                         emitSinks = false,
                         receiverClassId = classId,
-                        skipIfCalledAsCallee = true
+                        skipIfCalledAsCallee = !mm.isPublic
                     )
-                !isManifestSuper && !mm.isConstructor && mm.isPublic ->
+                !isManifestSuper && !mm.isConstructor && (mm.isPublic || classHasNetSignal) ->
                     enqueueEntrypoint(
                         mid,
                         SchedGroup.BACKGROUND,
@@ -639,6 +667,7 @@ class UnifiedEngine(
         var messageParamReg = -1
         var prefKeyParamReg = -1
         var savedStateBundleReg = -1
+        var enumParamRegs: ArrayList<Pair<Int, Int>>? = null
 
         for ((pIdx, pDesc) in meta.paramDescriptors.withIndex()) {
             if (wordIdx >= ir.paramRegs.size) break
@@ -668,6 +697,12 @@ class UnifiedEngine(
                     )
                     initHeap = updatedHeap
                     slots[reg] = pv
+                    if (snapshot == null && pDesc.startsWith("L") && pDesc.endsWith(";")) {
+                        val pCid = source.classIdOf(pDesc)
+                        if (pCid >= 0 && source.isDefinedInDex(pCid) && source.isSubclassOf(pCid, "Ljava/lang/Enum;")) {
+                            (enumParamRegs ?: ArrayList<Pair<Int, Int>>(2).also { enumParamRegs = it }).add(reg to pCid)
+                        }
+                    }
                 }
                 if (isHandler && meta.name == "handleMessage" && pDesc == "Landroid/os/Message;") {
                     messageParamReg = reg
@@ -730,6 +765,41 @@ class UnifiedEngine(
             val facts = channels.registerReader(ChannelStore.prefChangedKey(classId), cont)
             if (facts.isNotEmpty()) {
                 deliverNextFromList(cont, facts, 0)
+            }
+        }
+
+        // Lazily deliver every concrete enum constant for DEX-defined enum parameters
+        if (enumParamRegs != null) {
+            val runPreInitFlag = !meta.isStatic && !meta.isConstructor && !meta.isClinit && snapshot == null && entryThisId >= 0
+            for ((enumReg, enumCid) in enumParamRegs) {
+                val cont = ChannelContinuation.EntryParam(
+                    ep = ep,
+                    ir = ir,
+                    baseRegs = rootRegs,
+                    baseHeap = initHeap,
+                    initStatics = initStatics,
+                    initClasses = initClasses,
+                    nextAllocId = nextAlloc,
+                    entryThisId = entryThisId,
+                    paramReg = enumReg,
+                    runPreInit = runPreInitFlag
+                )
+                val facts = channels.registerReader(ChannelStore.enumConstKey(enumCid), cont)
+                if (facts.isNotEmpty()) {
+                    deliverNextFromList(cont, facts, 0)
+                } else if (enumCid !in clinitCache) {
+                    val enumClinitMid = source.getClinitMethodId(enumCid)
+                    if (enumClinitMid >= 0) {
+                        enqueueEntrypoint(
+                            methodId = enumClinitMid,
+                            group = ep.group,
+                            emitSinks = false,
+                            receiverClassId = enumCid,
+                            skipIfCalledAsCallee = true,
+                            isClinitRoot = true
+                        )
+                    }
+                }
             }
         }
 
@@ -2527,7 +2597,7 @@ class UnifiedEngine(
                             )
                             enqueueEntrypoint(
                                 methodId = handlerMid,
-                                group = SchedGroup.CALLBACK,
+                                group = SchedGroup.NETWORK,
                                 emitSinks = false,
                                 receiverClassId = hCid,
                                 snapshot = snap
@@ -2800,7 +2870,15 @@ class UnifiedEngine(
                 }
             }
         }
-        val (targets, linkageErrCid) = resolveDexTargetsOrError(kind, ins.refId, callerClassId, logicalArgs, pInvoke.heap)
+        val expectedCastCid = if (kind == InvokeKind.VIRTUAL || kind == InvokeKind.INTERFACE) {
+            val instrs = pInvoke.ir.instructions
+            val mr = instrs.getOrNull(pc + 1)
+            val cc = instrs.getOrNull(pc + 2)
+            if (mr != null && mr.op == IrOp.MOVE_RESULT && cc != null && cc.op == IrOp.CHECK_CAST && cc.regA == mr.regA) {
+                cc.refId
+            } else -1
+        } else -1
+        val (targets, linkageErrCid) = resolveDexTargetsOrError(kind, ins.refId, callerClassId, logicalArgs, pInvoke.heap, expectedCastCid)
         if (linkageErrCid >= 0) {
             return throwBootException(ep, pInvoke, pc, linkageErrCid)
         }
@@ -2892,7 +2970,8 @@ class UnifiedEngine(
         calleeMethodId: Int,
         callerClassId: Int,
         args: List<SymVal>,
-        heap: PersistentIntMap<HeapObj>
+        heap: PersistentIntMap<HeapObj>,
+        expectedCastCid: Int = -1
     ): Pair<IntArray, Int> {
         val mMeta = source.methodMeta(calleeMethodId)
         val sigId = source.methodSigId(calleeMethodId)
@@ -2973,7 +3052,8 @@ class UnifiedEngine(
                         }
                     }
                 }
-                // Zero MAX_POLY_TARGETS cap: return ALL concrete implementations, instantiated classes prioritized first!
+                // Zero MAX_POLY_TARGETS cap: return ALL concrete implementations, prioritized soundly by
+                // post-invoke CHECK_CAST type affinity, class instantiation, and bounded method size!
                 val searchBaseCid = if (recvCid >= 0 && source.isSubclassOfId(recvCid, mMeta.definingClassId)) {
                     recvCid
                 } else {
@@ -2981,14 +3061,31 @@ class UnifiedEngine(
                 }
                 val all = source.resolveAllConcreteImplementations(searchBaseCid, sigId)
                 if (all.size <= 1) return all to -1
-                all.sortedBy { mid ->
-                    val cid = source.methodMeta(mid).definingClassId
-                    when {
-                        cid == mMeta.definingClassId -> 0
-                        channels.isInstantiated(cid) -> 1
-                        else -> 2
-                    }
-                }.toIntArray() to -1
+                all.sortedWith(
+                    compareBy<Int>(
+                        { mid ->
+                            if (expectedCastCid >= 0) {
+                                val mm = source.methodMeta(mid)
+                                val retCid = if (mm.returnDescriptor != "Ljava/lang/Object;") source.classIdOf(mm.returnDescriptor) else -1
+                                when {
+                                    retCid >= 0 && source.isSubclassOfId(retCid, expectedCastCid) -> 0
+                                    source.classReferencesType(mm.definingClassId, expectedCastCid) -> 1
+                                    source.methodApproxInstructionCount(mid) <= 12 -> 2
+                                    else -> 3
+                                }
+                            } else 0
+                        },
+                        { mid ->
+                            val cid = source.methodMeta(mid).definingClassId
+                            when {
+                                cid == mMeta.definingClassId -> 0
+                                channels.isInstantiated(cid) -> 1
+                                else -> 2
+                            }
+                        },
+                        { mid -> source.methodApproxInstructionCount(mid) }
+                    )
+                ).toIntArray() to -1
             }
         }
     }
@@ -3907,6 +4004,9 @@ class UnifiedEngine(
 
         if (parent == null) {
             completedPathCount++
+            if (isNormalReturn && meta.isClinit) {
+                publishEnumConstantsIfEnum(ep.rootClassId, path.statics, path.heap, path.channelHops)
+            }
             if (isNormalReturn && returnVal.objId >= 0 && meta.name == "onBind" &&
                 source.isSubclassOf(ep.rootClassId, "Landroid/app/Service;")
             ) {
@@ -3948,6 +4048,9 @@ class UnifiedEngine(
 
         // Capture global <clinit> snapshot on first clean return and clear in-progress marker
         if (parent.isClinit) {
+            if (isNormalReturn) {
+                publishEnumConstantsIfEnum(parent.clinitClassId, path.statics, path.heap, path.channelHops)
+            }
             val cryptoUnchanged = parent.clinitEntryCryptoState == null || path.cryptoState == parent.clinitEntryCryptoState
             if (isNormalReturn && parent.clinitClassId !in clinitCache && cryptoUnchanged) {
                 val fids = parent.clinitWrittenFids
@@ -4690,6 +4793,28 @@ class UnifiedEngine(
         if (receiverClassId >= 0) {
             // Also publish to wildcard (-1) receiver class within the same owner scope
             publishChannel(ChannelStore.fieldKey(fieldId, -1, ownerScopeId), value, heap, sourceHops)
+        }
+    }
+
+    private fun publishEnumConstantsIfEnum(
+        enumCid: Int,
+        statics: PersistentIntMap<SymVal>,
+        heap: PersistentIntMap<HeapObj>,
+        channelHops: Int
+    ) {
+        if (enumCid < 0 || !source.isDefinedInDex(enumCid)) return
+        if (!source.isSubclassOf(enumCid, "Ljava/lang/Enum;")) return
+        if (!publishedEnumClasses.add(enumCid)) return
+        val meta = source.classMeta(enumCid)
+        val enumDesc = meta.descriptor
+        val key = ChannelStore.enumConstKey(enumCid)
+        for (fid in meta.fieldIds) {
+            val fm = source.fieldMeta(fid)
+            if (!fm.isStatic || fm.typeDescriptor != enumDesc || fm.name.startsWith("\$")) continue
+            val v = statics[fid] ?: continue
+            if (v.objId >= 0) {
+                publishChannel(key, v, heap, channelHops)
+            }
         }
     }
 
@@ -5467,7 +5592,8 @@ class UnifiedEngine(
 
     private enum class SchedGroup(val invWeight: Long) {
         PRIMARY(1L),
-        CALLBACK(2L),
+        NETWORK(2L),
+        CALLBACK(3L),
         HELPER(8L),
         BACKGROUND(16L)
     }
@@ -5888,6 +6014,7 @@ class UnifiedEngine(
     companion object {
         private const val QUANTUM_STEPS = 128
         private const val EXEC_QUANTA_PER_BG_SCAN = 2
+        private const val BG_SCAN_BATCH = 8
         private const val CHANNEL_HOP_STEPS = 16L
         private const val CHOICE_RANK_STEPS = 8L
         private const val REVISIT_PENALTY_STEPS = 32L
