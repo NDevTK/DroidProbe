@@ -428,20 +428,8 @@ data class HeapObj(
     override fun hashCode(): Int {
         var h = cachedHash
         if (h == 0) {
-            h = concreteClassId
-            h = 31 * h + fields.hashCode()
-            h = 31 * h + arrayElems.hashCode()
-            h = 31 * h + (arrayUnknown?.hashCode() ?: 0)
-            h = 31 * h + (arrayLength ?: -1)
-            h = 31 * h + mapEntries.hashCode()
-            h = 31 * h + (mapUnknown?.hashCode() ?: 0)
-            h = 31 * h + listEntries.hashCode()
-            h = 31 * h + (listUnknown?.hashCode() ?: 0)
-            h = 31 * h + taint.hashCode()
-            h = 31 * h + sourceTags.hashCode()
-            h = 31 * h + (stringContent?.hashCode() ?: 0)
-            h = 31 * h + flags
-            h = 31 * h + (cryptoAlgo?.hashCode() ?: 0)
+            if (!fpComputed) computeFp()
+            h = (_fpHi xor (_fpHi ushr 32) xor _fpLo xor (_fpLo ushr 32)).toInt()
             if (h == 0) h = 1
             cachedHash = h
         }

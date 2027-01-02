@@ -326,37 +326,72 @@ class RuntimeModels(
         var heap: PersistentIntMap<HeapObj>,
         var statics: PersistentIntMap<SymVal>,
         var crypto: PathCryptoState,
-        val published: MutableList<Pair<ChannelStore.ChannelKey, SymVal>> = ArrayList(),
-        val readKeys: MutableList<ChannelStore.ChannelKey> = ArrayList(),
         var readBaseTaint: Long = 0L,
         var readBaseTag: String? = null,
         var readExtraKey: String? = null,
         var readOwnerClassId: Int = -1,
         var readAsIncomingParcelable: Boolean = false,
-        val wakeupPrefListeners: MutableSet<Int> = LinkedHashSet(),
         var registeredDynamicReceiverClassId: Int = -1,
         var registeredJsBridgeClassId: Int = -1,
         var registeredJsBridgeObjId: Int = -1,
         var registeredLifecycleCallbackClassId: Int = -1,
         var registeredLifecycleCallbackObjId: Int = -1,
-        val registeredCallbacks: MutableList<ModelOutcome.RegisteredCallback> = ArrayList(),
         var mayThrow: Boolean = true,
         var mayThrowArrayOob: Boolean = false,
-        var throwsClassId: Int = -1,
-        val channelBridges: MutableList<Pair<ChannelStore.ChannelKey, ChannelStore.ChannelKey>> = ArrayList(),
-        val attachedFragments: MutableList<ModelOutcome.AttachedFragment> = ArrayList(),
-        val registeredProxies: MutableList<ModelOutcome.RegisteredProxy> = ArrayList()
+        var throwsClassId: Int = -1
     ) {
+        private var _published: ArrayList<Pair<ChannelStore.ChannelKey, SymVal>>? = null
+        val published: MutableList<Pair<ChannelStore.ChannelKey, SymVal>>
+            get() = _published ?: ArrayList<Pair<ChannelStore.ChannelKey, SymVal>>(2).also { _published = it }
+        val publishedOrEmpty: List<Pair<ChannelStore.ChannelKey, SymVal>> get() = _published ?: emptyList()
+
+        private var _readKeys: ArrayList<ChannelStore.ChannelKey>? = null
+        val readKeys: MutableList<ChannelStore.ChannelKey>
+            get() = _readKeys ?: ArrayList<ChannelStore.ChannelKey>(2).also { _readKeys = it }
+        val readKeysOrEmpty: List<ChannelStore.ChannelKey> get() = _readKeys ?: emptyList()
+
+        private var _wakeupPrefListeners: LinkedHashSet<Int>? = null
+        val wakeupPrefListeners: MutableSet<Int>
+            get() = _wakeupPrefListeners ?: LinkedHashSet<Int>(2).also { _wakeupPrefListeners = it }
+        val wakeupPrefListenersOrEmpty: Set<Int> get() = _wakeupPrefListeners ?: emptySet()
+
+        private var _registeredCallbacks: ArrayList<ModelOutcome.RegisteredCallback>? = null
+        val registeredCallbacks: MutableList<ModelOutcome.RegisteredCallback>
+            get() = _registeredCallbacks ?: ArrayList<ModelOutcome.RegisteredCallback>(2).also { _registeredCallbacks = it }
+        val registeredCallbacksOrEmpty: List<ModelOutcome.RegisteredCallback> get() = _registeredCallbacks ?: emptyList()
+
+        private var _channelBridges: ArrayList<Pair<ChannelStore.ChannelKey, ChannelStore.ChannelKey>>? = null
+        val channelBridges: MutableList<Pair<ChannelStore.ChannelKey, ChannelStore.ChannelKey>>
+            get() = _channelBridges ?: ArrayList<Pair<ChannelStore.ChannelKey, ChannelStore.ChannelKey>>(2).also { _channelBridges = it }
+        val channelBridgesOrEmpty: List<Pair<ChannelStore.ChannelKey, ChannelStore.ChannelKey>> get() = _channelBridges ?: emptyList()
+
+        private var _attachedFragments: ArrayList<ModelOutcome.AttachedFragment>? = null
+        val attachedFragments: MutableList<ModelOutcome.AttachedFragment>
+            get() = _attachedFragments ?: ArrayList<ModelOutcome.AttachedFragment>(2).also { _attachedFragments = it }
+        val attachedFragmentsOrEmpty: List<ModelOutcome.AttachedFragment> get() = _attachedFragments ?: emptyList()
+
+        private var _registeredProxies: ArrayList<ModelOutcome.RegisteredProxy>? = null
+        val registeredProxies: MutableList<ModelOutcome.RegisteredProxy>
+            get() = _registeredProxies ?: ArrayList<ModelOutcome.RegisteredProxy>(2).also { _registeredProxies = it }
+        val registeredProxiesOrEmpty: List<ModelOutcome.RegisteredProxy> get() = _registeredProxies ?: emptyList()
+
         fun updateObj(objId: Int, fn: (HeapObj) -> HeapObj) {
             if (objId < 0) return
             val prev = heap[objId] ?: return
-            heap = heap.put(objId, fn(prev))
+            val next = fn(prev)
+            if (next !== prev) {
+                heap = heap.put(objId, next)
+            }
         }
 
         fun updateOrCreateObj(objId: Int, defaultClassId: Int, fn: (HeapObj) -> HeapObj) {
             if (objId < 0) return
-            val prev = heap[objId] ?: HeapObj(concreteClassId = defaultClassId)
-            heap = heap.put(objId, fn(prev))
+            val prev = heap[objId]
+            val base = prev ?: HeapObj(concreteClassId = defaultClassId)
+            val next = fn(base)
+            if (prev == null || next !== prev) {
+                heap = heap.put(objId, next)
+            }
         }
     }
 
@@ -401,25 +436,25 @@ class RuntimeModels(
                 heap = ctx.heap,
                 statics = ctx.statics,
                 cryptoState = ctx.crypto,
-                publishedChannels = ctx.published,
-                readChannelKeys = ctx.readKeys,
+                publishedChannels = ctx.publishedOrEmpty,
+                readChannelKeys = ctx.readKeysOrEmpty,
                 readBaseTaint = ctx.readBaseTaint,
                 readBaseTag = ctx.readBaseTag,
                 readExtraKey = ctx.readExtraKey,
                 readOwnerClassId = ctx.readOwnerClassId,
                 readAsIncomingParcelable = ctx.readAsIncomingParcelable,
-                wakeupPrefListeners = ctx.wakeupPrefListeners,
+                wakeupPrefListeners = ctx.wakeupPrefListenersOrEmpty,
                 registeredDynamicReceiverClassId = ctx.registeredDynamicReceiverClassId,
                 registeredJsBridgeClassId = ctx.registeredJsBridgeClassId,
                 registeredJsBridgeObjId = ctx.registeredJsBridgeObjId,
                 registeredLifecycleCallbackClassId = ctx.registeredLifecycleCallbackClassId,
                 registeredLifecycleCallbackObjId = ctx.registeredLifecycleCallbackObjId,
-                registeredCallbacks = ctx.registeredCallbacks,
+                registeredCallbacks = ctx.registeredCallbacksOrEmpty,
                 mayThrow = ctx.mayThrow,
                 mayThrowArrayOob = ctx.mayThrowArrayOob,
-                channelBridges = ctx.channelBridges,
-                attachedFragments = ctx.attachedFragments,
-                registeredProxies = ctx.registeredProxies
+                channelBridges = ctx.channelBridgesOrEmpty,
+                attachedFragments = ctx.attachedFragmentsOrEmpty,
+                registeredProxies = ctx.registeredProxiesOrEmpty
             )
         }
 
@@ -436,41 +471,29 @@ class RuntimeModels(
                 heap = ctx.heap,
                 statics = ctx.statics,
                 cryptoState = ctx.crypto,
-                publishedChannels = ctx.published,
-                readChannelKeys = ctx.readKeys,
+                publishedChannels = ctx.publishedOrEmpty,
+                readChannelKeys = ctx.readKeysOrEmpty,
                 readBaseTaint = ctx.readBaseTaint,
                 readBaseTag = ctx.readBaseTag,
                 readExtraKey = ctx.readExtraKey,
                 readOwnerClassId = ctx.readOwnerClassId,
                 readAsIncomingParcelable = ctx.readAsIncomingParcelable,
-                wakeupPrefListeners = ctx.wakeupPrefListeners,
+                wakeupPrefListeners = ctx.wakeupPrefListenersOrEmpty,
                 registeredDynamicReceiverClassId = ctx.registeredDynamicReceiverClassId,
                 registeredJsBridgeClassId = ctx.registeredJsBridgeClassId,
                 registeredJsBridgeObjId = ctx.registeredJsBridgeObjId,
                 registeredLifecycleCallbackClassId = ctx.registeredLifecycleCallbackClassId,
                 registeredLifecycleCallbackObjId = ctx.registeredLifecycleCallbackObjId,
-                registeredCallbacks = ctx.registeredCallbacks,
+                registeredCallbacks = ctx.registeredCallbacksOrEmpty,
                 mayThrow = ctx.mayThrow,
                 mayThrowArrayOob = ctx.mayThrowArrayOob,
-                channelBridges = ctx.channelBridges,
-                attachedFragments = ctx.attachedFragments,
-                registeredProxies = ctx.registeredProxies
+                channelBridges = ctx.channelBridgesOrEmpty,
+                attachedFragments = ctx.attachedFragmentsOrEmpty,
+                registeredProxies = ctx.registeredProxiesOrEmpty
             )
         }
 
-        // ==================== 1. String & CharSequence ====================
-        if (dc == "Ljava/lang/String;" || dc == "Ljava/lang/CharSequence;") {
-            val res = modelString(callerMethodId, callerClassId, mn, isStaticInvoke, params, args, ctx, allocSiteId)
-            if (res != null) return emitOne(res)
-        }
-
-        // ==================== 2. StringBuilder / StringBuffer ====================
-        if (dc == "Ljava/lang/StringBuilder;" || dc == "Ljava/lang/StringBuffer;") {
-            val res = modelStringBuilder(dc, mn, params, args, ctx, allocSiteId)
-            if (res != null) return emitOne(res)
-        }
-
-        // ==================== 3. Object, Enum & Boxed Primitives ====================
+        // ==================== 0. O(1) Hot Bootclasspath Dispatch ====================
         if (!isStaticInvoke && mn == "clone" && params.isEmpty()) {
             val recv = args.firstOrNull()
             val srcObj = if (recv != null && recv.objId >= 0) ctx.heap[recv.objId] else null
@@ -481,6 +504,34 @@ class RuntimeModels(
             }
             return emitOne(recv ?: SymVal.UNKNOWN)
         }
+        when (dc) {
+            "Ljava/lang/String;", "Ljava/lang/CharSequence;" -> {
+                modelString(callerMethodId, callerClassId, mn, isStaticInvoke, params, args, ctx, allocSiteId)?.let { return emitOne(it) }
+            }
+            "Ljava/lang/StringBuilder;", "Ljava/lang/StringBuffer;" -> {
+                modelStringBuilder(dc, mn, params, args, ctx, allocSiteId)?.let { return emitOne(it) }
+            }
+            "Ljava/lang/Integer;", "Ljava/lang/Long;", "Ljava/lang/Boolean;", "Ljava/lang/Character;",
+            "Ljava/lang/Byte;", "Ljava/lang/Short;", "Ljava/lang/Float;", "Ljava/lang/Double;",
+            "Ljava/lang/Math;", "Ljava/lang/StrictMath;", "Ljava/lang/System;" -> {
+                modelBoxedMathArraySystem(dc, mn, isStaticInvoke, params, args, ctx, allocSiteId, ::emitOne)?.let { return it }
+            }
+            "Ljava/util/HashMap;", "Ljava/util/LinkedHashMap;", "Ljava/util/TreeMap;", "Ljava/util/Map;",
+            "Ljava/util/concurrent/ConcurrentHashMap;", "Ljava/util/Hashtable;", "Ljava/util/IdentityHashMap;",
+            "Ljava/util/WeakHashMap;", "Ljava/util/AbstractMap;", "Ljava/util/SortedMap;",
+            "Ljava/util/NavigableMap;", "Ljava/util/concurrent/ConcurrentMap;" -> {
+                modelMap(mn, params, args, ctx, allocSiteId)?.let { return emitMany(it) }
+            }
+            "Ljava/util/ArrayList;", "Ljava/util/LinkedList;", "Ljava/util/List;",
+            "Ljava/util/HashSet;", "Ljava/util/LinkedHashSet;", "Ljava/util/TreeSet;",
+            "Ljava/util/Set;", "Ljava/util/Collection;", "Ljava/util/ArrayDeque;",
+            "Ljava/util/Vector;", "Ljava/util/Stack;", "Ljava/util/AbstractList;",
+            "Ljava/util/AbstractSet;", "Ljava/util/AbstractCollection;" -> {
+                modelList(dc, mn, params, args, ctx, allocSiteId, ::emitMany)?.let { return it }
+            }
+        }
+
+        // ==================== 3. Object, Enum & Boxed Primitives ====================
         if (dc == "Ljava/lang/Object;" && mn == "<init>") {
             ctx.mayThrow = false
             return emitOne(SymVal.UNKNOWN)
@@ -800,14 +851,23 @@ class RuntimeModels(
                             )
                             return emitOne(SymVal.obj(id, srcObj.taint).copy(sourceTags = srcObj.sourceTags))
                         }
-                        ctx.heap = ctx.heap.put(id, srcObj.copy(concreteClassId = outCid, flags = ObjFlags.FRESH_LOCAL_NEW))
+                        ctx.heap = ctx.heap.put(
+                            id,
+                            srcObj.copy(
+                                concreteClassId = outCid,
+                                arrayLength = null,
+                                arrayUnknown = srcObj.arrayUnknown ?: SymVal(taint = srcObj.taint, sourceTags = srcObj.sourceTags),
+                                flags = ObjFlags.FRESH_LOCAL_NEW
+                            )
+                        )
                         return emitOne(SymVal.obj(id, srcObj.taint).copy(sourceTags = srcObj.sourceTags))
                     }
                     val t = DomainOps.combinedTaint(src, ctx.heap)
                     val tags = DomainOps.combinedSourceTags(src, ctx.heap)
                     val outCid = newTypeCls ?: source.classIdOf(params.firstOrNull() ?: "[B")
                     val newLen = if (fromIdx != null && toOrLen != null && toOrLen >= fromIdx) toOrLen - fromIdx else null
-                    ctx.heap = ctx.heap.put(id, HeapObj(outCid, arrayLength = newLen, taint = t, sourceTags = tags, flags = ObjFlags.FRESH_LOCAL_NEW))
+                    val unk = if (newLen == null) SymVal(taint = t, sourceTags = tags) else null
+                    ctx.heap = ctx.heap.put(id, HeapObj(outCid, arrayLength = newLen, arrayUnknown = unk, taint = t, sourceTags = tags, flags = ObjFlags.FRESH_LOCAL_NEW))
                     return emitOne(SymVal.obj(id, t).copy(sourceTags = tags))
                 }
                 "fill" -> {
@@ -7670,11 +7730,34 @@ class RuntimeModels(
                 var prev = SymVal.NULL
                 ctx.updateObj(recv.objId) { obj ->
                     if (key != null) {
-                        prev = obj.mapEntries[key] ?: obj.mapUnknown ?: SymVal.NULL
-                        obj.copy(mapEntries = obj.mapEntries + (key to v), taint = obj.taint or t, sourceTags = obj.sourceTags + tags)
+                        val existing = obj.mapEntries[key]
+                        prev = existing ?: obj.mapUnknown ?: SymVal.NULL
+                        if (existing == v &&
+                            (t and obj.taint.inv()) == 0L &&
+                            (tags.isEmpty() || obj.sourceTags.containsAll(tags))
+                        ) {
+                            obj
+                        } else {
+                            obj.copy(
+                                mapEntries = obj.mapEntries + (key to v),
+                                taint = obj.taint or t,
+                                sourceTags = if (tags.isEmpty()) obj.sourceTags else obj.sourceTags + tags
+                            )
+                        }
                     } else {
                         prev = obj.mapUnknown ?: SymVal.UNKNOWN
-                        obj.copy(mapUnknown = v, taint = obj.taint or t, sourceTags = obj.sourceTags + tags)
+                        if (obj.mapUnknown == v &&
+                            (t and obj.taint.inv()) == 0L &&
+                            (tags.isEmpty() || obj.sourceTags.containsAll(tags))
+                        ) {
+                            obj
+                        } else {
+                            obj.copy(
+                                mapUnknown = v,
+                                taint = obj.taint or t,
+                                sourceTags = if (tags.isEmpty()) obj.sourceTags else obj.sourceTags + tags
+                            )
+                        }
                     }
                 }
                 listOf(prev)
@@ -7861,7 +7944,7 @@ class RuntimeModels(
                 statics = ctx.statics,
                 cryptoState = ctx.crypto,
                 mayThrow = mayThrow,
-                registeredProxies = ctx.registeredProxies,
+                registeredProxies = ctx.registeredProxiesOrEmpty,
                 initClassId = initClassId
             )
         }
@@ -8147,8 +8230,10 @@ class RuntimeModels(
                         }
                         return handled(SymVal.NULL, mayThrow = false)
                     } else if ((source.classMeta(cid).accessFlags and 0x4000) != 0 && source.isSubclassOf(cid, "Ljava/lang/Enum;")) {
-                        val valuesSig = source.internSignature("values", emptyList(), "[$desc")
-                        val valuesMid = source.resolveConcreteMethod(cid, valuesSig)
+                        val arrDesc = "[$desc"
+                        val valuesSig = source.internSignature("values", emptyList(), arrDesc)
+                        val valuesRes = source.resolveMethodDetailed(cid, valuesSig, isInterfaceStart = false, wantStatic = true)
+                        val valuesMid = (valuesRes as? DexBytecodeSource.MethodResolution.Concrete)?.methodId ?: -1
                         if (valuesMid >= 0) {
                             return ModelOutcome.DispatchDex(
                                 targetMethodIds = intArrayOf(valuesMid),
@@ -8157,6 +8242,53 @@ class RuntimeModels(
                                 statics = ctx.statics,
                                 cryptoState = ctx.crypto
                             )
+                        }
+                        // Fallback for R8-shrunk enums whose values() method was stripped or renamed:
+                        // inspect static $VALUES array or static enum constant fields initialized by <clinit>.
+                        val clsMeta = source.classMeta(cid)
+                        for (fid in clsMeta.fieldIds) {
+                            val fm = source.fieldMeta(fid)
+                            if (fm.isStatic && fm.typeDescriptor == arrDesc) {
+                                val sv = ctx.statics[fid]
+                                val arrObj = sv?.objId?.takeIf { it >= 0 }?.let { ctx.heap[it] }
+                                if (arrObj != null && arrObj.arrayLength != null) {
+                                    val cloneId = allocSiteId()
+                                    ctx.heap = ctx.heap.put(cloneId, arrObj.copy(flags = ObjFlags.FRESH_LOCAL_NEW))
+                                    return handled(SymVal.obj(cloneId), mayThrow = false)
+                                }
+                            }
+                        }
+                        val enumFieldVals = ArrayList<Pair<Long, SymVal>>()
+                        for (fid in clsMeta.fieldIds) {
+                            val fm = source.fieldMeta(fid)
+                            if (fm.isStatic && fm.typeDescriptor == desc) {
+                                val sv = ctx.statics[fid] ?: continue
+                                if (sv.objId >= 0) {
+                                    val ord = ctx.heap[sv.objId]?.fields?.get("\$enumOrdinal")?.intVal ?: enumFieldVals.size.toLong()
+                                    enumFieldVals.add(ord to sv)
+                                }
+                            }
+                        }
+                        if (enumFieldVals.isNotEmpty()) {
+                            enumFieldVals.sortBy { it.first }
+                            val arrId = allocSiteId()
+                            var elems = PersistentIntMap.empty<SymVal>()
+                            for (i in enumFieldVals.indices) {
+                                elems = elems.put(i, enumFieldVals[i].second)
+                            }
+                            ctx.heap = ctx.heap.put(
+                                arrId,
+                                HeapObj(
+                                    concreteClassId = source.internClassId(arrDesc),
+                                    arrayElems = elems,
+                                    arrayLength = enumFieldVals.size,
+                                    flags = ObjFlags.FRESH_LOCAL_NEW
+                                )
+                            )
+                            return handled(SymVal.obj(arrId), mayThrow = false)
+                        }
+                        if (source.getClinitMethodId(cid) >= 0) {
+                            return handled(SymVal.UNKNOWN, mayThrow = false, initClassId = cid)
                         }
                     } else {
                         return handled(SymVal.NULL, mayThrow = false)

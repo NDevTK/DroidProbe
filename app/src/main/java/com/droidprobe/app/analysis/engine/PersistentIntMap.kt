@@ -64,7 +64,7 @@ class PersistentIntMap<V : Any> private constructor(
         val key: Int,
         val value: V
     ) : Node<V> {
-        override val hash: Int = (key * 31) xor value.hashCode()
+        override val hash: Int
         override val hi: Long
         override val lo: Long
 
@@ -73,10 +73,13 @@ class PersistentIntMap<V : Any> private constructor(
             if (value is Fingerprint128) {
                 hi = Hash128.mix64((k * -0x61c8864680b583ebL) xor value.fpHi)
                 lo = Hash128.mix64((k * 0x517cc1b727220a95L) xor value.fpLo)
+                hash = (hi xor (hi ushr 32) xor lo xor (lo ushr 32)).toInt()
             } else {
-                val vh = value.hashCode().toLong()
-                hi = Hash128.mix64((k shl 32) xor vh)
-                lo = Hash128.mix64((vh shl 32) xor (k * 0x517cc1b727220a95L))
+                val vh = value.hashCode()
+                val vhl = vh.toLong()
+                hi = Hash128.mix64((k shl 32) xor vhl)
+                lo = Hash128.mix64((vhl shl 32) xor (k * 0x517cc1b727220a95L))
+                hash = (key * 31) xor vh
             }
         }
     }

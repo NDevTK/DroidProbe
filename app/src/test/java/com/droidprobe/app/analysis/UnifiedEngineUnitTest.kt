@@ -1927,7 +1927,86 @@ class UnifiedEngineUnitTest {
         assertFalse(DexBytecodeSource.isRelativeApiPathLiteral("/META-INF/services/foo"))
         assertFalse(DexBytecodeSource.isRelativeApiPathLiteral("/"))
     }
+
+    @Test
+    fun `RuntimeModels dispatches static values for DEX enums in Class getEnumConstants and preserves arrayUnknown on symbolic Arrays copyOf`() {
+        val apk = File("src/test/resources/testapp.apk")
+        assertTrue(apk.exists())
+        val manifest = ManifestAnalysis("com.droidprobe.testapp", emptyList(), emptyList(), emptyList(), emptyList(), emptyList())
+        val source = DexBytecodeSource.loadFromApks(listOf(apk.absolutePath))
+        val resources = ApkResourceContext.build(listOf(apk.absolutePath), manifest, source)
+        val channels = ChannelStore()
+        val models = RuntimeModels(source, resources, channels) {}
+
+        val dexEnumCid = source.dexClassIds.firstOrNull { cid ->
+            (source.classMeta(cid).accessFlags and 0x4000) != 0 && source.isSubclassOf(cid, "Ljava/lang/Enum;")
+        }
+        assertNotNull("Expected at least one DEX-defined enum in testapp.apk", dexEnumCid)
+        val enumCid = dexEnumCid!!
+        val callerCid = source.dexClassIds.first()
+        val callerMid = source.classMeta(callerCid).methodIds.first()
+        var nextId = 900
+        val alloc = { nextId++ }
+
+        val enumRes = models.modelBootclasspathSpecific(
+            callerMethodId = callerMid,
+            callerClassId = callerCid,
+            rootMethodId = callerMid,
+            rootClassId = callerCid,
+            instrIdx = 0,
+            dc = "Ljava/lang/Class;",
+            mn = "getEnumConstants",
+            params = emptyArray(),
+            retDesc = "[Ljava/lang/Object;",
+            isStaticInvoke = false,
+            args = listOf(SymVal.classConst(enumCid)),
+            heap = PersistentIntMap.empty(),
+            statics = PersistentIntMap.empty(),
+            cryptoState = PathCryptoState.EMPTY,
+            emitSinks = false,
+            allocSiteId = alloc
+        )
+        assertTrue("Expected DispatchDex to static values() for DEX enum, got $enumRes", enumRes is ModelOutcome.DispatchDex)
+        val dispatch = enumRes as ModelOutcome.DispatchDex
+        assertEquals(1, dispatch.targetMethodIds.size)
+        val targetMeta = source.methodMeta(dispatch.targetMethodIds[0])
+        assertEquals("values", targetMeta.name)
+        assertTrue(targetMeta.isStatic)
+
+        // Arrays.copyOf(arr, unknownLen, Object[].class) must preserve arrayUnknown rather than creating an empty array
+        val srcArrId = alloc()
+        val objArrCid = source.internClassId("[Ljava/lang/Object;")
+        val initHeap = PersistentIntMap.empty<HeapObj>().put(
+            srcArrId,
+            HeapObj(concreteClassId = objArrCid, arrayLength = null, arrayUnknown = null)
+        )
+        val copyRes = models.modelBootclasspathSpecific(
+            callerMethodId = callerMid,
+            callerClassId = callerCid,
+            rootMethodId = callerMid,
+            rootClassId = callerCid,
+            instrIdx = 1,
+            dc = "Ljava/util/Arrays;",
+            mn = "copyOf",
+            params = arrayOf("[Ljava/lang/Object;", "I", "Ljava/lang/Class;"),
+            retDesc = "[Ljava/lang/Object;",
+            isStaticInvoke = true,
+            args = listOf(SymVal.obj(srcArrId), SymVal.INT_UNKNOWN, SymVal.classConst(objArrCid)),
+            heap = initHeap,
+            statics = PersistentIntMap.empty(),
+            cryptoState = PathCryptoState.EMPTY,
+            emitSinks = false,
+            allocSiteId = alloc
+        )
+        assertTrue(copyRes is ModelOutcome.Handled)
+        val h = copyRes as ModelOutcome.Handled
+        val outObj = h.heap[h.returnVals.first().objId]
+        assertNotNull(outObj)
+        assertEquals(null, outObj!!.arrayLength)
+        assertNotNull("Symbolic Arrays.copyOf must preserve non-null arrayUnknown", outObj.arrayUnknown)
+    }
 }
+
 
 
 
