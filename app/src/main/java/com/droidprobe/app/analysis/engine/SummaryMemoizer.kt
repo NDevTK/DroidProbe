@@ -18,6 +18,8 @@ import com.droidprobe.app.analysis.ir.DexBytecodeSource
  */
 internal object SummaryMemoizer {
     const val TEMPLATE_THIS_ID: Int = -2
+    private const val TEMPLATE_STATIC_BASE: Int = -10
+    private val EMPTY_INTS = IntArray(0)
 
     const val FORBIDDEN_SUMMARY_TAINT: Long =
         TaintBits.ATTACKER_MASK or TaintBits.SENSITIVE_DATA_MASK or TaintBits.SENSITIVE_KEY_LITERAL
@@ -57,6 +59,7 @@ internal object SummaryMemoizer {
         val thisFieldsWritten: Map<String, SymVal>,
         val writtenStatics: List<Pair<Int, SymVal>>,
         val templateObjs: Array<HeapObj>,
+        val staticRefFids: IntArray,
         val initClasses: IntArray,
         val fpHi: Long,
         val fpLo: Long
@@ -76,6 +79,20 @@ internal object SummaryMemoizer {
             return true
         }
 
+        fun matchesCaller(
+            source: DexBytecodeSource,
+            receiverClassId: Int,
+            baseStatics: PersistentIntMap<SymVal>,
+            baseHeap: PersistentIntMap<HeapObj>
+        ): Boolean {
+            if (!matchesReceiver(source, receiverClassId)) return false
+            for (fid in staticRefFids) {
+                val sv = baseStatics[fid] ?: return false
+                if (sv.objId < 0 || sv.objId !in baseHeap) return false
+            }
+            return true
+        }
+
         override fun equals(other: Any?): Boolean {
             if (this === other) return true
             if (other !is MethodReturnSummary) return false
@@ -88,7 +105,7 @@ internal object SummaryMemoizer {
     class SummaryEntry(
         val key: SummaryKey,
         val ownerEpId: Long,
-        val ownerDepth: Int,
+        val ownerGroupOrdinal: Int,
         val thisObjId: Int,
         val entryNextAllocId: Int,
         val entryChannelHops: Int,
@@ -166,13 +183,33 @@ internal object SummaryMemoizer {
             return true
         }
 
-        // Hash root object's hierarchy-accessible fields (sorted by field name for determinism)
+        // Hash root object's hierarchy-accessible fields (scalar entries commutatively, object refs canonically sorted)
         if (rootObj.fields.isNotEmpty()) {
-            val entries = rootObj.fields.entries.filter { it.key in allowedFieldNames }.sortedBy { it.key }
-            for ((fname, fval) in entries) {
-                h1 = Hash128.combineHi(h1, Hash128.stringHi(fname))
-                h2 = Hash128.combineLo(h2, Hash128.stringLo(fname))
-                if (!mixSymVal(fval)) return null
+            var scalarHi = 0L
+            var scalarLo = 0L
+            var objEntries: ArrayList<Map.Entry<String, SymVal>>? = null
+            for (e in rootObj.fields.entries) {
+                if (e.key !in allowedFieldNames) continue
+                val fv = e.value
+                if ((fv.taint and FORBIDDEN_SUMMARY_TAINT) != 0L) return null
+                if (fv.objId >= 0) {
+                    (objEntries ?: ArrayList<Map.Entry<String, SymVal>>(4).also { objEntries = it }).add(e)
+                } else {
+                    scalarHi += Hash128.mix64(Hash128.stringHi(e.key) xor fv.fpHi)
+                    scalarLo += Hash128.mix64(Hash128.stringLo(e.key) xor fv.fpLo)
+                }
+            }
+            if (scalarHi != 0L || scalarLo != 0L) {
+                h1 = Hash128.combineHi(h1, scalarHi)
+                h2 = Hash128.combineLo(h2, scalarLo)
+            }
+            if (objEntries != null) {
+                if (objEntries!!.size > 1) objEntries!!.sortBy { it.key }
+                for (e in objEntries!!) {
+                    h1 = Hash128.combineHi(h1, Hash128.stringHi(e.key))
+                    h2 = Hash128.combineLo(h2, Hash128.stringLo(e.key))
+                    if (!mixSymVal(e.value)) return null
+                }
             }
         }
 
@@ -192,10 +229,30 @@ internal object SummaryMemoizer {
                 h2 = Hash128.combineLo(h2, Hash128.stringLo(obj.stringContent))
             }
             if (obj.fields.isNotEmpty()) {
-                for ((fname, fval) in obj.fields.entries.sortedBy { it.key }) {
-                    h1 = Hash128.combineHi(h1, Hash128.stringHi(fname))
-                    h2 = Hash128.combineLo(h2, Hash128.stringLo(fname))
-                    if (!mixSymVal(fval)) return null
+                var scalarHi = 0L
+                var scalarLo = 0L
+                var objEntries: ArrayList<Map.Entry<String, SymVal>>? = null
+                for (e in obj.fields.entries) {
+                    val fv = e.value
+                    if ((fv.taint and FORBIDDEN_SUMMARY_TAINT) != 0L) return null
+                    if (fv.objId >= 0) {
+                        (objEntries ?: ArrayList<Map.Entry<String, SymVal>>(4).also { objEntries = it }).add(e)
+                    } else {
+                        scalarHi += Hash128.mix64(Hash128.stringHi(e.key) xor fv.fpHi)
+                        scalarLo += Hash128.mix64(Hash128.stringLo(e.key) xor fv.fpLo)
+                    }
+                }
+                if (scalarHi != 0L || scalarLo != 0L) {
+                    h1 = Hash128.combineHi(h1, scalarHi)
+                    h2 = Hash128.combineLo(h2, scalarLo)
+                }
+                if (objEntries != null) {
+                    if (objEntries!!.size > 1) objEntries!!.sortBy { it.key }
+                    for (e in objEntries!!) {
+                        h1 = Hash128.combineHi(h1, Hash128.stringHi(e.key))
+                        h2 = Hash128.combineLo(h2, Hash128.stringLo(e.key))
+                        if (!mixSymVal(e.value)) return null
+                    }
                 }
             }
             if (!obj.arrayElems.isEmpty()) {
@@ -210,21 +267,39 @@ internal object SummaryMemoizer {
             }
             obj.arrayUnknown?.let { if (!mixSymVal(it)) return null }
             if (obj.mapEntries.isNotEmpty()) {
+                var scalarHi = 0L
+                var scalarLo = 0L
                 var objKeySumHi = 0L
                 var objKeySumLo = 0L
-                for ((mk, mv) in obj.mapEntries.entries.sortedBy { it.key }) {
+                var objValEntries: ArrayList<Map.Entry<String, SymVal>>? = null
+                for (e in obj.mapEntries.entries) {
+                    val mk = e.key
+                    val mv = e.value
+                    if ((mv.taint and FORBIDDEN_SUMMARY_TAINT) != 0L) return null
                     if (mk.startsWith("\$obj:")) {
                         val kOid = mk.substring(5).toIntOrNull()
                         val kCanon = if (kOid != null) canonId(kOid) else -1
-                        if ((mv.taint and FORBIDDEN_SUMMARY_TAINT) != 0L) return null
                         val vCid = canonId(mv.objId)
                         val vNorm = if (vCid == mv.objId) mv else mv.copy(objId = vCid)
                         objKeySumHi += Hash128.combineHi(kCanon.toLong(), vNorm.fpHi)
                         objKeySumLo += Hash128.combineLo(kCanon.toLong(), vNorm.fpLo)
+                    } else if (mv.objId >= 0) {
+                        (objValEntries ?: ArrayList<Map.Entry<String, SymVal>>(4).also { objValEntries = it }).add(e)
                     } else {
-                        h1 = Hash128.combineHi(h1, Hash128.stringHi(mk))
-                        h2 = Hash128.combineLo(h2, Hash128.stringLo(mk))
-                        if (!mixSymVal(mv)) return null
+                        scalarHi += Hash128.mix64(Hash128.stringHi(mk) xor mv.fpHi)
+                        scalarLo += Hash128.mix64(Hash128.stringLo(mk) xor mv.fpLo)
+                    }
+                }
+                if (scalarHi != 0L || scalarLo != 0L) {
+                    h1 = Hash128.combineHi(h1, scalarHi)
+                    h2 = Hash128.combineLo(h2, scalarLo)
+                }
+                if (objValEntries != null) {
+                    if (objValEntries!!.size > 1) objValEntries!!.sortBy { it.key }
+                    for (e in objValEntries!!) {
+                        h1 = Hash128.combineHi(h1, Hash128.stringHi(e.key))
+                        h2 = Hash128.combineLo(h2, Hash128.stringLo(e.key))
+                        if (!mixSymVal(e.value)) return null
                     }
                 }
                 if (objKeySumHi != 0L || objKeySumLo != 0L) {
@@ -269,11 +344,15 @@ internal object SummaryMemoizer {
         returnVal: SymVal,
         thisFieldsWritten: Map<String, SymVal>,
         writtenStatics: List<Pair<Int, SymVal>>,
-        entryNextAllocId: Int = 0
+        entryNextAllocId: Int = 0,
+        statics: PersistentIntMap<SymVal> = PersistentIntMap.empty()
     ): ExtractedTemplate? {
         val oidToLocal = HashMap<Int, Int>(16)
         if (pinnedThisObjId >= 0) oidToLocal[pinnedThisObjId] = TEMPLATE_THIS_ID
         val orderedOldIds = ArrayList<Int>(16)
+        var preExistingOidToFid: HashMap<Int, Int>? = null
+        val staticRefFids = ArrayList<Int>(4)
+        val fidToStaticLocal = HashMap<Int, Int>(4)
         var escapedPreExisting = false
 
         fun remapId(oid: Int): Int {
@@ -281,6 +360,25 @@ internal object SummaryMemoizer {
             val existing = oidToLocal[oid]
             if (existing != null) return existing
             if (oid < entryNextAllocId) {
+                if (preExistingOidToFid == null) {
+                    val map = HashMap<Int, Int>(16)
+                    statics.forEach { fid, sv ->
+                        if (sv.objId in 0 until entryNextAllocId && sv.objId != pinnedThisObjId) {
+                            map.putIfAbsent(sv.objId, fid)
+                        }
+                    }
+                    preExistingOidToFid = map
+                }
+                val staticFid = preExistingOidToFid!![oid]
+                if (staticFid != null) {
+                    val localStatic = fidToStaticLocal.getOrPut(staticFid) {
+                        val idx = staticRefFids.size
+                        staticRefFids.add(staticFid)
+                        TEMPLATE_STATIC_BASE - idx
+                    }
+                    oidToLocal[oid] = localStatic
+                    return localStatic
+                }
                 escapedPreExisting = true
                 return -1
             }
@@ -354,7 +452,8 @@ internal object SummaryMemoizer {
             returnVal = remappedRet,
             thisFieldsWritten = remappedThisFields,
             writtenStatics = remappedStatics,
-            templateObjs = rawObjs.toTypedArray()
+            templateObjs = rawObjs.toTypedArray(),
+            staticRefFids = if (staticRefFids.isEmpty()) EMPTY_INTS else staticRefFids.toIntArray()
         )
     }
 
@@ -362,7 +461,8 @@ internal object SummaryMemoizer {
         val returnVal: SymVal,
         val thisFieldsWritten: Map<String, SymVal>,
         val writtenStatics: List<Pair<Int, SymVal>>,
-        val templateObjs: Array<HeapObj>
+        val templateObjs: Array<HeapObj>,
+        val staticRefFids: IntArray = EMPTY_INTS
     )
 
     class InstantiatedTemplate(
@@ -381,11 +481,16 @@ internal object SummaryMemoizer {
         returnVal: SymVal,
         thisFieldsWritten: Map<String, SymVal>,
         writtenStatics: List<Pair<Int, SymVal>>,
-        templateObjs: Array<HeapObj>
+        templateObjs: Array<HeapObj>,
+        staticRefFids: IntArray = EMPTY_INTS
     ): InstantiatedTemplate {
         val base = baseNextAllocId
         fun mapId(localId: Int): Int = when {
             localId == TEMPLATE_THIS_ID -> callerThisObjId
+            localId <= TEMPLATE_STATIC_BASE -> {
+                val fid = staticRefFids[TEMPLATE_STATIC_BASE - localId]
+                baseStatics[fid]?.objId ?: -1
+            }
             localId >= 0 -> base + localId
             else -> localId
         }
@@ -485,7 +590,8 @@ internal object SummaryMemoizer {
             returnVal = returnVal,
             thisFieldsWritten = thisFieldsWritten,
             writtenStatics = staticsList,
-            entryNextAllocId = entry.entryNextAllocId
+            entryNextAllocId = entry.entryNextAllocId,
+            statics = statics
         ) ?: return null
         val sigKeys = entry.dispatchedVirtualSigs.keys.toIntArray().also { it.sort() }
         val sigVals = IntArray(sigKeys.size) { entry.dispatchedVirtualSigs[sigKeys[it]]!! }
@@ -509,6 +615,10 @@ internal object SummaryMemoizer {
             h1 = Hash128.combineHi(h1, obj.fpHi)
             h2 = Hash128.combineLo(h2, obj.fpLo)
         }
+        for (fid in tpl.staticRefFids) {
+            h1 = Hash128.combineHi(h1, fid.toLong())
+            h2 = Hash128.combineLo(h2, fid.toLong() xor 0x5555_AAAAL)
+        }
         return MethodReturnSummary(
             dispatchedSigs = sigKeys,
             expectedTargets = sigVals,
@@ -518,6 +628,7 @@ internal object SummaryMemoizer {
             thisFieldsWritten = tpl.thisFieldsWritten,
             writtenStatics = tpl.writtenStatics,
             templateObjs = tpl.templateObjs,
+            staticRefFids = tpl.staticRefFids,
             initClasses = initArr,
             fpHi = h1,
             fpLo = h2

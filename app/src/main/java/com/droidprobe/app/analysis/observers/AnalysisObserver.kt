@@ -341,7 +341,8 @@ sealed interface ObserverEvent {
         val args: List<SymVal>,
         val heap: PersistentIntMap<HeapObj>,
         val returnVal: SymVal,
-        val emitSinks: Boolean
+        val emitSinks: Boolean,
+        val cryptoState: PathCryptoState = PathCryptoState.EMPTY
     ) : ObserverEvent
 
     data class BranchCompareEvent(

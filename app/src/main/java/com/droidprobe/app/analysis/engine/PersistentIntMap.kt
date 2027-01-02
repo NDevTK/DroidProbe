@@ -132,6 +132,18 @@ class PersistentIntMap<V : Any> private constructor(
         if (root != null) visit(root, action)
     }
 
+    /**
+     * Invokes [action] for every key present in both [prev] and `this` whose value changed.
+     * Short-circuits shared subtrees via pointer identity (`===`) in O(log32 N) per updated key
+     * and skips newly inserted subtrees in O(1).
+     */
+    fun forEachUpdatedSince(prev: PersistentIntMap<V>, action: (key: Int, oldVal: V, newVal: V) -> Unit) {
+        val pRoot = prev.root
+        val nRoot = this.root
+        if (pRoot === nRoot || pRoot == null || nRoot == null) return
+        diffUpdated(pRoot, nRoot, 0, action)
+    }
+
     fun values(): List<V> {
         if (root == null) return emptyList()
         val out = ArrayList<V>(size)
@@ -162,6 +174,62 @@ class PersistentIntMap<V : Any> private constructor(
             is Leaf -> action(node.key, node.value)
             is Branch -> {
                 for (c in node.children) visit(c, action)
+            }
+        }
+    }
+
+    private fun getFrom(start: Node<V>, key: Int, startShift: Int): V? {
+        var cur = start
+        var shift = startShift
+        while (true) {
+            when (cur) {
+                is Leaf -> return if (cur.key == key) cur.value else null
+                is Branch -> {
+                    val bit = 1 shl ((key ushr shift) and 0x1F)
+                    if ((cur.bitmap and bit) == 0) return null
+                    val idx = Integer.bitCount(cur.bitmap and (bit - 1))
+                    cur = cur.children[idx]
+                    shift += 5
+                }
+            }
+        }
+    }
+
+    private fun diffUpdated(
+        prev: Node<V>,
+        next: Node<V>,
+        shift: Int,
+        action: (Int, V, V) -> Unit
+    ) {
+        if (prev === next) return
+        when {
+            prev is Leaf -> {
+                val nv = getFrom(next, prev.key, shift)
+                if (nv != null && nv !== prev.value && nv != prev.value) {
+                    action(prev.key, prev.value, nv)
+                }
+            }
+            next is Leaf -> {
+                val pv = getFrom(prev, next.key, shift)
+                if (pv != null && pv !== next.value && pv != next.value) {
+                    action(next.key, pv, next.value)
+                }
+            }
+            prev is Branch && next is Branch -> {
+                var rem = prev.bitmap
+                var pIdx = 0
+                while (rem != 0) {
+                    val bit = rem and -rem
+                    rem = rem xor bit
+                    val pChild = prev.children[pIdx++]
+                    if ((next.bitmap and bit) != 0) {
+                        val nIdx = Integer.bitCount(next.bitmap and (bit - 1))
+                        val nChild = next.children[nIdx]
+                        if (pChild !== nChild) {
+                            diffUpdated(pChild, nChild, shift + 5, action)
+                        }
+                    }
+                }
             }
         }
     }

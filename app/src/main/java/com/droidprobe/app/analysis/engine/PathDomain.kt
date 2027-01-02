@@ -37,6 +37,7 @@ object TaintBits {
     const val CANONICAL_PATH_CHECKED: Long = 1L shl 16
     const val URL_HOST_VALIDATED: Long = 1L shl 17
     const val SQL_PARAMETERIZED: Long = 1L shl 18
+    const val URL_ENCODED_ATTACKER: Long = 1L shl 19
 
     // --- Cryptographic byte-array / key / IV / salt / seed origin (bits 24..31) ---
     const val BYTE_CONSTANT: Long = 1L shl 24
@@ -51,6 +52,9 @@ object TaintBits {
 
     // --- Sensitive literal / API key marker (bit 32) ---
     const val SENSITIVE_KEY_LITERAL: Long = 1L shl 32
+
+    // --- Storage-root provenance (bit 33; not attacker/sensitive data) ---
+    const val EXTERNAL_STORAGE_PATH: Long = 1L shl 33
 
     fun hasAttackerInput(bits: Long): Boolean = (bits and ATTACKER_MASK) != 0L
     fun hasSensitiveData(bits: Long): Boolean = (bits and SENSITIVE_DATA_MASK) != 0L
@@ -86,6 +90,9 @@ object ObjFlags {
     const val SAVED_STATE_BUNDLE: Int = 1 shl 16
     const val PREINIT_CONSTRUCTED: Int = 1 shl 17
     const val STATIC_ESCAPED: Int = 1 shl 18
+    const val WEBVIEW_FILE_ACCESS_DISABLED: Int = 1 shl 19
+    const val SSL_ENDPOINT_ID_VERIFIED: Int = 1 shl 20
+    const val SSL_SOCKET_FACTORY: Int = 1 shl 21
 }
 
 enum class Nullness {
@@ -115,11 +122,13 @@ data class SymVal(
     val strVal: String? = null,
     val objId: Int = -1,
     val classId: Int = -1,
+    val exactClassId: Int = -1,
     val taint: Long = TaintBits.NONE,
     val sourceTags: Set<String> = emptySet(),
     val extraKeyTag: String? = null,
     val extraOwnerClassId: Int = -1,
-    val fpRange: DoubleRange? = null
+    val fpRange: DoubleRange? = null,
+    val guardedCanonicalFileObjId: Int = -1
 ) : Fingerprint128 {
     private var cachedHash: Int = 0
     private var fpComputed: Boolean = false
@@ -147,6 +156,14 @@ data class SymVal(
             (classId.toLong() shl 36)
         h1 = Hash128.combineHi(h1, pack)
         h2 = Hash128.combineLo(h2, pack)
+        if (exactClassId >= 0) {
+            h1 = Hash128.combineHi(h1, exactClassId.toLong() xor 0x3C6EF372FE94F82AL)
+            h2 = Hash128.combineLo(h2, exactClassId.toLong())
+        }
+        if (guardedCanonicalFileObjId >= 0) {
+            h1 = Hash128.combineHi(h1, guardedCanonicalFileObjId.toLong() xor 0x517CC1B727220A95L)
+            h2 = Hash128.combineLo(h2, guardedCanonicalFileObjId.toLong())
+        }
         if (intVal != null) {
             h1 = Hash128.combineHi(h1, intVal)
             h2 = Hash128.combineLo(h2, intVal)
@@ -211,11 +228,13 @@ data class SymVal(
             h = 31 * h + (strVal?.hashCode() ?: 0)
             h = 31 * h + objId
             h = 31 * h + classId
+            h = 31 * h + exactClassId
             h = 31 * h + taint.hashCode()
             h = 31 * h + sourceTags.hashCode()
             h = 31 * h + (extraKeyTag?.hashCode() ?: 0)
             h = 31 * h + extraOwnerClassId
             h = 31 * h + (fpRange?.hashCode() ?: 0)
+            h = 31 * h + guardedCanonicalFileObjId
             if (h == 0) h = 1
             cachedHash = h
         }
@@ -227,6 +246,7 @@ data class SymVal(
         val NULL = SymVal(nullness = Nullness.NULL)
         val NON_NULL_UNKNOWN = SymVal(nullness = Nullness.NON_NULL)
         val INT_UNKNOWN = SymVal(nullness = Nullness.NON_NULL)
+        val BOOL_UNKNOWN = SymVal(nullness = Nullness.NON_NULL, intMin = 0L, intMax = 1L)
 
         fun intConst(v: Long, taint: Long = TaintBits.NONE, tags: Set<String> = emptySet()): SymVal =
             SymVal(
@@ -548,22 +568,58 @@ data class PathDigestSite(
     override val fpLo: Long = Hash128.combineLo(Hash128.stringLo(methodName), Hash128.stringLo(algo))
 }
 
+data class PathSslSocketSite(
+    val classId: Int,
+    val methodName: String,
+    val verified: Boolean = false,
+    val escaped: Boolean = false
+) : Fingerprint128 {
+    override val fpHi: Long = Hash128.combineHi(
+        classId.toLong(),
+        (if (verified) 1L else 0L) or (if (escaped) 2L else 0L)
+    )
+    override val fpLo: Long = Hash128.stringLo(methodName)
+}
+
+data class PathWebSettingsSite(
+    val classId: Int,
+    val methodName: String,
+    val apiName: String,
+    val fileAccessDisabled: Boolean = false
+) : Fingerprint128 {
+    override val fpHi: Long = Hash128.combineHi(
+        Hash128.combineHi(classId.toLong(), Hash128.stringHi(apiName)),
+        if (fileAccessDisabled) 1L else 0L
+    )
+    override val fpLo: Long = Hash128.combineLo(Hash128.stringLo(methodName), Hash128.stringLo(apiName))
+}
+
 data class PathCryptoState(
     val ciphers: PersistentIntMap<PathCipherSite> = PersistentIntMap.empty(),
     val ivs: PersistentIntMap<PathIvSite> = PersistentIntMap.empty(),
-    val digests: PersistentIntMap<PathDigestSite> = PersistentIntMap.empty()
+    val digests: PersistentIntMap<PathDigestSite> = PersistentIntMap.empty(),
+    val sslSockets: PersistentIntMap<PathSslSocketSite> = PersistentIntMap.empty(),
+    val webSettings: PersistentIntMap<PathWebSettingsSite> = PersistentIntMap.empty()
 ) : Fingerprint128 {
     override val fpHi: Long
-        get() = Hash128.combineHi(Hash128.combineHi(ciphers.fpHi, ivs.fpHi), digests.fpHi)
+        get() = Hash128.combineHi(
+            Hash128.combineHi(Hash128.combineHi(ciphers.fpHi, ivs.fpHi), digests.fpHi),
+            Hash128.combineHi(sslSockets.fpHi, webSettings.fpHi)
+        )
     override val fpLo: Long
-        get() = Hash128.combineLo(Hash128.combineLo(ciphers.fpLo, ivs.fpLo), digests.fpLo)
+        get() = Hash128.combineLo(
+            Hash128.combineLo(Hash128.combineLo(ciphers.fpLo, ivs.fpLo), digests.fpLo),
+            Hash128.combineLo(sslSockets.fpLo, webSettings.fpLo)
+        )
 
     val isEmpty: Boolean
-        get() = ciphers.isEmpty() && ivs.isEmpty() && digests.isEmpty()
+        get() = ciphers.isEmpty() && ivs.isEmpty() && digests.isEmpty() && sslSockets.isEmpty() && webSettings.isEmpty()
 
     fun withCipher(id: Int, site: PathCipherSite): PathCryptoState = copy(ciphers = ciphers.put(id, site))
     fun withIv(id: Int, site: PathIvSite): PathCryptoState = copy(ivs = ivs.put(id, site))
     fun withDigest(id: Int, site: PathDigestSite): PathCryptoState = copy(digests = digests.put(id, site))
+    fun withSslSocket(id: Int, site: PathSslSocketSite): PathCryptoState = copy(sslSockets = sslSockets.put(id, site))
+    fun withWebSettings(id: Int, site: PathWebSettingsSite): PathCryptoState = copy(webSettings = webSettings.put(id, site))
 
     fun markCipherUsed(id: Int): PathCryptoState {
         val prev = ciphers[id] ?: return this
@@ -583,6 +639,30 @@ data class PathCryptoState(
     fun markDigestEscaped(id: Int): PathCryptoState {
         val prev = digests[id] ?: return this
         return if (prev.escaped) this else copy(digests = digests.put(id, prev.copy(escaped = true)))
+    }
+
+    fun markSslSocketVerified(id: Int): PathCryptoState {
+        val prev = sslSockets[id] ?: return this
+        return if (prev.verified) this else copy(sslSockets = sslSockets.put(id, prev.copy(verified = true)))
+    }
+
+    fun markAllSslSocketsVerified(): PathCryptoState {
+        if (sslSockets.isEmpty()) return this
+        var next = sslSockets
+        sslSockets.forEach { id, site ->
+            if (!site.verified) next = next.put(id, site.copy(verified = true))
+        }
+        return if (next === sslSockets) this else copy(sslSockets = next)
+    }
+
+    fun markSslSocketEscaped(id: Int): PathCryptoState {
+        val prev = sslSockets[id] ?: return this
+        return if (prev.escaped) this else copy(sslSockets = sslSockets.put(id, prev.copy(escaped = true)))
+    }
+
+    fun markWebSettingsFileAccess(id: Int, disabled: Boolean): PathCryptoState {
+        val prev = webSettings[id] ?: return this
+        return if (prev.fileAccessDisabled == disabled) this else copy(webSettings = webSettings.put(id, prev.copy(fileAccessDisabled = disabled)))
     }
 
     fun markIvUsed(id: Int, strictlyDecrypt: Boolean): PathCryptoState {
@@ -810,16 +890,17 @@ object DomainOps {
 
     fun evalInstanceOf(v: SymVal, targetClassId: Int, heap: PersistentIntMap<HeapObj>, source: DexBytecodeSource): SymVal {
         if (v.isDefNull) return SymVal.intConst(0L)
-        if (v.strVal != null && v.objId < 0) {
-            val strCls = source.classIdOf("Ljava/lang/String;")
-            if (strCls >= 0) {
-                return SymVal.intConst(if (source.isSubclassOfId(strCls, targetClassId)) 1L else 0L)
-            }
+        val exactCid = when {
+            v.objId >= 0 -> heap[v.objId]?.concreteClassId ?: -1
+            v.exactClassId >= 0 -> v.exactClassId
+            v.strVal != null -> source.classIdOf("Ljava/lang/String;")
+            v.classId >= 0 -> source.classIdOf("Ljava/lang/Class;")
+            else -> -1
         }
-        if (v.objId < 0) return SymVal.INT_UNKNOWN
-        val concreteId = heap[v.objId]?.concreteClassId ?: return SymVal.INT_UNKNOWN
-        if (concreteId < 0) return SymVal.INT_UNKNOWN
-        return SymVal.intConst(if (source.isSubclassOfId(concreteId, targetClassId)) 1L else 0L)
+        if (exactCid < 0) return SymVal.BOOL_UNKNOWN
+        val isSub = source.isSubclassOfId(exactCid, targetClassId)
+        if (!isSub) return SymVal.intConst(0L)
+        return if (v.isDefNonNull || v.objId >= 0) SymVal.intConst(1L) else SymVal.BOOL_UNKNOWN
     }
 
     fun evalIfCmp(cond: CmpCond, regA: Int, regB: Int, a: SymVal, b: SymVal): Boolean? {
@@ -953,10 +1034,36 @@ object DomainOps {
         }
     }
 
+    private fun isSafeIdentifierConstChar(c: Long): Boolean =
+        (c in 48L..57L) || (c in 65L..90L) || (c in 97L..122L) || c == 95L
+
+    private fun stripAttackerMaskIfSafeConst(v: SymVal, constVal: Long): SymVal {
+        val narrowed = narrowIntRange(v, constVal, constVal)
+        return if ((narrowed.taint and TaintBits.ATTACKER_MASK) != 0L && isSafeIdentifierConstChar(constVal)) {
+            narrowed.copy(taint = narrowed.taint and TaintBits.ATTACKER_MASK.inv())
+        } else {
+            narrowed
+        }
+    }
+
+    /** Refines a scalar char register proven by `Character.isLetter`/`isDigit`/`isLetterOrDigit` to be purely alphanumeric. */
+    fun refineSafeAlphanumericChar(regs: RegFile, charReg: Int): RegFile {
+        if (charReg < 0) return regs
+        val v = regs.getOrUnknown(charReg)
+        val nextTaint = v.taint and TaintBits.ATTACKER_MASK.inv()
+        return if (nextTaint != v.taint) regs.withReg(charReg, v.copy(taint = nextTaint)) else regs
+    }
+
     fun refineIntZero(regs: RegFile, cond: CmpCond, reg: Int, v: SymVal): RegFile {
         return when (cond) {
-            CmpCond.NE -> refineNonNull(regs, reg, v)
-            CmpCond.EQ -> if (v.hasBoundedRange) {
+            CmpCond.NE -> when {
+                v.hasBoundedRange && v.intMin == 0L && v.intMax >= 1L ->
+                    regs.withReg(reg, narrowIntRange(v, 1L, v.intMax))
+                v.hasBoundedRange && v.intMax == 0L && v.intMin <= -1L ->
+                    regs.withReg(reg, narrowIntRange(v, v.intMin, -1L))
+                else -> refineNonNull(regs, reg, v)
+            }
+            CmpCond.EQ -> if (v.hasBoundedRange || (v.nullness == Nullness.NON_NULL && v.objId < 0 && v.strVal == null && v.classId < 0)) {
                 regs.withReg(reg, narrowIntRange(v, 0L, 0L))
             } else {
                 refineNull(regs, reg, v)
@@ -978,12 +1085,16 @@ object DomainOps {
         val bi = b.intVal
         if (bi != null && ai == null) {
             val refined = when (cond) {
-                CmpCond.EQ -> narrowIntRange(a, bi, bi)
+                CmpCond.EQ -> stripAttackerMaskIfSafeConst(a, bi)
                 CmpCond.LT -> if (bi > Long.MIN_VALUE) narrowIntRange(a, Long.MIN_VALUE, bi - 1L) else a
                 CmpCond.LE -> narrowIntRange(a, Long.MIN_VALUE, bi)
                 CmpCond.GT -> if (bi < Long.MAX_VALUE) narrowIntRange(a, bi + 1L, Long.MAX_VALUE) else a
                 CmpCond.GE -> narrowIntRange(a, bi, Long.MAX_VALUE)
-                CmpCond.NE -> a
+                CmpCond.NE -> when {
+                    a.hasBoundedRange && bi == a.intMin && bi < Long.MAX_VALUE -> narrowIntRange(a, bi + 1L, a.intMax)
+                    a.hasBoundedRange && bi == a.intMax && bi > Long.MIN_VALUE -> narrowIntRange(a, a.intMin, bi - 1L)
+                    else -> a
+                }
             }
             if (refined != a) out = out.withReg(regA, refined)
         } else if (ai != null && bi == null) {
@@ -996,12 +1107,16 @@ object DomainOps {
                 CmpCond.GE -> CmpCond.LE
             }
             val refined = when (flipped) {
-                CmpCond.EQ -> narrowIntRange(b, ai, ai)
+                CmpCond.EQ -> stripAttackerMaskIfSafeConst(b, ai)
                 CmpCond.LT -> if (ai > Long.MIN_VALUE) narrowIntRange(b, Long.MIN_VALUE, ai - 1L) else b
                 CmpCond.LE -> narrowIntRange(b, Long.MIN_VALUE, ai)
                 CmpCond.GT -> if (ai < Long.MAX_VALUE) narrowIntRange(b, ai + 1L, Long.MAX_VALUE) else b
                 CmpCond.GE -> narrowIntRange(b, ai, Long.MAX_VALUE)
-                CmpCond.NE -> b
+                CmpCond.NE -> when {
+                    b.hasBoundedRange && ai == b.intMin && ai < Long.MAX_VALUE -> narrowIntRange(b, ai + 1L, b.intMax)
+                    b.hasBoundedRange && ai == b.intMax && ai > Long.MIN_VALUE -> narrowIntRange(b, b.intMin, ai - 1L)
+                    else -> b
+                }
             }
             if (refined != b) out = out.withReg(regB, refined)
         }

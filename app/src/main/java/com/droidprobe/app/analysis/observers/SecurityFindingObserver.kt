@@ -77,6 +77,7 @@ class SecurityFindingObserver(
     private val hostnameVerifierStats = HashMap<Int, HostnameVerifierStats>()
     private val ivAggByRoot = HashMap<Int, LinkedHashMap<Int, IvAggregation>>()
 
+    val findingCount: Int get() = findings.size
     fun snapshotFindings(): List<DetectedFinding> = findings.values.toList()
     fun snapshotResolvedDigestCalls(): List<ResolvedDigestCall> = digestCalls.toList()
 
@@ -91,7 +92,7 @@ class SecurityFindingObserver(
     // ==================== Path-End Crypto & Universal TLS Aggregation ====================
 
     private fun onPathFinished(ev: ObserverEvent.PathFinishedEvent) {
-        // 1. Live streaming for used/escaped weak ciphers & ECB mode + MessageDigest observations
+        // 1. Live streaming for used/escaped weak ciphers & ECB mode, MessageDigest, unverified SSLSockets, and WebSettings
         if (ev.emitSinks) {
             ev.cryptoState.ciphers.forEach { _, site ->
                 if (site.used || site.escaped) emitCipherFinding(site)
@@ -99,6 +100,40 @@ class SecurityFindingObserver(
             ev.cryptoState.digests.forEach { _, dig ->
                 val clsDesc = source.classDescriptor(dig.classId)
                 digestCalls.add(ResolvedDigestCall(clsDesc, dig.methodName, dig.algo, dig.used || dig.escaped))
+            }
+            if (!ev.threwException) {
+                ev.cryptoState.sslSockets.forEach { _, ssl ->
+                    if (!ssl.verified && !ssl.escaped) {
+                        val clsDesc = source.classDescriptor(ssl.classId)
+                        recordFinding(
+                            DetectedFinding(
+                                category = "UNVERIFIED_SSL_SOCKET",
+                                title = "SSLSocket Without Hostname Verification",
+                                description = "SSLSocketFactory.createSocket() in ${DexBytecodeSource.shortClassName(clsDesc)}.${ssl.methodName}() does not verify the server hostname via HostnameVerifier.verify() or SSLParameters.setEndpointIdentificationAlgorithm(\"HTTPS\"), enabling MitM attacks with any valid CA-signed certificate.",
+                                sourceClass = clsDesc,
+                                sourceMethod = ssl.methodName,
+                                componentName = resolveComponentName(ssl.classId),
+                                evidence = "SSLSocketFactory.createSocket() without HostnameVerifier.verify() in ${DexBytecodeSource.shortClassName(clsDesc)}.${ssl.methodName}()"
+                            )
+                        )
+                    }
+                }
+            }
+            ev.cryptoState.webSettings.forEach { _, ws ->
+                if (!ws.fileAccessDisabled) {
+                    val clsDesc = source.classDescriptor(ws.classId)
+                    recordFinding(
+                        DetectedFinding(
+                            category = "WEBVIEW_UNIVERSAL_FILE_ACCESS",
+                            title = "WebView Universal File Access Enabled",
+                            description = "WebSettings.${ws.apiName}(true) permits file:// pages to read arbitrary app files.",
+                            sourceClass = clsDesc,
+                            sourceMethod = ws.methodName,
+                            componentName = resolveComponentName(ws.classId),
+                            evidence = "WebSettings.${ws.apiName}(true)"
+                        )
+                    )
+                }
             }
 
             // 2. IV sites: emit immediately when used in encrypt/other mode; defer unused IVs until
@@ -165,18 +200,28 @@ class SecurityFindingObserver(
             if (ev.threwException) st.sawThrow = true
             if (ev.reachedReturn) st.sawNormalReturn = true
             if (ev.allPathsForRootDone && !st.emitted &&
-                st.sawNormalReturn && !st.sawThrow && !st.sawCertValidationCall
+                st.sawNormalReturn && !st.sawCertValidationCall
             ) {
                 st.emitted = true
+                val detail = if (st.sawThrow) {
+                    "X509TrustManager.checkServerTrusted() returns normally without validating or inspecting the server certificate chain."
+                } else {
+                    "X509TrustManager.checkServerTrusted() returns normally without validating the server certificate chain or throwing CertificateException."
+                }
+                val evText = if (st.sawThrow) {
+                    "${DexBytecodeSource.shortClassName(clsDesc)}.checkServerTrusted() returns without certificate validation"
+                } else {
+                    "${DexBytecodeSource.shortClassName(clsDesc)}.checkServerTrusted() returns without throwing"
+                }
                 recordFinding(
                     DetectedFinding(
                         category = "INSECURE_TRUST_MANAGER",
                         title = "Empty / Trust-All X509TrustManager",
-                        description = "X509TrustManager.checkServerTrusted() returns normally without validating the server certificate chain or throwing CertificateException.",
+                        description = detail,
                         sourceClass = clsDesc,
                         sourceMethod = mm.name,
                         componentName = resolveComponentName(ev.rootClassId),
-                        evidence = "${DexBytecodeSource.shortClassName(clsDesc)}.checkServerTrusted() returns without throwing"
+                        evidence = evText
                     )
                 )
             }
@@ -295,8 +340,8 @@ class SecurityFindingObserver(
         val dc = ev.calleeOwner
         val mn = ev.calleeName
 
-        // Track bootclasspath certificate validation calls inside X509TrustManager.checkServerTrusted
-        if (isCertValidationApi(dc, mn) &&
+        // Track bootclasspath certificate validation or pinning calls inside X509TrustManager.checkServerTrusted
+        if (isCertValidationOrInspectionApi(ev) &&
             source.isSubclassOf(ev.rootClassId, "Ljavax/net/ssl/X509TrustManager;") &&
             source.methodMeta(ev.rootMethodId).name == "checkServerTrusted"
         ) {
@@ -311,6 +356,26 @@ class SecurityFindingObserver(
 
         // 1. Cryptographic & PRNG immediate sinks
         when (dc) {
+            "Ljavax/crypto/Cipher;" -> {
+                if (mn == "init" || mn == "doFinal" || mn == "update" || mn == "wrap" || mn == "unwrap" || mn == "getAlgorithm") {
+                    val cid = ev.args.firstOrNull()?.objId ?: -1
+                    if (cid >= 0) {
+                        ev.cryptoState.ciphers[cid]?.let { emitCipherFinding(it) }
+                    }
+                    if (mn == "init") {
+                        val isStrictlyDecrypt = ev.args.getOrNull(1)?.intVal == 2L
+                        if (!isStrictlyDecrypt) {
+                            for (k in 2 until ev.args.size) {
+                                val pid = ev.args[k].objId
+                                if (pid >= 0) {
+                                    ev.cryptoState.ivs[pid]?.let { emitIvFinding(it) }
+                                }
+                            }
+                        }
+                    }
+                }
+                return
+            }
             "Ljavax/crypto/spec/SecretKeySpec;" -> if (mn == "<init>" && ev.args.size >= 2) {
                 val keyOrigin = TaintBits.byteOriginOf(DomainOps.combinedTaint(ev.args[1], ev.heap))
                 val hasSec = (keyOrigin and TaintBits.BYTE_SECURE_RANDOM) != 0L
@@ -371,6 +436,23 @@ class SecurityFindingObserver(
                 }
                 return
             }
+            "Ljavax/net/ssl/SSLContext;" -> if (mn == "getInstance") {
+                val proto = DomainOps.stringOf(ev.args.getOrNull(0), ev.heap)?.trim()
+                if (proto != null && proto.uppercase() in WEAK_TLS_PROTOCOLS) {
+                    recordFinding(
+                        DetectedFinding(
+                            category = "WEAK_TLS_PROTOCOL",
+                            title = "Deprecated / Insecure SSL/TLS Protocol ($proto)",
+                            description = "SSLContext.getInstance(\"$proto\") requests a deprecated, cryptographically weak SSL/TLS protocol.",
+                            sourceClass = clsDesc,
+                            sourceMethod = mName,
+                            componentName = comp,
+                            evidence = "SSLContext.getInstance(\"$proto\") in ${DexBytecodeSource.shortClassName(clsDesc)}.$mName()"
+                        )
+                    )
+                }
+                return
+            }
             "Ljava/security/KeyStore;" -> if (mn == "load" && ev.args.size >= 3) {
                 val pwdArg = ev.args[2]
                 if (!pwdArg.isDefNull) {
@@ -385,9 +467,10 @@ class SecurityFindingObserver(
             }
             "Ljava/security/SecureRandom;" -> if ((mn == "<init>" || mn == "setSeed") && ev.args.size >= 2) {
                 val seedArg = ev.args[1]
-                val isConst = seedArg.intVal != null ||
-                    (TaintBits.byteOriginOf(DomainOps.combinedTaint(seedArg, ev.heap)) and TaintBits.BYTE_CONSTANT) != 0L
-                if (isConst) {
+                val seedOrigin = TaintBits.byteOriginOf(DomainOps.combinedTaint(seedArg, ev.heap))
+                val isPredictable = seedArg.intVal != null ||
+                    (seedOrigin and (TaintBits.BYTE_CONSTANT or TaintBits.BYTE_PREDICTABLE_SEED)) != 0L
+                if (isPredictable) {
                     recordFinding(
                         DetectedFinding("PREDICTABLE_PRNG_SEED", "Predictable SecureRandom Seed", "SecureRandom.$mn() is seeded with a constant/predictable value.", clsDesc, mName, comp, "SecureRandom.$mn(<constant-seed>) in ${DexBytecodeSource.shortClassName(clsDesc)}.$mName()")
                     )
@@ -515,9 +598,11 @@ class SecurityFindingObserver(
             }
         }
         if ((dc == "Ljava/io/OutputStream;" || dc == "Ljava/io/FileOutputStream;" || dc == "Ljava/io/FileWriter;" ||
-                dc == "Ljava/io/BufferedWriter;" || dc == "Ljava/io/OutputStreamWriter;" || dc == "Ljava/io/PrintWriter;" ||
-                dc == "Ljava/io/PrintStream;" || dc == "Ljava/io/DataOutputStream;" || dc == "Ljava/io/BufferedOutputStream;") &&
-            (mn == "write" || mn == "writeBytes" || mn == "writeUTF" || mn == "writeChars" || mn == "print" || mn == "println") && ev.args.size >= 2
+                dc == "Ljava/io/BufferedWriter;" || dc == "Ljava/io/OutputStreamWriter;" || dc == "Ljava/io/Writer;" ||
+                dc == "Ljava/io/PrintWriter;" || dc == "Ljava/io/PrintStream;" || dc == "Ljava/io/DataOutputStream;" ||
+                dc == "Ljava/io/BufferedOutputStream;") &&
+            (mn == "write" || mn == "writeBytes" || mn == "writeUTF" || mn == "writeChars" ||
+                mn == "print" || mn == "println" || mn == "append") && ev.args.size >= 2
         ) {
             val recvObj = if (ev.args[0].objId >= 0) ev.heap[ev.args[0].objId] else null
             val dataTaint = DomainOps.combinedTaint(ev.args[1], ev.heap)
@@ -733,15 +818,6 @@ class SecurityFindingObserver(
                     DetectedFinding("WEBVIEW_URL_INJECTION", "WebView URL Injection", "Attacker-controlled URL ($tags) flows into WebView.$mn().", clsDesc, mName, comp, "WebView.$mn($tags)")
                 )
             }
-            return
-        }
-        if (dc == "Landroid/webkit/WebSettings;" &&
-            (mn == "setAllowUniversalAccessFromFileURLs" || mn == "setAllowFileAccessFromFileURLs") &&
-            ev.args.getOrNull(1)?.intVal == 1L
-        ) {
-            recordFinding(
-                DetectedFinding("WEBVIEW_UNIVERSAL_FILE_ACCESS", "WebView Universal File Access Enabled", "WebSettings.$mn(true) permits file:// pages to read arbitrary app files.", clsDesc, mName, comp, "WebSettings.$mn(true)")
-            )
             return
         }
         if (dc == "Landroid/webkit/SslErrorHandler;" && mn == "proceed") {
@@ -969,14 +1045,35 @@ class SecurityFindingObserver(
         return null
     }
 
-    private fun isCertValidationApi(dc: String, mn: String): Boolean = when (dc) {
-        "Ljavax/net/ssl/X509TrustManager;",
-        "Ljavax/net/ssl/X509ExtendedTrustManager;",
-        "Landroid/net/http/X509TrustManagerExtensions;" -> mn == "checkServerTrusted"
-        "Ljava/security/cert/X509Certificate;",
-        "Ljava/security/cert/Certificate;" -> mn == "checkValidity" || mn == "verify"
-        "Ljava/security/cert/CertPathValidator;" -> mn == "validate"
-        else -> false
+    private fun isCertValidationOrInspectionApi(ev: ObserverEvent.InvokeEvent): Boolean {
+        val dc = ev.calleeOwner
+        val mn = ev.calleeName
+        when (dc) {
+            "Ljavax/net/ssl/X509TrustManager;",
+            "Ljavax/net/ssl/X509ExtendedTrustManager;",
+            "Landroid/net/http/X509TrustManagerExtensions;" -> if (mn == "checkServerTrusted") return true
+            "Ljava/security/cert/X509Certificate;",
+            "Ljava/security/cert/Certificate;" -> if (mn in CERT_INSPECTION_METHODS) return true
+            "Ljava/security/cert/CertPathValidator;" -> if (mn == "validate") return true
+            "Ljava/security/cert/CertPathBuilder;" -> if (mn == "build") return true
+            "Ljavax/net/ssl/TrustManagerFactory;" -> if (mn == "getTrustManagers") return true
+            "Ljava/security/KeyStore;" ->
+                if (mn == "getCertificate" || mn == "getCertificateAlias" || mn == "getCertificateChain" || mn == "aliases") return true
+            "Ljava/lang/Object;" -> if (mn == "equals") {
+                val recvCls = ev.args.firstOrNull()?.objId?.takeIf { it >= 0 }?.let { ev.heap[it]?.concreteClassId ?: -1 } ?: -1
+                val argCls = ev.args.getOrNull(1)?.objId?.takeIf { it >= 0 }?.let { ev.heap[it]?.concreteClassId ?: -1 } ?: -1
+                if ((recvCls >= 0 && source.isSubclassOf(recvCls, "Ljava/security/cert/Certificate;")) ||
+                    (argCls >= 0 && source.isSubclassOf(argCls, "Ljava/security/cert/Certificate;"))
+                ) return true
+            }
+        }
+        val calleeCid = source.classIdOf(dc)
+        if (calleeCid < 0 || !source.isDefinedInDex(calleeCid)) {
+            if (ev.paramDescriptors.any { it.contains("Certificate;") || it.contains("TrustManager;") }) {
+                return true
+            }
+        }
+        return false
     }
 
     private fun isContextLike(dc: String): Boolean {
@@ -1004,6 +1101,16 @@ class SecurityFindingObserver(
             "PBEWITHSHA1ANDRC2_128", "PBEWITHMD5ANDRC2"
         )
         private val DEFAULT_ECB_BLOCK_CIPHERS = setOf("AES", "DES", "DESEDE", "BLOWFISH", "RC2", "IDEA")
+        private val WEAK_TLS_PROTOCOLS = setOf(
+            "SSL", "SSLV2", "SSLV3", "SSLV2HELLO", "TLSV1", "TLSV1.0", "TLSV1.1"
+        )
+        private val CERT_INSPECTION_METHODS = setOf(
+            "checkValidity", "verify", "getEncoded", "getPublicKey",
+            "getSubjectDN", "getSubjectX500Principal", "getIssuerDN", "getIssuerX500Principal",
+            "getSerialNumber", "getSignature", "getTBSCertificate", "getSubjectAlternativeNames",
+            "getNotBefore", "getNotAfter", "getExtensionValue", "getBasicConstraints",
+            "getKeyUsage", "getExtendedKeyUsage", "equals"
+        )
         private val LOG_METHODS = setOf("v", "d", "i", "w", "e", "wtf", "println")
         private val INTENT_SINK_METHODS = setOf(
             "startActivity", "startActivityForResult", "startService", "startForegroundService",

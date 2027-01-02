@@ -866,16 +866,18 @@ class ApiSpecFetcher {
             val pathParamPattern = Regex("\\{\\+?([^}]+)\\}")
             for (match in pathParamPattern.findAll(ep.path)) {
                 val name = match.groupValues[1]
+                val examples = ep.pathParamExamples[name] ?: emptyList()
                 params[name] = DiscoveryParameter(
                     name = name, type = "string", location = "path",
-                    required = true, description = "", default = null, enumValues = emptyList()
+                    required = true, description = "", default = examples.firstOrNull(), enumValues = examples
                 )
             }
             for (name in ep.pathParams) {
                 if (name !in params) {
+                    val examples = ep.pathParamExamples[name] ?: emptyList()
                     params[name] = DiscoveryParameter(
                         name = name, type = "string", location = "path",
-                        required = true, description = "", default = null, enumValues = emptyList()
+                        required = true, description = "", default = examples.firstOrNull(), enumValues = examples
                     )
                 }
             }
@@ -936,34 +938,56 @@ class ApiSpecFetcher {
 
     /**
      * Merge a virtual (DEX-synthesized) document into a remote spec document.
-     * Virtual methods not already present in remote get added with source="dex".
+     * Matching remote methods receive DEX-learned parameter examples (`enumValues`) and `source="both"`;
+     * virtual methods not already present in remote get added with `source="dex"`.
      */
     fun mergeDocuments(remote: DiscoveryDocument, virtual: DiscoveryDocument): DiscoveryDocument {
-        // Collect all remote method signatures for dedup
-        val remoteSignatures = mutableSetOf<String>()
-        fun collectSignatures(resources: Map<String, DiscoveryResource>) {
+        val virtualBySignature = HashMap<String, DiscoveryMethod>()
+        fun collectVirtual(resources: Map<String, DiscoveryResource>) {
             for ((_, res) in resources) {
                 for ((_, method) in res.methods) {
-                    remoteSignatures.add("${method.httpMethod} ${method.path.ifEmpty { method.id }}")
+                    virtualBySignature["${method.httpMethod} ${method.path.ifEmpty { method.id }}"] = method
                 }
-                collectSignatures(res.resources)
+                collectVirtual(res.resources)
             }
         }
-        collectSignatures(remote.resources)
+        collectVirtual(virtual.resources)
 
-        // Mark remote methods with source="spec"
-        fun tagSpecSource(resources: Map<String, DiscoveryResource>): Map<String, DiscoveryResource> {
+        val remoteSignatures = mutableSetOf<String>()
+        fun mergeRemoteResources(resources: Map<String, DiscoveryResource>): Map<String, DiscoveryResource> {
             return resources.mapValues { (_, res) ->
                 res.copy(
                     methods = res.methods.mapValues { (_, m) ->
-                        if (m.source.isEmpty()) m.copy(source = "spec") else m
+                        val sig = "${m.httpMethod} ${m.path.ifEmpty { m.id }}"
+                        remoteSignatures.add(sig)
+                        val vm = virtualBySignature[sig]
+                        if (vm != null) {
+                            val mergedParams = LinkedHashMap(m.parameters)
+                            for ((pName, vParam) in vm.parameters) {
+                                val existing = mergedParams[pName]
+                                if (existing != null) {
+                                    val mergedEnums = (existing.enumValues + vParam.enumValues).distinct()
+                                    mergedParams[pName] = existing.copy(
+                                        default = existing.default ?: vParam.default,
+                                        enumValues = mergedEnums
+                                    )
+                                } else {
+                                    mergedParams[pName] = vParam
+                                }
+                            }
+                            m.copy(source = "both", parameters = mergedParams)
+                        } else if (m.source.isEmpty()) {
+                            m.copy(source = "spec")
+                        } else {
+                            m
+                        }
                     },
-                    resources = tagSpecSource(res.resources)
+                    resources = mergeRemoteResources(res.resources)
                 )
             }
         }
 
-        val taggedResources = tagSpecSource(remote.resources).toMutableMap()
+        val taggedResources = mergeRemoteResources(remote.resources).toMutableMap()
 
         // Add virtual methods that don't exist in remote
         for ((resName, virtualRes) in virtual.resources) {

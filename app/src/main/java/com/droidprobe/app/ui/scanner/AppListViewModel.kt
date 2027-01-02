@@ -7,6 +7,8 @@ import androidx.lifecycle.viewModelScope
 import com.droidprobe.app.data.model.AppInfo
 import com.droidprobe.app.data.repository.AnalysisRepository
 import com.droidprobe.app.data.repository.AppRepository
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -78,36 +80,41 @@ class AppListViewModel(
         val apps = _uiState.value.allApps
         if (apps.isEmpty()) return
 
-        bulkScanJob = viewModelScope.launch {
+        bulkScanJob = viewModelScope.launch(Dispatchers.Default) {
             var scanned = 0
             var failed = 0
             _uiState.update {
                 it.copy(bulkScanProgress = BulkScanProgress(0, apps.size, apps.first().appName))
             }
 
-            for (app in apps) {
+            try {
+                for (app in apps) {
+                    _uiState.update {
+                        it.copy(bulkScanProgress = BulkScanProgress(scanned, apps.size, app.appName, failed))
+                    }
+                    try {
+                        val manifest = analysisRepository.analyzeManifest(
+                            app.packageName, app.sourceDir, app.versionCode, app.appName
+                        )
+                        analysisRepository.analyzeDex(
+                            apkPaths = app.allApkPaths,
+                            manifestAnalysis = manifest,
+                            versionCode = app.versionCode,
+                            appName = app.appName,
+                            maxDurationMs = BULK_SCAN_PER_APP_MS
+                        )
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Bulk scan failed for ${app.packageName}", e)
+                        failed++
+                    }
+                    scanned++
+                }
+            } finally {
                 _uiState.update {
-                    it.copy(bulkScanProgress = BulkScanProgress(scanned, apps.size, app.appName, failed))
+                    it.copy(bulkScanProgress = null)
                 }
-                try {
-                    val manifest = analysisRepository.analyzeManifest(
-                        app.packageName, app.sourceDir, app.versionCode, app.appName
-                    )
-                    analysisRepository.analyzeDex(
-                        apkPaths = app.allApkPaths,
-                        manifestAnalysis = manifest,
-                        versionCode = app.versionCode,
-                        appName = app.appName
-                    )
-                } catch (e: Exception) {
-                    Log.w(TAG, "Bulk scan failed for ${app.packageName}", e)
-                    failed++
-                }
-                scanned++
-            }
-
-            _uiState.update {
-                it.copy(bulkScanProgress = null)
             }
         }
     }
@@ -139,5 +146,6 @@ class AppListViewModel(
 
     companion object {
         private const val TAG = "AppListVM"
+        private const val BULK_SCAN_PER_APP_MS = 8_000L
     }
 }

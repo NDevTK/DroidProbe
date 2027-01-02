@@ -11,8 +11,12 @@ import com.droidprobe.app.data.model.ManifestAnalysis
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.conflate
+import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.ByteArrayInputStream
@@ -31,14 +35,23 @@ class AnalysisRepository(
         private const val PERSIST_INTERVAL_MS = 4000L
 
         // Bump whenever analysis logic or serialized models change.
-        const val ANALYSIS_VERSION = 21
+        const val ANALYSIS_VERSION = 22
     }
 
     private val json = Json { ignoreUnknownKeys = true }
 
-    // In-memory cache backed by Room for process-death resilience
+    // In-memory cache + live per-package StateFlows backed by Room for process-death resilience
     private val dexCache = ConcurrentHashMap<String, DexAnalysis>()
+    private val liveDexFlows = ConcurrentHashMap<String, MutableStateFlow<DexAnalysis?>>()
     private val manifestCache = ConcurrentHashMap<String, ManifestAnalysis>()
+
+    private fun liveDexFlowFor(packageName: String): MutableStateFlow<DexAnalysis?> =
+        liveDexFlows.computeIfAbsent(packageName) { MutableStateFlow(dexCache[packageName]) }
+
+    private fun publishDex(packageName: String, dex: DexAnalysis) {
+        dexCache[packageName] = dex
+        liveDexFlowFor(packageName).value = dex
+    }
 
     private fun gzipCompress(data: String): ByteArray {
         val bos = ByteArrayOutputStream()
@@ -116,7 +129,7 @@ class AnalysisRepository(
             val bytes = cached.dexJson ?: return@withContext null
             try {
                 json.decodeFromString<DexAnalysis>(gzipDecompress(bytes)).also {
-                    dexCache[packageName] = it
+                    publishDex(packageName, it)
                 }
             } catch (e: Exception) {
                 Log.w(TAG, "Failed to restore cached DEX analysis for $packageName", e)
@@ -126,9 +139,20 @@ class AnalysisRepository(
     }
 
     /**
+     * Observes live [DexAnalysis] snapshots for [packageName] as the background engine discovers
+     * new findings, restoring from Room first if the process restarted.
+     */
+    fun observeDex(packageName: String): Flow<DexAnalysis?> = flow {
+        if (dexCache[packageName] == null) {
+            loadCachedDex(packageName)
+        }
+        emitAll(liveDexFlowFor(packageName))
+    }
+
+    /**
      * Stream live [DexAnalyzer.DexAnalysisUpdate] snapshots for [manifestAnalysis.packageName],
-     * serving from Room cache immediately when up-to-date, updating [dexCache] on every snapshot,
-     * and persisting the completed analysis to Room.
+     * serving from Room cache immediately when up-to-date, publishing every snapshot to
+     * [observeDex], and persisting progress to Room on [Dispatchers.IO].
      */
     fun analyzeDexStream(
         apkPaths: List<String>,
@@ -147,7 +171,7 @@ class AnalysisRepository(
             ) {
                 try {
                     val dex = json.decodeFromString<DexAnalysis>(gzipDecompress(cached.dexJson))
-                    dexCache[packageName] = dex
+                    publishDex(packageName, dex)
                     emit(
                         DexAnalyzer.DexAnalysisUpdate.Snapshot(
                             analysis = dex,
@@ -168,7 +192,7 @@ class AnalysisRepository(
         try {
             dexAnalyzer.analyzeStream(apkPaths, manifestAnalysis).collect { update ->
                 if (update is DexAnalyzer.DexAnalysisUpdate.Snapshot) {
-                    dexCache[packageName] = update.analysis
+                    publishDex(packageName, update.analysis)
                     latestAnalysis = update.analysis
                     val now = System.currentTimeMillis()
                     if (versionCode > 0 &&
@@ -189,23 +213,38 @@ class AnalysisRepository(
                 }
             }
         }
-    }
+    }.conflate()
 
     suspend fun analyzeDex(
         apkPaths: List<String>,
         manifestAnalysis: ManifestAnalysis,
         versionCode: Long = 0,
         appName: String = "",
+        maxDurationMs: Long? = null,
         onUpdate: ((DexAnalyzer.DexAnalysisUpdate) -> Unit)? = null
     ): DexAnalysis {
         var latestDex: DexAnalysis? = null
-        analyzeDexStream(apkPaths, manifestAnalysis, versionCode, appName).collect { update ->
-            onUpdate?.invoke(update)
-            if (update is DexAnalyzer.DexAnalysisUpdate.Snapshot) {
-                latestDex = update.analysis
+        val collectBlock: suspend () -> Unit = {
+            analyzeDexStream(apkPaths, manifestAnalysis, versionCode, appName).collect { update ->
+                onUpdate?.invoke(update)
+                if (update is DexAnalyzer.DexAnalysisUpdate.Snapshot) {
+                    latestDex = update.analysis
+                }
             }
         }
-        return requireNotNull(latestDex) { "DEX analysis stream ended without emitting a snapshot" }
+        if (maxDurationMs != null && maxDurationMs > 0L) {
+            withTimeoutOrNull(maxDurationMs) { collectBlock() }
+        } else {
+            collectBlock()
+        }
+        return latestDex ?: dexCache[manifestAnalysis.packageName]
+            ?: DexAnalysis(
+                packageName = manifestAnalysis.packageName,
+                contentProviderUris = emptyList(),
+                intentExtras = emptyList(),
+                fileProviderPaths = emptyList(),
+                rawContentUriStrings = emptyList()
+            )
     }
 
     private suspend fun persistResult(

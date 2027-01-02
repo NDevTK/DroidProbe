@@ -10,11 +10,14 @@ import com.droidprobe.app.data.model.CrudOperationInfo
 import com.droidprobe.app.data.model.ProviderComponent
 import com.droidprobe.app.data.repository.AnalysisRepository
 import com.droidprobe.app.interaction.ContentProviderInteractor
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 data class QueryableUri(
     val uri: String,
@@ -55,109 +58,119 @@ class ContentProviderViewModel(
         viewModelScope.launch {
             try {
                 val manifest = analysisRepository.analyzeManifest(packageName)
-                val dex = analysisRepository.loadCachedDex(packageName)
+                analysisRepository.observeDex(packageName).collect { dex ->
+                    val built = withContext(Dispatchers.Default) {
+                        val urisByUri = linkedMapOf<String, QueryableUri>()
 
-                val urisByUri = linkedMapOf<String, QueryableUri>()
+                        fun addOrMergeUri(entry: QueryableUri) {
+                            val existing = urisByUri[entry.uri]
+                            if (existing == null) {
+                                urisByUri[entry.uri] = entry
+                            } else {
+                                urisByUri[entry.uri] = existing.copy(
+                                    source = if (existing.source == "DEX" || entry.source != "DEX") existing.source else entry.source,
+                                    sourceClass = existing.sourceClass ?: entry.sourceClass,
+                                    matchCode = existing.matchCode ?: entry.matchCode,
+                                    columns = (existing.columns + entry.columns).distinct(),
+                                    suggestedSelections = (existing.suggestedSelections + entry.suggestedSelections).distinct(),
+                                    suggestedSortOrders = (existing.suggestedSortOrders + entry.suggestedSortOrders).distinct()
+                                )
+                            }
+                        }
 
-                fun addOrMergeUri(entry: QueryableUri) {
-                    val existing = urisByUri[entry.uri]
-                    if (existing == null) {
-                        urisByUri[entry.uri] = entry
-                    } else {
-                        urisByUri[entry.uri] = existing.copy(
-                            source = if (existing.source == "DEX" || entry.source != "DEX") existing.source else entry.source,
-                            sourceClass = existing.sourceClass ?: entry.sourceClass,
-                            matchCode = existing.matchCode ?: entry.matchCode,
-                            columns = (existing.columns + entry.columns).distinct(),
-                            suggestedSelections = (existing.suggestedSelections + entry.suggestedSelections).distinct(),
-                            suggestedSortOrders = (existing.suggestedSortOrders + entry.suggestedSortOrders).distinct()
-                        )
-                    }
-                }
+                        // Build lookup maps for CRUD query metadata by source class (smali format)
+                        val crudQueryOps = dex?.crudOperations?.filter { it.operation == "QUERY" } ?: emptyList()
+                        val selectionsByClass = crudQueryOps.groupBy { it.sourceClass }
+                            .mapValues { (_, ops) -> ops.flatMap { it.selectionTemplates }.distinct() }
+                        val sortsByClass = crudQueryOps.groupBy { it.sourceClass }
+                            .mapValues { (_, ops) -> ops.flatMap { it.sortOrders }.distinct() }
 
-                // Build lookup maps for CRUD query metadata by source class (smali format)
-                val crudQueryOps = dex?.crudOperations?.filter { it.operation == "QUERY" } ?: emptyList()
-                val selectionsByClass = crudQueryOps.groupBy { it.sourceClass }
-                    .mapValues { (_, ops) -> ops.flatMap { it.selectionTemplates }.distinct() }
-                val sortsByClass = crudQueryOps.groupBy { it.sourceClass }
-                    .mapValues { (_, ops) -> ops.flatMap { it.sortOrders }.distinct() }
+                        // Caller-side query suggestions by authority
+                        val callerQueries = dex?.contentResolverQueries ?: emptyList()
+                        val callerSelByAuth = callerQueries.filter { it.uri != null && it.selection != null }
+                            .groupBy { it.uri!!.removePrefix("content://").substringBefore('/') }
+                            .mapValues { (_, qs) -> qs.mapNotNull { it.selection }.distinct() }
+                        val callerSortByAuth = callerQueries.filter { it.uri != null && it.sortOrder != null }
+                            .groupBy { it.uri!!.removePrefix("content://").substringBefore('/') }
+                            .mapValues { (_, qs) -> qs.mapNotNull { it.sortOrder }.distinct() }
 
-                // Caller-side query suggestions by authority
-                val callerQueries = dex?.contentResolverQueries ?: emptyList()
-                val callerSelByAuth = callerQueries.filter { it.uri != null && it.selection != null }
-                    .groupBy { it.uri!!.removePrefix("content://").substringBefore('/') }
-                    .mapValues { (_, qs) -> qs.mapNotNull { it.selection }.distinct() }
-                val callerSortByAuth = callerQueries.filter { it.uri != null && it.sortOrder != null }
-                    .groupBy { it.uri!!.removePrefix("content://").substringBefore('/') }
-                    .mapValues { (_, qs) -> qs.mapNotNull { it.sortOrder }.distinct() }
+                        dex?.contentProviderUris?.forEach { info ->
+                            val smaliClass = info.sourceClass
+                            val authority = info.authority
+                            val selections = (selectionsByClass[smaliClass] ?: emptyList()) +
+                                (authority?.let { callerSelByAuth[it] } ?: emptyList())
+                            val sorts = (sortsByClass[smaliClass] ?: emptyList()) +
+                                (authority?.let { callerSortByAuth[it] } ?: emptyList())
 
-                dex?.contentProviderUris?.forEach { info ->
-                    val smaliClass = info.sourceClass
-                    val authority = info.authority
-                    val selections = (selectionsByClass[smaliClass] ?: emptyList()) +
-                        (authority?.let { callerSelByAuth[it] } ?: emptyList())
-                    val sorts = (sortsByClass[smaliClass] ?: emptyList()) +
-                        (authority?.let { callerSortByAuth[it] } ?: emptyList())
-
-                    addOrMergeUri(
-                        QueryableUri(
-                            uri = info.uriPattern,
-                            source = "DEX",
-                            sourceClass = smaliClass
-                                .removePrefix("L").removeSuffix(";").replace('/', '.'),
-                            matchCode = info.matchCode,
-                            columns = info.associatedColumns,
-                            suggestedSelections = selections.distinct(),
-                            suggestedSortOrders = sorts.distinct()
-                        )
-                    )
-                }
-
-                dex?.rawContentUriStrings?.forEach { raw ->
-                    if (raw !in urisByUri) {
-                        addOrMergeUri(
-                            QueryableUri(
-                                uri = raw,
-                                source = "String constant",
-                                sourceClass = null,
-                                matchCode = null,
-                                columns = emptyList()
-                            )
-                        )
-                    }
-                }
-
-                val dexAuthorities = urisByUri.keys.mapNotNull { Uri.parse(it).authority }.toSet()
-                manifest.providers.filter { it.isExported }.forEach { provider ->
-                    val rawAuth = provider.authority ?: return@forEach
-                    for (auth in rawAuth.split(';').map { it.trim() }.filter { it.isNotEmpty() }) {
-                        if (auth !in dexAuthorities) {
                             addOrMergeUri(
                                 QueryableUri(
-                                    uri = "content://$auth/",
-                                    source = "Manifest",
-                                    sourceClass = provider.name,
-                                    matchCode = null,
-                                    columns = emptyList()
+                                    uri = info.uriPattern,
+                                    source = "DEX",
+                                    sourceClass = smaliClass
+                                        .removePrefix("L").removeSuffix(";").replace('/', '.'),
+                                    matchCode = info.matchCode,
+                                    columns = info.associatedColumns,
+                                    suggestedSelections = selections.distinct(),
+                                    suggestedSortOrders = sorts.distinct()
                                 )
                             )
                         }
+
+                        dex?.rawContentUriStrings?.forEach { raw ->
+                            if (raw !in urisByUri) {
+                                addOrMergeUri(
+                                    QueryableUri(
+                                        uri = raw,
+                                        source = "String constant",
+                                        sourceClass = null,
+                                        matchCode = null,
+                                        columns = emptyList()
+                                    )
+                                )
+                            }
+                        }
+
+                        val dexAuthorities = urisByUri.keys.mapNotNull { Uri.parse(it).authority }.toSet()
+                        manifest.providers.filter { it.isExported }.forEach { provider ->
+                            val rawAuth = provider.authority ?: return@forEach
+                            for (auth in rawAuth.split(';').map { it.trim() }.filter { it.isNotEmpty() }) {
+                                if (auth !in dexAuthorities) {
+                                    addOrMergeUri(
+                                        QueryableUri(
+                                            uri = "content://$auth/",
+                                            source = "Manifest",
+                                            sourceClass = provider.name,
+                                            matchCode = null,
+                                            columns = emptyList()
+                                        )
+                                    )
+                                }
+                            }
+                        }
+
+                        val dedupedCalls = (dex?.contentProviderCalls ?: emptyList())
+                            .distinctBy { Triple(it.authority, it.methodName, it.arg) }
+                        val dedupedCrud = (dex?.crudOperations ?: emptyList())
+                            .distinctBy { it.sourceClass to it.operation }
+                        Triple(urisByUri.values.toList(), dedupedCalls, dedupedCrud)
+                    }
+                    val (freshUris, dedupedCalls, dedupedCrud) = built
+                    _uiState.update { state ->
+                        val prevByUri = state.queryableUris.associateBy { it.uri }
+                        val mergedUris = freshUris.map { u ->
+                            val old = prevByUri[u.uri]
+                            if (old != null) u.copy(result = old.result, isQuerying = old.isQuerying) else u
+                        }
+                        state.copy(
+                            providers = manifest.providers,
+                            queryableUris = mergedUris,
+                            callMethods = dedupedCalls,
+                            crudOperations = dedupedCrud
+                        )
                     }
                 }
-
-                val dedupedCalls = (dex?.contentProviderCalls ?: emptyList())
-                    .distinctBy { Triple(it.authority, it.methodName, it.arg) }
-                val dedupedCrud = (dex?.crudOperations ?: emptyList())
-                    .distinctBy { it.sourceClass to it.operation }
-
-                _uiState.update {
-                    it.copy(
-                        providers = manifest.providers,
-                        queryableUris = urisByUri.values.toList(),
-                        callMethods = dedupedCalls,
-                        crudOperations = dedupedCrud
-                    )
-                }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 Log.w(TAG, "Failed to load content provider analysis for $packageName", e)
                 _uiState.update { it.copy(error = e.message ?: "Failed to load analysis") }

@@ -12,11 +12,14 @@ import com.droidprobe.app.data.model.IntentInfo
 import com.droidprobe.app.data.model.OrderedBroadcastInfo
 import com.droidprobe.app.data.repository.AnalysisRepository
 import com.droidprobe.app.interaction.IntentLauncher
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * A launchable target — a discovered exported component with pre-filled intent details.
@@ -86,39 +89,36 @@ class IntentBuilderViewModel(
         viewModelScope.launch {
             try {
                 val manifest = analysisRepository.analyzeManifest(packageName)
-                val dex = analysisRepository.loadCachedDex(packageName)
-                val discoveredExtras = dex?.intentExtras ?: emptyList()
+                analysisRepository.observeDex(packageName).collect { dex ->
+                    val built = withContext(Dispatchers.Default) {
+                        val discoveredExtras = dex?.intentExtras ?: emptyList()
 
-                val schemeByAuthority = mutableMapOf<String, String>()
-                val patternsByClass = mutableMapOf<String, MutableList<DeepLinkInfo>>()
-                val patternsByAuthority = mutableMapOf<String, MutableList<DeepLinkInfo>>()
-                dex?.deepLinkUriStrings?.forEach { uriStr ->
-                    val schemeEnd = uriStr.indexOf("://")
-                    if (schemeEnd > 0) {
-                        val scheme = uriStr.substring(0, schemeEnd)
-                        val authority = uriStr.substring(schemeEnd + 3).substringBefore('/')
-                        if (authority.isNotEmpty()) schemeByAuthority[authority] = scheme
-                    }
-                }
-                dex?.deepLinks?.forEach { link ->
-                    val uri = link.uriPattern
-                    val host = link.host
-                        ?: uri.substringAfter("://", uri).substringBefore('/')
-                    if (!link.scheme.isNullOrEmpty() && host.isNotEmpty()) {
-                        schemeByAuthority[host] = link.scheme
-                    }
-                    patternsByClass.getOrPut(link.sourceClass) { mutableListOf() }.add(link)
-                    if (host.isNotEmpty()) {
-                        patternsByAuthority.getOrPut(host) { mutableListOf() }.add(link)
-                    }
-                }
+                        val schemeByAuthority = mutableMapOf<String, String>()
+                        val patternsByClass = mutableMapOf<String, MutableList<DeepLinkInfo>>()
+                        val patternsByAuthority = mutableMapOf<String, MutableList<DeepLinkInfo>>()
+                        dex?.deepLinkUriStrings?.forEach { uriStr ->
+                            val schemeEnd = uriStr.indexOf("://")
+                            if (schemeEnd > 0) {
+                                val scheme = uriStr.substring(0, schemeEnd)
+                                val authority = uriStr.substring(schemeEnd + 3).substringBefore('/')
+                                if (authority.isNotEmpty()) schemeByAuthority[authority] = scheme
+                            }
+                        }
+                        dex?.deepLinks?.forEach { link ->
+                            val uri = link.uriPattern
+                            val host = link.host
+                                ?: uri.substringAfter("://", uri).substringBefore('/')
+                            if (!link.scheme.isNullOrEmpty() && host.isNotEmpty()) {
+                                schemeByAuthority[host] = link.scheme
+                            }
+                            patternsByClass.getOrPut(link.sourceClass) { mutableListOf() }.add(link)
+                            if (host.isNotEmpty()) {
+                                patternsByAuthority.getOrPut(host) { mutableListOf() }.add(link)
+                            }
+                        }
 
-                // Cache indexes for lazy param resolution
-                cachedPatternsByClass = patternsByClass
-                cachedPatternsByAuthority = patternsByAuthority
-                cachedSchemeByAuthority = schemeByAuthority
-                cachedProducerUrls = (dex?.allUrlStrings ?: emptyList()) +
-                    (dex?.deepLinkUriStrings ?: emptyList())
+                        val producerUrls = (dex?.allUrlStrings ?: emptyList()) +
+                            (dex?.deepLinkUriStrings ?: emptyList())
 
                 // Collect Intent.setData()/setDataAndType() URIs
                 val intentDataUris = dex?.discoveredDataUris ?: emptySet()
@@ -228,7 +228,7 @@ class IntentBuilderViewModel(
 
                         // Producer URL scanning — collect base URIs only (params resolved lazily)
                         if (filterDeepLinkUris.isNotEmpty()) {
-                            for (urlStr in cachedProducerUrls) {
+                            for (urlStr in producerUrls) {
                                 val urlNoFragment = urlStr.substringBefore('#')
                                 val queryIdx = urlNoFragment.indexOf('?')
                                 if (queryIdx < 0) continue
@@ -268,8 +268,8 @@ class IntentBuilderViewModel(
 
                         // Look up ordered broadcast info for receivers
                         val broadcastInfo = if (type == "Receiver") {
-                            val compSmali = "L${comp.name.replace('.', '/')};"
-                            orderedBroadcasts.find { it.sourceClass == compSmali }
+                            val compSmaliRec = "L${comp.name.replace('.', '/')};"
+                            orderedBroadcasts.find { it.sourceClass == compSmaliRec }
                         } else null
 
                         targets.add(
@@ -293,13 +293,67 @@ class IntentBuilderViewModel(
                 addTargets(manifest.services, "Service")
                 addTargets(manifest.receivers, "Receiver")
 
-                _uiState.update { it.copy(targets = targets) }
+                BuiltTargets(targets, patternsByClass, patternsByAuthority, schemeByAuthority, producerUrls)
+                    }
+
+                    cachedPatternsByClass = built.patternsByClass
+                    cachedPatternsByAuthority = built.patternsByAuthority
+                    cachedSchemeByAuthority = built.schemeByAuthority
+                    cachedProducerUrls = built.producerUrls
+
+                    _uiState.update { state ->
+                        val refreshedExpanded = state.expandedTarget?.let { exp ->
+                            built.targets.find { it.component.name == exp.component.name && it.type == exp.type } ?: exp
+                        }
+                        val refreshedExtras = if (refreshedExpanded != null) {
+                            val typedByKey = state.extras.associateBy { it.key }
+                            refreshedExpanded.discoveredExtras.map { info ->
+                                val prev = typedByKey[info.extraKey]
+                                ExtraEntry(
+                                    key = info.extraKey,
+                                    value = prev?.value ?: "",
+                                    type = info.extraType ?: prev?.type ?: "String",
+                                    suggestedValues = info.possibleValues,
+                                    associatedAction = info.associatedAction,
+                                    defaultValue = info.defaultValue
+                                )
+                            }
+                        } else {
+                            state.extras
+                        }
+                        val refreshedQueryParams = if (refreshedExpanded != null && state.dataUri.isNotBlank()) {
+                            val typedByKey = state.queryParams.associateBy { it.key }
+                            resolveQueryParams(state.dataUri).map { qp ->
+                                val prev = typedByKey[qp.key]
+                                if (prev != null && prev.value.isNotEmpty()) qp.copy(value = prev.value) else qp
+                            }
+                        } else {
+                            state.queryParams
+                        }
+                        state.copy(
+                            targets = built.targets,
+                            expandedTarget = refreshedExpanded,
+                            extras = refreshedExtras,
+                            queryParams = refreshedQueryParams
+                        )
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 Log.w(TAG, "Failed to load intent builder components for $packageName", e)
                 _uiState.update { it.copy(error = e.message ?: "Failed to load components") }
             }
         }
     }
+
+    private data class BuiltTargets(
+        val targets: List<LaunchableTarget>,
+        val patternsByClass: Map<String, List<DeepLinkInfo>>,
+        val patternsByAuthority: Map<String, List<DeepLinkInfo>>,
+        val schemeByAuthority: Map<String, String>,
+        val producerUrls: List<String>
+    )
 
     fun expandTarget(target: LaunchableTarget) {
         val extras = target.discoveredExtras.map { info ->

@@ -11,18 +11,27 @@ import com.droidprobe.app.analysis.observers.ResolvedDigestCall
 import com.droidprobe.app.analysis.observers.SecurityFindingObserver
 import com.droidprobe.app.data.model.DexAnalysis
 import com.droidprobe.app.data.model.ManifestAnalysis
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.yield
+import java.util.concurrent.Executors
 
 /**
  * Clean façade over the unified Int-IR / fair-BFS abstract interpreter.
  *
- * Streams live [DexAnalysisUpdate.Snapshot]s as exploration advances across base and split APKs
- * until natural exhaustion or cooperative coroutine cancellation.
+ * Executes all DEX parsing and bytecode exploration strictly on a dedicated background thread
+ * (below UI thread priority so mobile rendering stays fluid) and streams conflated live
+ * [DexAnalysisUpdate.Snapshot]s as new findings appear until natural exhaustion or cancellation.
  */
-class DexAnalyzer {
+class DexAnalyzer(
+    private val analysisDispatcher: CoroutineDispatcher = DEFAULT_ANALYSIS_DISPATCHER
+) {
 
     sealed interface DexAnalysisUpdate {
         data class Progress(val phase: String) : DexAnalysisUpdate
@@ -45,6 +54,12 @@ class DexAnalyzer {
         val engine: UnifiedEngine,
         private val securityAnalyzer: SecurityAnalyzer = SecurityAnalyzer()
     ) {
+        /** Cheap O(1) fingerprint of total discovered findings across all observers. */
+        fun discoverySignature(): Long =
+            (securityObserver.findingCount.toLong() shl 40) xor
+                (ipcObserver.discoveryCount.toLong() shl 20) xor
+                dataObserver.discoveryCount.toLong()
+
         fun buildSnapshot(): DexAnalysis {
             val fpPaths = ipcObserver.snapshotFileProviderPaths()
             val dynReceivers = ipcObserver.snapshotDynamicReceivers()
@@ -117,9 +132,10 @@ class DexAnalyzer {
     }
 
     /**
-     * Streams live [DexAnalysisUpdate]s across base and split APKs using fair-BFS quantum execution.
-     * Emits an initial snapshot immediately after DEX/resource indexing, then streams incremental
-     * snapshots periodically until natural exhaustion (`isExhausted = true`) or caller cancellation.
+     * Streams live [DexAnalysisUpdate]s across base and split APKs on a dedicated background
+     * thread. Emits Snapshot #1 immediately after DEX/resource indexing, then streams incremental
+     * snapshots as soon as new findings appear (debounced to keep Compose frames smooth) and on a
+     * steady progress heartbeat until natural exhaustion (`isExhausted = true`) or cancellation.
      */
     fun analyzeStream(
         apkPaths: List<String>,
@@ -139,18 +155,28 @@ class DexAnalyzer {
             if (session.engine.isExhausted) return@flow
 
             var lastEmitMs = System.currentTimeMillis()
-            var lastFindingCount = 0
+            var lastDiscoverySig = session.discoverySignature()
+            var lastSecurityCount = session.securityObserver.findingCount
             var quantaSinceCheck = 0
 
             while (currentCoroutineContext().isActive && session.engine.stepQuantum()) {
                 quantaSinceCheck++
                 if (quantaSinceCheck >= QUANTA_PER_TIME_CHECK) {
                     quantaSinceCheck = 0
+                    yield()
                     val now = System.currentTimeMillis()
-                    val curFindings = session.securityObserver.snapshotFindings().size
-                    if (now - lastEmitMs >= SNAPSHOT_INTERVAL_MS || curFindings > lastFindingCount) {
+                    val curSig = session.discoverySignature()
+                    val curSecCount = session.securityObserver.findingCount
+                    val elapsed = now - lastEmitMs
+                    val hasNewSecurity = curSecCount != lastSecurityCount
+                    val hasNewSurface = curSig != lastDiscoverySig
+                    val shouldEmit = hasNewSecurity ||
+                        (hasNewSurface && elapsed >= MIN_FINDING_EMIT_INTERVAL_MS) ||
+                        elapsed >= SNAPSHOT_INTERVAL_MS
+                    if (shouldEmit) {
                         lastEmitMs = now
-                        lastFindingCount = curFindings
+                        lastDiscoverySig = curSig
+                        lastSecurityCount = curSecCount
                         emit(
                             DexAnalysisUpdate.Snapshot(
                                 analysis = session.buildSnapshot(),
@@ -172,7 +198,7 @@ class DexAnalyzer {
         } finally {
             session.close()
         }
-    }
+    }.flowOn(analysisDispatcher).conflate()
 
     /** Convenience suspending entry point collecting [analyzeStream] to completion. */
     suspend fun analyze(
@@ -194,7 +220,16 @@ class DexAnalyzer {
     }
 
     companion object {
+        private const val MIN_FINDING_EMIT_INTERVAL_MS = 120L
         private const val SNAPSHOT_INTERVAL_MS = 350L
         private const val QUANTA_PER_TIME_CHECK = 16
+
+        private val DEFAULT_ANALYSIS_DISPATCHER: CoroutineDispatcher =
+            Executors.newSingleThreadExecutor { runnable ->
+                Thread(runnable, "DroidProbe-Analyzer").apply {
+                    isDaemon = true
+                    priority = (Thread.NORM_PRIORITY - 1).coerceAtLeast(Thread.MIN_PRIORITY)
+                }
+            }.asCoroutineDispatcher()
     }
 }

@@ -15,12 +15,14 @@ import com.droidprobe.app.data.model.SensitiveString
 import com.droidprobe.app.data.repository.AnalysisRepository
 import com.droidprobe.app.ui.apiexplorer.KEY_CATEGORIES
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.net.URI
 import java.net.URISyntaxException
 
@@ -73,28 +75,36 @@ class AnalysisViewModel(
         dexJob = viewModelScope.launch {
             _uiState.update { it.copy(isLoading = true, error = null) }
             try {
-                val appInfo = packageManager.getApplicationInfo(packageName, 0)
-                val appName = packageManager.getApplicationLabel(appInfo).toString()
-                val sourceDir = appInfo.sourceDir
-                val apkPaths = buildList {
-                    add(sourceDir)
-                    appInfo.splitSourceDirs?.let { addAll(it) }
+                val pkgMeta = withContext(Dispatchers.IO) {
+                    val appInfo = packageManager.getApplicationInfo(packageName, 0)
+                    val appName = packageManager.getApplicationLabel(appInfo).toString()
+                    val sourceDir = appInfo.sourceDir
+                    val apkPaths = buildList {
+                        add(sourceDir)
+                        appInfo.splitSourceDirs?.let { addAll(it) }
+                    }
+                    val versionCode = packageManager.getPackageInfo(packageName, 0).longVersionCode
+                    PackageMeta(appName, sourceDir, apkPaths, versionCode)
                 }
-                val versionCode = packageManager.getPackageInfo(packageName, 0).longVersionCode
 
-                val manifest = analysisRepository.analyzeManifest(packageName, sourceDir, versionCode, appName)
+                val manifest = analysisRepository.analyzeManifest(
+                    packageName,
+                    pkgMeta.sourceDir,
+                    pkgMeta.versionCode,
+                    pkgMeta.appName
+                )
 
                 _uiState.update {
                     it.copy(
-                        appName = appName,
-                        sourceDir = sourceDir,
+                        appName = pkgMeta.appName,
+                        sourceDir = pkgMeta.sourceDir,
                         manifestAnalysis = manifest,
                         isLoading = false
                     )
                 }
 
-                // Automatically start open-ended streaming DEX BFS across base + split APKs
-                analyzeDexInternal(apkPaths, manifest, versionCode, appName, forceReanalyze)
+                // Automatically start open-ended streaming DEX BFS on background thread across base + split APKs
+                analyzeDexInternal(pkgMeta.apkPaths, manifest, pkgMeta.versionCode, pkgMeta.appName, forceReanalyze)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -141,7 +151,8 @@ class AnalysisViewModel(
                 Log.w(TAG, "Failed to load cross-app summaries for $packageName", e)
                 emptyList()
             }
-            var lastCrossAppKey: Pair<Int, Int>? = null
+            var lastCrossAppKey: IntArray? = null
+            val securityAnalyzer = SecurityAnalyzer()
             analysisRepository.analyzeDexStream(
                 apkPaths = apkPaths,
                 manifestAnalysis = manifest,
@@ -154,26 +165,37 @@ class AnalysisViewModel(
                         _uiState.update { it.copy(dexProgress = update.phase) }
                     }
                     is DexAnalyzer.DexAnalysisUpdate.Snapshot -> {
-                        val surface = buildApiSurface(update.analysis)
-                        var mergedDex = update.analysis
-                        var crossLinks = _uiState.value.crossAppIpcLinks
-                        if (crossAppSummaries.isNotEmpty()) {
-                            val key = update.analysis.outgoingIntents.size to update.analysis.securityWarnings.size
-                            if (update.isExhausted || key != lastCrossAppKey) {
-                                lastCrossAppKey = key
-                                try {
-                                    val crossResult = SecurityAnalyzer().analyzeCrossApp(manifest, update.analysis, crossAppSummaries)
-                                    crossLinks = crossResult.ipcLinks
-                                    if (crossResult.warnings.isNotEmpty()) {
-                                        val combined = (update.analysis.securityWarnings + crossResult.warnings)
-                                            .sortedWith(compareBy({ it.severity.ordinal }, { it.category }))
-                                        mergedDex = update.analysis.copy(securityWarnings = combined)
+                        val prevLinks = _uiState.value.crossAppIpcLinks
+                        val computed = withContext(Dispatchers.Default) {
+                            val surface = buildApiSurface(update.analysis)
+                            var mergedDex = update.analysis
+                            var crossLinks = prevLinks
+                            if (crossAppSummaries.isNotEmpty()) {
+                                val key = intArrayOf(
+                                    update.analysis.outgoingIntents.size,
+                                    update.analysis.securityWarnings.size,
+                                    update.analysis.contentProviderUris.size,
+                                    update.analysis.contentResolverQueries.size,
+                                    update.analysis.crudOperations.size
+                                )
+                                if (update.isExhausted || lastCrossAppKey == null || !key.contentEquals(lastCrossAppKey)) {
+                                    lastCrossAppKey = key
+                                    try {
+                                        val crossResult = securityAnalyzer.analyzeCrossApp(manifest, update.analysis, crossAppSummaries)
+                                        crossLinks = crossResult.ipcLinks
+                                        if (crossResult.warnings.isNotEmpty()) {
+                                            val combined = (update.analysis.securityWarnings + crossResult.warnings)
+                                                .sortedWith(compareBy({ it.severity.ordinal }, { it.category }))
+                                            mergedDex = update.analysis.copy(securityWarnings = combined)
+                                        }
+                                    } catch (e: Exception) {
+                                        Log.w(TAG, "Failed to compute cross-app analysis for $packageName", e)
                                     }
-                                } catch (e: Exception) {
-                                    Log.w(TAG, "Failed to compute cross-app analysis for $packageName", e)
                                 }
                             }
+                            Triple(surface, mergedDex, crossLinks)
                         }
+                        val (surface, mergedDex, crossLinks) = computed
                         _uiState.update {
                             it.copy(
                                 dexAnalysis = mergedDex,
@@ -217,6 +239,13 @@ class AnalysisViewModel(
             return AnalysisViewModel(packageName, analysisRepository, packageManager) as T
         }
     }
+
+    private data class PackageMeta(
+        val appName: String,
+        val sourceDir: String,
+        val apkPaths: List<String>,
+        val versionCode: Long
+    )
 
     internal data class ApiSurfaceSummary(
         val groups: List<ApiSurfaceGroup>,

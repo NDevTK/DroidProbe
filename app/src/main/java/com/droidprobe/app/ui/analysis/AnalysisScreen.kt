@@ -25,6 +25,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Folder
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Storage
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -101,6 +102,16 @@ fun AnalysisScreen(
                             Icons.AutoMirrored.Filled.ArrowBack,
                             contentDescription = "Back"
                         )
+                    }
+                },
+                actions = {
+                    if (!uiState.isLoading && !uiState.isDexAnalyzing) {
+                        IconButton(onClick = { viewModel.analyze(forceReanalyze = true) }) {
+                            Icon(
+                                Icons.Default.Refresh,
+                                contentDescription = "Re-analyze"
+                            )
+                        }
                     }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(
@@ -229,7 +240,8 @@ fun AnalysisScreen(
                         if (dex.securityWarnings.isNotEmpty()) {
                             val crossAppCategories = setOf(
                                 "CROSS_APP_REDIRECT_CHAIN",
-                                "CROSS_APP_PERMISSION_BYPASS"
+                                "CROSS_APP_PERMISSION_BYPASS",
+                                "CROSS_APP_TASK_HIJACKING"
                             )
                             val perAppWarnings = dex.securityWarnings.filter { it.category !in crossAppCategories }
                             val crossAppWarnings = dex.securityWarnings.filter { it.category in crossAppCategories }

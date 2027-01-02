@@ -66,18 +66,57 @@ class DataAndApiObserver(
         val openFileModes: LinkedHashSet<String> = LinkedHashSet()
     )
 
-    private data class RetrofitMethodTemplate(
+    private class RetrofitMethodTemplate(
         val interfaceClassId: Int,
         val interfaceDesc: String,
         val methodName: String,
+        val paramCount: Int,
         val httpMethod: String,
         val path: String,
         val isDynamicUrl: Boolean,
         val queryParams: List<String>,
         val pathParams: List<String>,
         val headerParams: List<String>,
-        val hasBody: Boolean
+        val hasBody: Boolean,
+        val queryParamByArgIdx: Map<Int, String>,
+        val pathParamByArgIdx: Map<Int, String>,
+        val headerParamByArgIdx: Map<Int, String>,
+        val urlArgIdx: Int,
+        val queryParamExamples: LinkedHashMap<String, LinkedHashSet<String>> = LinkedHashMap(),
+        val pathParamExamples: LinkedHashMap<String, LinkedHashSet<String>> = LinkedHashMap(),
+        val headerParamExamples: LinkedHashMap<String, LinkedHashSet<String>> = LinkedHashMap()
     )
+
+    private data class HttpEndpointKey(
+        val baseUrl: String,
+        val path: String,
+        val sourceClass: String,
+        val sourceType: String
+    )
+
+    private class MutableHttpEndpoint(
+        val fullUrl: String,
+        val baseUrl: String,
+        val path: String,
+        var httpMethod: String?,
+        val sourceClass: String,
+        val sourceType: String,
+        val methodName: String?,
+        var hasBody: Boolean = false,
+        val queryParams: LinkedHashSet<String> = LinkedHashSet(),
+        val headerParams: LinkedHashSet<String> = LinkedHashSet(),
+        val queryParamExamples: LinkedHashMap<String, LinkedHashSet<String>> = LinkedHashMap(),
+        val headerParamExamples: LinkedHashMap<String, LinkedHashSet<String>> = LinkedHashMap()
+    )
+
+    private class PendingHttpBuilder {
+        var httpMethod: String? = null
+        var hasBody: Boolean = false
+        val queryParams = LinkedHashSet<String>()
+        val headerParams = LinkedHashSet<String>()
+        val queryParamExamples = LinkedHashMap<String, LinkedHashSet<String>>()
+        val headerParamExamples = LinkedHashMap<String, LinkedHashSet<String>>()
+    }
 
     private val rawContentUris = LinkedHashSet<String>()
     private val deepLinkUriStrings = LinkedHashSet<String>()
@@ -95,10 +134,19 @@ class DataAndApiObserver(
     private val crudEntries = LinkedHashMap<Triple<Int, String, String?>, MutableCrudEntry>()
 
     private val retrofitTemplates = ArrayList<RetrofitMethodTemplate>()
+    private val retrofitTemplatesByKey = HashMap<Pair<String, String>, ArrayList<RetrofitMethodTemplate>>()
     private val scannedRetrofitClasses = HashSet<Int>()
-    private val dynamicHttpEndpoints = LinkedHashSet<ApiEndpoint>()
+    private val dynamicHttpEndpoints = LinkedHashMap<HttpEndpointKey, MutableHttpEndpoint>()
+    private val endpointByBuilderKey = HashMap<Long, MutableHttpEndpoint>()
+    private val pendingByBuilderKey = HashMap<Long, PendingHttpBuilder>()
+    private var exampleDiscoveryCount = 0
     private val sensitiveByValue = LinkedHashMap<String, SensitiveString>()
     private val keyAssociatedUrls = HashMap<String, LinkedHashSet<String>>()
+
+    val discoveryCount: Int
+        get() = providerEntries.size + deepLinkEntries.size + providerCalls.size +
+            resolverQueries.size + crudEntries.size + retrofitTemplates.size +
+            dynamicHttpEndpoints.size + sensitiveByValue.size + exampleDiscoveryCount
 
     init {
         seedFromRawStringsAndManifest()
@@ -195,25 +243,39 @@ class DataAndApiObserver(
         for (mid in clsMeta.methodIds) {
             val mm = source.methodMeta(mid)
             var httpMethod: String? = null
-            var path = ""
+            var rawPath = ""
             val staticHeaders = ArrayList<String>()
+            val staticHeaderExamples = LinkedHashMap<String, LinkedHashSet<String>>()
             for (anno in mm.annotations) {
                 when (anno.typeDescriptor) {
-                    "Lretrofit2/http/GET;" -> { httpMethod = "GET"; path = anno.elements["value"] as? String ?: "" }
-                    "Lretrofit2/http/POST;" -> { httpMethod = "POST"; path = anno.elements["value"] as? String ?: "" }
-                    "Lretrofit2/http/PUT;" -> { httpMethod = "PUT"; path = anno.elements["value"] as? String ?: "" }
-                    "Lretrofit2/http/DELETE;" -> { httpMethod = "DELETE"; path = anno.elements["value"] as? String ?: "" }
-                    "Lretrofit2/http/PATCH;" -> { httpMethod = "PATCH"; path = anno.elements["value"] as? String ?: "" }
-                    "Lretrofit2/http/HEAD;" -> { httpMethod = "HEAD"; path = anno.elements["value"] as? String ?: "" }
-                    "Lretrofit2/http/OPTIONS;" -> { httpMethod = "OPTIONS"; path = anno.elements["value"] as? String ?: "" }
+                    "Lretrofit2/http/GET;" -> { httpMethod = "GET"; rawPath = anno.elements["value"] as? String ?: "" }
+                    "Lretrofit2/http/POST;" -> { httpMethod = "POST"; rawPath = anno.elements["value"] as? String ?: "" }
+                    "Lretrofit2/http/PUT;" -> { httpMethod = "PUT"; rawPath = anno.elements["value"] as? String ?: "" }
+                    "Lretrofit2/http/DELETE;" -> { httpMethod = "DELETE"; rawPath = anno.elements["value"] as? String ?: "" }
+                    "Lretrofit2/http/PATCH;" -> { httpMethod = "PATCH"; rawPath = anno.elements["value"] as? String ?: "" }
+                    "Lretrofit2/http/HEAD;" -> { httpMethod = "HEAD"; rawPath = anno.elements["value"] as? String ?: "" }
+                    "Lretrofit2/http/OPTIONS;" -> { httpMethod = "OPTIONS"; rawPath = anno.elements["value"] as? String ?: "" }
                     "Lretrofit2/http/HTTP;" -> {
                         httpMethod = (anno.elements["method"] as? String)?.uppercase() ?: "HTTP"
-                        path = anno.elements["path"] as? String ?: ""
+                        rawPath = anno.elements["path"] as? String ?: ""
                     }
                     "Lretrofit2/http/Headers;" -> {
                         val raw = anno.elements["value"]
                         if (raw is List<*>) {
-                            for (h in raw) if (h is String) staticHeaders.add(h.substringBefore(':').trim())
+                            for (h in raw) {
+                                if (h is String && ':' in h) {
+                                    val hName = h.substringBefore(':').trim()
+                                    val hVal = h.substringAfter(':').trim()
+                                    if (hName.isNotEmpty()) {
+                                        staticHeaders.add(hName)
+                                        if (hVal.isNotEmpty()) {
+                                            if (staticHeaderExamples.getOrPut(hName) { LinkedHashSet() }.add(hVal)) {
+                                                exampleDiscoveryCount++
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -223,37 +285,87 @@ class DataAndApiObserver(
             val queryParams = ArrayList<String>()
             val pathParams = ArrayList<String>()
             val headerParams = ArrayList<String>(staticHeaders)
+            val queryParamByArgIdx = LinkedHashMap<Int, String>()
+            val pathParamByArgIdx = LinkedHashMap<Int, String>()
+            val headerParamByArgIdx = LinkedHashMap<Int, String>()
+            val inlineQueryExamples = LinkedHashMap<String, LinkedHashSet<String>>()
+            var urlArgIdx = -1
             var isDynamicUrl = false
             var hasBody = false
-            for (pAnnos in source.methodParamAnnotations(mid)) {
-                for (pa in pAnnos) {
+
+            val cleanPath = rawPath.substringBefore('?')
+            val inlineQuery = rawPath.substringAfter('?', "")
+            if (inlineQuery.isNotEmpty()) {
+                for (part in inlineQuery.split('&')) {
+                    val k = part.substringBefore('=').trim()
+                    val v = part.substringAfter('=', "").trim()
+                    if (k.isNotEmpty()) {
+                        queryParams.add(k)
+                        if (v.isNotEmpty() && !v.startsWith("{")) {
+                            if (inlineQueryExamples.getOrPut(k) { LinkedHashSet() }.add(v)) {
+                                exampleDiscoveryCount++
+                            }
+                        }
+                    }
+                }
+            }
+
+            val paramAnnos = source.methodParamAnnotations(mid)
+            for (pIdx in paramAnnos.indices) {
+                val argIdx = pIdx + 1 // Retrofit interface methods are instance calls (arg 0 is receiver)
+                for (pa in paramAnnos[pIdx]) {
                     when (pa.typeDescriptor) {
-                        "Lretrofit2/http/Query;", "Lretrofit2/http/QueryName;" ->
-                            (pa.elements["value"] as? String)?.takeIf { it.isNotEmpty() }?.let { queryParams.add(it) }
-                        "Lretrofit2/http/Path;" ->
-                            (pa.elements["value"] as? String)?.takeIf { it.isNotEmpty() }?.let { pathParams.add(it) }
-                        "Lretrofit2/http/Header;" ->
-                            (pa.elements["value"] as? String)?.takeIf { it.isNotEmpty() }?.let { headerParams.add(it) }
-                        "Lretrofit2/http/Url;" -> isDynamicUrl = true
+                        "Lretrofit2/http/Query;", "Lretrofit2/http/QueryName;" -> {
+                            val qName = (pa.elements["value"] as? String)?.takeIf { it.isNotEmpty() }
+                            if (qName != null) {
+                                queryParams.add(qName)
+                                queryParamByArgIdx[argIdx] = qName
+                            }
+                        }
+                        "Lretrofit2/http/Path;" -> {
+                            val pName = (pa.elements["value"] as? String)?.takeIf { it.isNotEmpty() }
+                            if (pName != null) {
+                                pathParams.add(pName)
+                                pathParamByArgIdx[argIdx] = pName
+                            }
+                        }
+                        "Lretrofit2/http/Header;" -> {
+                            val hName = (pa.elements["value"] as? String)?.takeIf { it.isNotEmpty() }
+                            if (hName != null) {
+                                headerParams.add(hName)
+                                headerParamByArgIdx[argIdx] = hName
+                            }
+                        }
+                        "Lretrofit2/http/Url;" -> {
+                            isDynamicUrl = true
+                            urlArgIdx = argIdx
+                        }
                         "Lretrofit2/http/Body;" -> hasBody = true
                     }
                 }
             }
 
-            retrofitTemplates.add(
-                RetrofitMethodTemplate(
-                    interfaceClassId = classId,
-                    interfaceDesc = clsDesc,
-                    methodName = mm.name,
-                    httpMethod = httpMethod,
-                    path = if (isDynamicUrl) "" else path,
-                    isDynamicUrl = isDynamicUrl,
-                    queryParams = queryParams.distinct(),
-                    pathParams = pathParams.distinct(),
-                    headerParams = headerParams.distinct(),
-                    hasBody = hasBody
-                )
+            val tpl = RetrofitMethodTemplate(
+                interfaceClassId = classId,
+                interfaceDesc = clsDesc,
+                methodName = mm.name,
+                paramCount = mm.paramDescriptors.size,
+                httpMethod = httpMethod,
+                path = if (isDynamicUrl) "" else cleanPath,
+                isDynamicUrl = isDynamicUrl,
+                queryParams = queryParams.distinct(),
+                pathParams = pathParams.distinct(),
+                headerParams = headerParams.distinct(),
+                hasBody = hasBody,
+                queryParamByArgIdx = queryParamByArgIdx,
+                pathParamByArgIdx = pathParamByArgIdx,
+                headerParamByArgIdx = headerParamByArgIdx,
+                urlArgIdx = urlArgIdx,
+                queryParamExamples = inlineQueryExamples,
+                headerParamExamples = staticHeaderExamples
             )
+            retrofitTemplates.add(tpl)
+            retrofitTemplatesByKey.getOrPut(clsDesc to mm.name) { ArrayList(2) }.add(tpl)
         }
     }
 
@@ -393,7 +505,7 @@ class DataAndApiObserver(
             }
         }
 
-        // 6. Retrofit.Builder.baseUrl & Retrofit.create
+        // 6. Retrofit.Builder.baseUrl, Retrofit.create, and Retrofit interface call-site examples
         if (dc == "Lretrofit2/Retrofit\$Builder;" && mn == "baseUrl") {
             val u = DomainOps.stringOf(ev.args.getOrNull(1), ev.heap)
             if (u != null && (u.startsWith("http://") || u.startsWith("https://"))) {
@@ -411,26 +523,153 @@ class DataAndApiObserver(
             }
             return
         }
+        retrofitTemplatesByKey[dc to mn]?.let { candidates ->
+            val argCount = ev.paramDescriptors.size
+            val matched = candidates.firstOrNull { it.paramCount == argCount } ?: candidates.firstOrNull()
+            if (matched != null) {
+                val baseUrls = channels.retrofitBaseUrlsFor(matched.interfaceClassId)
+                for ((argIdx, qName) in matched.queryParamByArgIdx) {
+                    val ex = scalarExampleOf(ev.args.getOrNull(argIdx), ev.paramDescriptors.getOrNull(argIdx - 1), ev.heap)
+                    if (ex != null) {
+                        if (matched.queryParamExamples.getOrPut(qName) { LinkedHashSet() }.add(ex)) {
+                            exampleDiscoveryCount++
+                        }
+                        for (bu in baseUrls) linkKeysInString(ex, bu)
+                    }
+                }
+                for ((argIdx, pName) in matched.pathParamByArgIdx) {
+                    val ex = scalarExampleOf(ev.args.getOrNull(argIdx), ev.paramDescriptors.getOrNull(argIdx - 1), ev.heap)
+                    if (ex != null) {
+                        if (matched.pathParamExamples.getOrPut(pName) { LinkedHashSet() }.add(ex)) {
+                            exampleDiscoveryCount++
+                        }
+                    }
+                }
+                for ((argIdx, hName) in matched.headerParamByArgIdx) {
+                    val ex = scalarExampleOf(ev.args.getOrNull(argIdx), ev.paramDescriptors.getOrNull(argIdx - 1), ev.heap)
+                    if (ex != null) {
+                        if (matched.headerParamExamples.getOrPut(hName) { LinkedHashSet() }.add(ex)) {
+                            exampleDiscoveryCount++
+                        }
+                        for (bu in baseUrls) linkKeysInString(ex, bu)
+                    }
+                }
+                if (matched.urlArgIdx >= 0) {
+                    val dynUrl = DomainOps.stringOf(ev.args.getOrNull(matched.urlArgIdx), ev.heap)
+                    if (dynUrl != null && (dynUrl.startsWith("http://") || dynUrl.startsWith("https://")) && !isXmlNamespaceUrl(dynUrl)) {
+                        allUrlStrings.add(dynUrl)
+                        recordHttpEndpoint(dynUrl, matched.httpMethod, callerDesc, callerMethodName, "Retrofit", hasBody = matched.hasBody)
+                        linkKeysInString(dynUrl, dynUrl)
+                    }
+                }
+            }
+            return
+        }
 
-        // 7. OkHttp Request.Builder / URL / HttpURLConnection
+        // 7. OkHttp Request.Builder / HttpUrl.Builder / URL / HttpURLConnection
+        val recvOid = ev.args.firstOrNull()?.objId ?: -1
+        val bKey = if (recvOid >= 0) builderKey(ev.callerMethodId, recvOid) else -1L
         if ((dc == "Lokhttp3/Request\$Builder;" && mn == "url") ||
             (dc == "Ljava/net/URL;" && mn == "<init>")
         ) {
             val u = DomainOps.stringOf(ev.args.getOrNull(1), ev.heap)
             if (u != null && (u.startsWith("http://") || u.startsWith("https://")) && !isXmlNamespaceUrl(u)) {
                 allUrlStrings.add(u)
-                recordHttpEndpoint(u, null, callerDesc, callerMethodName, if (dc.startsWith("Lokhttp3/")) "OkHttp" else "HttpURLConnection")
+                val ep = recordHttpEndpoint(
+                    fullUrl = u,
+                    httpMethod = null,
+                    sourceClass = callerDesc,
+                    methodName = callerMethodName,
+                    sourceType = if (dc.startsWith("Lokhttp3/")) "OkHttp" else "HttpURLConnection"
+                )
+                if (bKey >= 0L) {
+                    endpointByBuilderKey[bKey] = ep
+                    pendingByBuilderKey.remove(bKey)?.let { mergePendingIntoEndpoint(it, ep) }
+                }
                 linkKeysInString(u, u)
             }
+            return
         }
-        if ((dc == "Lokhttp3/Request\$Builder;" && (mn == "header" || mn == "addHeader")) ||
-            ((dc == "Ljava/net/HttpURLConnection;" || dc == "Ljava/net/URLConnection;" || dc == "Ljavax/net/ssl/HttpsURLConnection;") &&
-                (mn == "setRequestProperty" || mn == "addRequestProperty"))
-        ) {
-            val hv = DomainOps.stringOf(ev.args.getOrNull(2), ev.heap)
+        if (dc == "Lokhttp3/Request\$Builder;") {
+            when (mn) {
+                "header", "addHeader" -> {
+                    val hn = DomainOps.stringOf(ev.args.getOrNull(1), ev.heap)
+                    val hv = DomainOps.stringOf(ev.args.getOrNull(2), ev.heap)
+                    val ep = if (bKey >= 0L) endpointByBuilderKey[bKey] else null
+                    val connUrl = ep?.fullUrl ?: ev.args.firstOrNull()?.objId?.takeIf { it >= 0 }?.let { ev.heap[it]?.stringContent }
+                    if (hv != null && connUrl != null) linkKeysInString(hv, connUrl)
+                    if (!hn.isNullOrBlank()) {
+                        if (ep != null) {
+                            ep.headerParams.add(hn)
+                            if (!hv.isNullOrBlank() && ep.headerParamExamples.getOrPut(hn) { LinkedHashSet() }.add(hv)) {
+                                exampleDiscoveryCount++
+                            }
+                        } else if (bKey >= 0L) {
+                            val p = pendingByBuilderKey.getOrPut(bKey) { PendingHttpBuilder() }
+                            p.headerParams.add(hn)
+                            if (!hv.isNullOrBlank()) p.headerParamExamples.getOrPut(hn) { LinkedHashSet() }.add(hv)
+                        }
+                    }
+                }
+                "get", "head", "post", "put", "delete", "patch", "method" -> {
+                    val verb = if (mn == "method") {
+                        DomainOps.stringOf(ev.args.getOrNull(1), ev.heap)?.uppercase()
+                    } else {
+                        mn.uppercase()
+                    }
+                    val hasBody = when (mn) {
+                        "post", "put", "patch" -> true
+                        "delete" -> ev.args.size >= 2 && ev.args[1].isDefNonNull
+                        "method" -> ev.args.size >= 3 && ev.args[2].isDefNonNull
+                        else -> false
+                    }
+                    if (verb != null) {
+                        val ep = if (bKey >= 0L) endpointByBuilderKey[bKey] else null
+                        if (ep != null) {
+                            if (ep.httpMethod == null) ep.httpMethod = verb
+                            if (hasBody) ep.hasBody = true
+                        } else if (bKey >= 0L) {
+                            val p = pendingByBuilderKey.getOrPut(bKey) { PendingHttpBuilder() }
+                            p.httpMethod = verb
+                            if (hasBody) p.hasBody = true
+                        }
+                    }
+                }
+            }
+            return
+        }
+        if (dc == "Lokhttp3/HttpUrl\$Builder;" && (mn == "addQueryParameter" || mn == "addEncodedQueryParameter")) {
+            val qk = DomainOps.stringOf(ev.args.getOrNull(1), ev.heap)
+            val qv = DomainOps.stringOf(ev.args.getOrNull(2), ev.heap)
+            if (!qk.isNullOrBlank() && bKey >= 0L) {
+                val p = pendingByBuilderKey.getOrPut(bKey) { PendingHttpBuilder() }
+                p.queryParams.add(qk)
+                if (!qv.isNullOrBlank()) p.queryParamExamples.getOrPut(qk) { LinkedHashSet() }.add(qv)
+            }
+            return
+        }
+        if (dc == "Ljava/net/HttpURLConnection;" || dc == "Ljava/net/URLConnection;" || dc == "Ljavax/net/ssl/HttpsURLConnection;") {
             val connUrl = ev.args.firstOrNull()?.objId?.takeIf { it >= 0 }?.let { ev.heap[it]?.stringContent }
-            if (hv != null && connUrl != null) {
-                linkKeysInString(hv, connUrl)
+            when (mn) {
+                "setRequestProperty", "addRequestProperty" -> {
+                    val hn = DomainOps.stringOf(ev.args.getOrNull(1), ev.heap)
+                    val hv = DomainOps.stringOf(ev.args.getOrNull(2), ev.heap)
+                    if (hv != null && connUrl != null) linkKeysInString(hv, connUrl)
+                    if (!hn.isNullOrBlank() && connUrl != null && (connUrl.startsWith("http://") || connUrl.startsWith("https://")) && !isXmlNamespaceUrl(connUrl)) {
+                        val ep = recordHttpEndpoint(connUrl, null, callerDesc, callerMethodName, "HttpURLConnection")
+                        ep.headerParams.add(hn)
+                        if (!hv.isNullOrBlank() && ep.headerParamExamples.getOrPut(hn) { LinkedHashSet() }.add(hv)) {
+                            exampleDiscoveryCount++
+                        }
+                    }
+                }
+                "setRequestMethod" -> {
+                    val verb = DomainOps.stringOf(ev.args.getOrNull(1), ev.heap)?.uppercase()
+                    if (!verb.isNullOrBlank() && connUrl != null && (connUrl.startsWith("http://") || connUrl.startsWith("https://")) && !isXmlNamespaceUrl(connUrl)) {
+                        val ep = recordHttpEndpoint(connUrl, verb, callerDesc, callerMethodName, "HttpURLConnection", hasBody = verb in setOf("POST", "PUT", "PATCH"))
+                        if (ep.httpMethod == null) ep.httpMethod = verb
+                    }
+                }
             }
         }
     }
@@ -468,21 +707,51 @@ class DataAndApiObserver(
         queryParamValuesByClassKey.getOrPut(paramSide.extraOwnerClassId to key) { LinkedHashSet() }.add(s)
     }
 
+    private fun builderKey(callerMethodId: Int, recvObjId: Int): Long =
+        (callerMethodId.toLong() shl 32) or (recvObjId.toLong() and 0xFFFFFFFFL)
+
+    private fun scalarExampleOf(v: SymVal?, paramDesc: String?, heap: PersistentIntMap<HeapObj>): String? {
+        if (v == null || v.isDefNull) return null
+        val s = DomainOps.stringOf(v, heap)
+        if (!s.isNullOrBlank() && s.length <= 256) return s
+        val iv = v.intVal ?: return null
+        return when (paramDesc) {
+            "Z", "Ljava/lang/Boolean;" -> if (iv != 0L) "true" else "false"
+            else -> iv.toString()
+        }
+    }
+
+    private fun mergePendingIntoEndpoint(pending: PendingHttpBuilder, ep: MutableHttpEndpoint) {
+        if (ep.httpMethod == null && pending.httpMethod != null) ep.httpMethod = pending.httpMethod
+        if (pending.hasBody) ep.hasBody = true
+        ep.queryParams.addAll(pending.queryParams)
+        ep.headerParams.addAll(pending.headerParams)
+        for ((k, vals) in pending.queryParamExamples) {
+            val dest = ep.queryParamExamples.getOrPut(k) { LinkedHashSet() }
+            for (v in vals) if (dest.add(v)) exampleDiscoveryCount++
+        }
+        for ((k, vals) in pending.headerParamExamples) {
+            val dest = ep.headerParamExamples.getOrPut(k) { LinkedHashSet() }
+            for (v in vals) {
+                if (dest.add(v)) exampleDiscoveryCount++
+                linkKeysInString(v, ep.fullUrl)
+            }
+        }
+    }
+
     private fun recordHttpEndpoint(
         fullUrl: String,
         httpMethod: String?,
         sourceClass: String,
         methodName: String?,
-        sourceType: String
-    ) {
+        sourceType: String,
+        hasBody: Boolean = false
+    ): MutableHttpEndpoint {
         val baseUrl = extractBaseUrl(fullUrl)
         val path = fullUrl.removePrefix(baseUrl).substringBefore('?').ifEmpty { "/" }
-        val queryStr = fullUrl.substringAfter('?', "")
-        val queryParams = if (queryStr.isNotEmpty()) {
-            queryStr.split('&').mapNotNull { it.substringBefore('=').takeIf { k -> k.isNotEmpty() } }.distinct()
-        } else emptyList()
-        dynamicHttpEndpoints.add(
-            ApiEndpoint(
+        val key = HttpEndpointKey(baseUrl, path, sourceClass, sourceType)
+        val ep = dynamicHttpEndpoints.getOrPut(key) {
+            MutableHttpEndpoint(
                 fullUrl = fullUrl.substringBefore('?'),
                 baseUrl = baseUrl,
                 path = path,
@@ -490,9 +759,27 @@ class DataAndApiObserver(
                 sourceClass = sourceClass,
                 sourceType = sourceType,
                 methodName = methodName,
-                queryParams = queryParams
+                hasBody = hasBody
             )
-        )
+        }
+        if (ep.httpMethod == null && httpMethod != null) ep.httpMethod = httpMethod
+        if (hasBody) ep.hasBody = true
+        val queryStr = fullUrl.substringAfter('?', "")
+        if (queryStr.isNotEmpty()) {
+            for (part in queryStr.split('&')) {
+                val k = part.substringBefore('=').trim()
+                val v = part.substringAfter('=', "").trim()
+                if (k.isNotEmpty()) {
+                    ep.queryParams.add(k)
+                    if (v.isNotEmpty() && !v.startsWith("{")) {
+                        if (ep.queryParamExamples.getOrPut(k) { LinkedHashSet() }.add(v)) {
+                            exampleDiscoveryCount++
+                        }
+                    }
+                }
+            }
+        }
+        return ep
     }
 
     private fun linkKeysInString(text: String, url: String) {
@@ -591,9 +878,30 @@ class DataAndApiObserver(
     }
 
     fun snapshotApiEndpoints(): List<ApiEndpoint> {
-        val out = LinkedHashSet<ApiEndpoint>(dynamicHttpEndpoints)
+        val out = LinkedHashSet<ApiEndpoint>(dynamicHttpEndpoints.size + retrofitTemplates.size)
+        for (e in dynamicHttpEndpoints.values) {
+            out.add(
+                ApiEndpoint(
+                    fullUrl = e.fullUrl,
+                    baseUrl = e.baseUrl,
+                    path = e.path,
+                    httpMethod = e.httpMethod,
+                    sourceClass = e.sourceClass,
+                    sourceType = e.sourceType,
+                    methodName = e.methodName,
+                    queryParams = e.queryParams.toList(),
+                    headerParams = e.headerParams.toList(),
+                    hasBody = e.hasBody,
+                    queryParamExamples = e.queryParamExamples.mapValues { it.value.toList() },
+                    headerParamExamples = e.headerParamExamples.mapValues { it.value.toList() }
+                )
+            )
+        }
         for (t in retrofitTemplates) {
             val baseUrls = channels.retrofitBaseUrlsFor(t.interfaceClassId).ifEmpty { setOf("") }
+            val qEx = t.queryParamExamples.mapValues { it.value.toList() }
+            val pEx = t.pathParamExamples.mapValues { it.value.toList() }
+            val hEx = t.headerParamExamples.mapValues { it.value.toList() }
             for (rawBase in baseUrls) {
                 val base = rawBase.trimEnd('/')
                 val full = when {
@@ -615,7 +923,10 @@ class DataAndApiObserver(
                         queryParams = t.queryParams,
                         pathParams = t.pathParams,
                         headerParams = t.headerParams,
-                        hasBody = t.hasBody
+                        hasBody = t.hasBody,
+                        queryParamExamples = qEx,
+                        pathParamExamples = pEx,
+                        headerParamExamples = hEx
                     )
                 )
             }

@@ -7,11 +7,13 @@ import androidx.lifecycle.viewModelScope
 import com.droidprobe.app.data.model.FileProviderInfo
 import com.droidprobe.app.data.repository.AnalysisRepository
 import com.droidprobe.app.interaction.FileProviderAccessor
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * A discovered file provider path with its probe result.
@@ -45,9 +47,20 @@ class FileProviderViewModel(
 
     private fun loadDiscoveredPaths() {
         viewModelScope.launch {
-            val allInfos = analysisRepository.loadCachedDex(packageName)?.fileProviderPaths ?: emptyList()
-            val paths = buildProbablePaths(allInfos)
-            _uiState.update { it.copy(paths = paths) }
+            analysisRepository.observeDex(packageName).collect { dex ->
+                val allInfos = dex?.fileProviderPaths ?: emptyList()
+                val freshPaths = withContext(Dispatchers.Default) {
+                    buildProbablePaths(allInfos)
+                }
+                _uiState.update { state ->
+                    val prevByKey = state.paths.associateBy { it.key }
+                    val merged = freshPaths.map { p ->
+                        val old = prevByKey[p.key]
+                        if (old != null) p.copy(result = old.result, isProbing = old.isProbing) else p
+                    }
+                    state.copy(paths = merged)
+                }
+            }
         }
     }
 

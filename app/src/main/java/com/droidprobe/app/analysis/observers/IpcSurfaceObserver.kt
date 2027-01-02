@@ -60,6 +60,11 @@ class IpcSurfaceObserver(
     private val linkedBridges = LinkedHashSet<WebViewBridgeInfo>()
     private val codeFileProviders = LinkedHashSet<FileProviderInfo>()
 
+    val discoveryCount: Int
+        get() = extras.size + actions.size + outgoingIntents.size + dynamicReceivers.size +
+            orderedBroadcasts.size + jsInterfaceMethodsByClass.size + linkedBridges.size +
+            codeFileProviders.size
+
     override fun onEvent(event: ObserverEvent) {
         when (event) {
             is ObserverEvent.ClassScannedEvent -> onClassScanned(event.classId)

@@ -59,6 +59,7 @@ class ApiExplorerViewModel(
     val uiState: StateFlow<ApiExplorerUiState> = _uiState.asStateFlow()
 
     private var certSha1: String? = null
+    private var remoteDiscovery: DiscoveryDocument? = null
 
     init {
         initialize()
@@ -73,7 +74,63 @@ class ApiExplorerViewModel(
             }
             val selectedKey = loadApiKeys(dex)
             fetchDiscoveryInternal(dex, selectedKey)
+            // Keep API keys, endpoints, and parameter dropdown examples live-updated as DEX analysis progresses
+            analysisRepository.observeDex(packageName).collect { liveDex ->
+                if (liveDex != null && liveDex !== dex) {
+                    val freshKeys = liveDex.sensitiveStrings
+                        .filter { it.category in KEY_CATEGORIES }
+                        .map { it.value }
+                        .distinct()
+                    val rebuiltDoc = withContext(Dispatchers.Default) {
+                        val rootHost = extractHost(rootUrl)
+                        val matchingEndpoints = liveDex.apiEndpoints.filter {
+                            it.baseUrl.contains(rootHost, ignoreCase = true)
+                        }
+                        val virtualDoc = fetcher.synthesizeFromEndpoints(rootUrl, matchingEndpoints)
+                        val remoteDoc = remoteDiscovery
+                        when {
+                            remoteDoc != null && virtualDoc != null -> fetcher.mergeDocuments(remoteDoc, virtualDoc)
+                            remoteDoc != null -> remoteDoc
+                            else -> virtualDoc
+                        }
+                    }
+                    _uiState.update { state ->
+                        val nextDoc = rebuiltDoc ?: state.discovery
+                        val refreshedMethod = state.selectedMethod?.let { sel ->
+                            nextDoc?.let { findMethodById(it, sel.id) } ?: sel
+                        }
+                        val refreshedParams = if (refreshedMethod != null) {
+                            refreshedMethod.parameters.mapValues { (name, param) ->
+                                state.paramValues[name]?.takeIf { it.isNotEmpty() } ?: param.default ?: ""
+                            }
+                        } else {
+                            state.paramValues
+                        }
+                        state.copy(
+                            apiKeys = freshKeys,
+                            selectedApiKey = state.selectedApiKey ?: freshKeys.firstOrNull(),
+                            discovery = nextDoc,
+                            selectedMethod = refreshedMethod,
+                            paramValues = refreshedParams,
+                            error = if (nextDoc != null) null else state.error
+                        )
+                    }
+                }
+            }
         }
+    }
+
+    private fun findMethodById(doc: DiscoveryDocument, methodId: String): DiscoveryMethod? {
+        fun search(resources: Map<String, com.droidprobe.app.data.model.DiscoveryResource>): DiscoveryMethod? {
+            for ((_, res) in resources) {
+                for ((_, m) in res.methods) {
+                    if (m.id == methodId) return m
+                }
+                search(res.resources)?.let { return it }
+            }
+            return null
+        }
+        return search(doc.resources)
     }
 
     private fun loadApiKeys(dex: DexAnalysis?): String? {
@@ -118,11 +175,13 @@ class ApiExplorerViewModel(
 
         val finalDoc = remoteResult.fold(
             onSuccess = { remoteDoc ->
+                remoteDiscovery = remoteDoc
                 Log.d(TAG, "fetchDiscovery: remote doc '${remoteDoc.name}' with ${remoteDoc.resources.size} resources")
                 if (virtualDoc != null) fetcher.mergeDocuments(remoteDoc, virtualDoc)
                 else remoteDoc
             },
             onFailure = {
+                remoteDiscovery = null
                 Log.d(TAG, "fetchDiscovery: falling back to virtualDoc")
                 virtualDoc
             }

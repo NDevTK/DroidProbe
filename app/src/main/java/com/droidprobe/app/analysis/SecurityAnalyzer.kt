@@ -78,9 +78,10 @@ class SecurityAnalyzer {
                 "UNSAFE_REFLECTION", "UNTRUSTED_URI_EXTERNAL_COPY",
                 "BROKEN_PERMISSION_CHECK", "UNSAFE_PENDING_INTENT", "IMPLICIT_SERVICE_START",
                 "EXTERNAL_STORAGE_APK_INSTALL", "RAW_SQL_INJECTION",
-                "WORLD_READABLE_WRITABLE_STORAGE" -> Severity.HIGH
+                "WORLD_READABLE_WRITABLE_STORAGE", "UNVERIFIED_SSL_SOCKET",
+                "WEAK_TLS_PROTOCOL" -> Severity.HIGH
 
-                "WEAK_MAC_ALGORITHM", "STICKY_BROADCAST" -> Severity.MEDIUM
+                "WEAK_MAC_ALGORITHM", "STICKY_BROADCAST", "WEAK_CUSTOM_PERMISSION" -> Severity.MEDIUM
                 else -> Severity.MEDIUM
             }
 
@@ -127,6 +128,42 @@ class SecurityAnalyzer {
                         description = "Exported ContentProvider ${p.name} (${p.authority ?: "unknown"}) allows grantUriPermissions without read/write permission enforcement.",
                         componentName = p.name,
                         evidence = "exported=true grantUriPermissions=true authority=${p.authority}"
+                    )
+                )
+            }
+        }
+
+        // 3b. Exported component guarded by a weak (normal-level) or undefined self-namespaced custom permission
+        val normalCustomPerms = manifest.customPermissionProtectionLevels
+            .filterValues { it.equals("normal", ignoreCase = true) }
+            .keys
+        val pkgPrefix = manifest.packageName.takeIf { it.isNotEmpty() }?.let { "$it." }
+        val definedCustomPerms = manifest.customPermissionProtectionLevels.keys + manifest.customPermissions
+        for ((compName, permName) in compPermissions) {
+            if (compName !in exportedComps || permName == null) continue
+            if (permName in normalCustomPerms) {
+                addWarning(
+                    SecurityWarning(
+                        severity = Severity.MEDIUM,
+                        category = "WEAK_CUSTOM_PERMISSION",
+                        title = "Exported Component Protected by Normal-Level Permission",
+                        description = "Exported component $compName is guarded by custom permission '$permName' with protectionLevel=\"normal\", which Android automatically grants to any requesting app at install time.",
+                        componentName = compName,
+                        evidence = "exported=true permission=$permName (protectionLevel=normal)"
+                    )
+                )
+            } else if (pkgPrefix != null &&
+                permName.startsWith(pkgPrefix) &&
+                permName !in definedCustomPerms
+            ) {
+                addWarning(
+                    SecurityWarning(
+                        severity = Severity.MEDIUM,
+                        category = "WEAK_CUSTOM_PERMISSION",
+                        title = "Exported Component Protected by Undefined Custom Permission",
+                        description = "Exported component $compName requires custom permission '$permName' under this app's package namespace, but no matching <permission> is declared in AndroidManifest.xml. Any third-party app can define this permission with protectionLevel=\"normal\" to gain access.",
+                        componentName = compName,
+                        evidence = "exported=true permission=$permName (undefined in manifest)"
                     )
                 )
             }

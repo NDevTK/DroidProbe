@@ -482,6 +482,10 @@ class DexBytecodeSource private constructor(
     fun isSubclassOfId(classId: Int, ancestorId: Int): Boolean {
         if (classId == ancestorId) return true
         if (classId !in classes.indices || ancestorId !in classes.indices) return false
+        if (classes[ancestorId].descriptor == "Ljava/lang/Object;") {
+            val d = classes[classId].descriptor
+            if (d.startsWith("L") || d.startsWith("[")) return true
+        }
         val cacheKey = packKey(classId, ancestorId)
         subclassCache[cacheKey]?.let { return it }
 
@@ -1335,7 +1339,27 @@ class DexBytecodeSource private constructor(
             "Landroid/app/NativeActivity;" to "Landroid/app/Activity;",
             "Landroid/app/AliasActivity;" to "Landroid/app/Activity;",
             "Landroid/accounts/AccountAuthenticatorActivity;" to "Landroid/app/Activity;",
-            "Landroid/preference/PreferenceActivity;" to "Landroid/app/ListActivity;"
+            "Landroid/preference/PreferenceActivity;" to "Landroid/app/ListActivity;",
+            "Ljavax/net/ssl/X509ExtendedTrustManager;" to "Ljavax/net/ssl/X509TrustManager;",
+            "Ljavax/net/ssl/X509TrustManager;" to "Ljavax/net/ssl/TrustManager;",
+            "Ljava/security/cert/X509Certificate;" to "Ljava/security/cert/Certificate;",
+            "Ljava/sql/Date;" to "Ljava/util/Date;",
+            "Ljava/sql/Timestamp;" to "Ljava/util/Date;",
+            "Ljava/sql/Time;" to "Ljava/util/Date;",
+            "Ljava/text/SimpleDateFormat;" to "Ljava/text/DateFormat;",
+            "Ljava/text/DateFormat;" to "Ljava/text/Format;",
+            "Ljava/security/SecureRandom;" to "Ljava/util/Random;",
+            "Ljavax/crypto/SecretKey;" to "Ljava/security/Key;",
+            "Ljavax/crypto/spec/SecretKeySpec;" to "Ljavax/crypto/SecretKey;",
+            "Ljava/lang/String;" to "Ljava/lang/CharSequence;",
+            "Ljava/lang/StringBuilder;" to "Ljava/lang/CharSequence;",
+            "Ljava/lang/StringBuffer;" to "Ljava/lang/CharSequence;",
+            "Ljava/lang/Byte;" to "Ljava/lang/Number;",
+            "Ljava/lang/Short;" to "Ljava/lang/Number;",
+            "Ljava/lang/Integer;" to "Ljava/lang/Number;",
+            "Ljava/lang/Long;" to "Ljava/lang/Number;",
+            "Ljava/lang/Float;" to "Ljava/lang/Number;",
+            "Ljava/lang/Double;" to "Ljava/lang/Number;"
         )
     }
 }
