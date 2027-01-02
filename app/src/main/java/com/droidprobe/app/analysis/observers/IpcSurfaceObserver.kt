@@ -58,12 +58,10 @@ class IpcSurfaceObserver(
     private val orderedBroadcasts = LinkedHashMap<Int, MutableOrderedBroadcast>()
     private val jsInterfaceMethodsByClass = LinkedHashMap<Int, List<String>>()
     private val linkedBridges = LinkedHashSet<WebViewBridgeInfo>()
-    private val codeFileProviders = LinkedHashSet<FileProviderInfo>()
 
     val discoveryCount: Int
         get() = extras.size + actions.size + outgoingIntents.size + dynamicReceivers.size +
-            orderedBroadcasts.size + jsInterfaceMethodsByClass.size + linkedBridges.size +
-            codeFileProviders.size
+            orderedBroadcasts.size + jsInterfaceMethodsByClass.size + linkedBridges.size
 
     override fun onEvent(event: ObserverEvent) {
         when (event) {
@@ -238,29 +236,6 @@ class IpcSurfaceObserver(
                 }
             }
             return
-        }
-
-        // 8. FileProvider.getUriForFile(context, authority, file)
-        if ((dc == "Landroidx/core/content/FileProvider;" || dc == "Landroid/support/v4/content/FileProvider;") &&
-            mn == "getUriForFile" && ev.args.size >= 3
-        ) {
-            val auth = DomainOps.stringOf(ev.args[1], ev.heap)
-            val fileArg = ev.args[2]
-            val fileObj = if (fileArg.objId >= 0) ev.heap[fileArg.objId] else null
-            val filePath = fileObj?.stringContent ?: DomainOps.stringOf(fileArg, ev.heap)
-            val rootHint = fileObj?.fields?.get("\$root")?.strVal
-            if (!auth.isNullOrBlank()) {
-                codeFileProviders.add(
-                    FileProviderInfo(
-                        authority = auth,
-                        pathType = rootHint ?: "code-ref",
-                        path = filePath ?: "",
-                        name = "",
-                        filePath = filePath,
-                        storageRootHint = rootHint
-                    )
-                )
-            }
         }
     }
 
@@ -439,7 +414,7 @@ class IpcSurfaceObserver(
         var permission: String? = null
         var isExported: Boolean? = null
         for (k in 3 until ev.args.size) {
-            val pDesc = ev.paramDescriptors.getOrNull(if (ev.calleeOwner == "Landroidx/core/content/ContextCompat;") k else k - 1)
+            val pDesc = ev.paramDescriptors.getOrNull(k - 1)
             val argVal = ev.args[k]
             if (pDesc == "Ljava/lang/String;") {
                 DomainOps.stringOf(argVal, ev.heap)?.let { permission = it }
@@ -547,10 +522,7 @@ class IpcSurfaceObserver(
             dc == "Landroid/app/Activity;" ||
             dc == "Landroid/app/Service;" ||
             dc == "Landroid/app/Application;" ||
-            dc == "Landroid/app/Fragment;" ||
-            dc == "Landroidx/fragment/app/Fragment;" ||
-            dc == "Landroid/support/v4/app/Fragment;" ||
-            dc == "Landroidx/core/content/ContextCompat;"
+            dc == "Landroid/app/Fragment;"
         ) return true
         val cid = source.classIdOf(dc)
         return cid >= 0 && (
@@ -622,34 +594,7 @@ class IpcSurfaceObserver(
         return out.toList()
     }
 
-    fun snapshotFileProviderPaths(): List<FileProviderInfo> {
-        if (codeFileProviders.isEmpty()) return resources.xmlFileProviderPaths
-        val result = ArrayList<FileProviderInfo>(resources.xmlFileProviderPaths.size + codeFileProviders.size)
-        val matchedCode = HashSet<FileProviderInfo>()
-        for (xmlFp in resources.xmlFileProviderPaths) {
-            val matches = codeFileProviders.filter { cp ->
-                cp.authority == xmlFp.authority &&
-                    (cp.storageRootHint == null || cp.storageRootHint == xmlFp.pathType)
-            }
-            if (matches.isEmpty()) {
-                result.add(xmlFp)
-            } else {
-                for (m in matches) {
-                    matchedCode.add(m)
-                    result.add(
-                        xmlFp.copy(
-                            filePath = m.filePath ?: xmlFp.filePath,
-                            storageRootHint = m.storageRootHint ?: xmlFp.storageRootHint
-                        )
-                    )
-                }
-            }
-        }
-        for (cp in codeFileProviders) {
-            if (cp !in matchedCode) result.add(cp)
-        }
-        return result.distinct()
-    }
+    fun snapshotFileProviderPaths(): List<FileProviderInfo> = resources.xmlFileProviderPaths
 
     companion object {
         private val EXTRA_GETTER_TYPES = mapOf(

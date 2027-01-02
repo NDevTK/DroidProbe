@@ -110,7 +110,8 @@ internal object SummaryMemoizer {
         val entryNextAllocId: Int,
         val entryChannelHops: Int,
         val initialThisFields: Map<String, SymVal>,
-        val entryInitClasses: Set<Int>
+        val entryInitClasses: Set<Int>,
+        val entryCryptoState: PathCryptoState = PathCryptoState.EMPTY
     ) {
         var uncacheable: Boolean = false
         val dispatchedVirtualSigs = HashMap<Int, Int>(4)
@@ -119,6 +120,7 @@ internal object SummaryMemoizer {
         val returns = ArrayList<MethodReturnSummary>(2)
         private val seenReturnFps = HashSet<MethodReturnSummary>(4)
         val waiters = ArrayList<Any>(4)
+        val yieldedPathIds = HashSet<Long>(4)
 
         fun recordVirtualOnThis(sigId: Int, resolvedTargetMid: Int) {
             val prev = dispatchedVirtualSigs[sigId]

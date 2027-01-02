@@ -93,6 +93,7 @@ object ObjFlags {
     const val WEBVIEW_FILE_ACCESS_DISABLED: Int = 1 shl 19
     const val SSL_ENDPOINT_ID_VERIFIED: Int = 1 shl 20
     const val SSL_SOCKET_FACTORY: Int = 1 shl 21
+    const val STREAM_IV_USED: Int = 1 shl 22
 }
 
 enum class Nullness {
@@ -247,6 +248,7 @@ data class SymVal(
         val NON_NULL_UNKNOWN = SymVal(nullness = Nullness.NON_NULL)
         val INT_UNKNOWN = SymVal(nullness = Nullness.NON_NULL)
         val BOOL_UNKNOWN = SymVal(nullness = Nullness.NON_NULL, intMin = 0L, intMax = 1L)
+        val NON_NEG_INT = SymVal(nullness = Nullness.NON_NULL, intMin = 0L, intMax = Int.MAX_VALUE.toLong())
 
         fun intConst(v: Long, taint: Long = TaintBits.NONE, tags: Set<String> = emptySet()): SymVal =
             SymVal(
@@ -545,11 +547,15 @@ data class PathIvSite(
     val apiName: String,
     val originBits: Long,
     val usedInEncryptOrOther: Boolean = false,
-    val usedInDecryptOnly: Boolean = false
+    val usedInDecryptOnly: Boolean = false,
+    val ivBytesObjId: Int = -1,
+    val reusedStreamIv: Boolean = false
 ) : Fingerprint128 {
     override val fpHi: Long = Hash128.combineHi(
         Hash128.combineHi(classId.toLong(), originBits),
-        (if (usedInEncryptOrOther) 1L else 0L) or (if (usedInDecryptOnly) 2L else 0L)
+        (if (usedInEncryptOrOther) 1L else 0L) or
+            (if (usedInDecryptOnly) 2L else 0L) or
+            (if (reusedStreamIv) 4L else 0L)
     )
     override val fpLo: Long = Hash128.combineLo(Hash128.stringLo(methodName), Hash128.stringLo(apiName))
 }
@@ -572,11 +578,12 @@ data class PathSslSocketSite(
     val classId: Int,
     val methodName: String,
     val verified: Boolean = false,
-    val escaped: Boolean = false
+    val escaped: Boolean = false,
+    val ioUsed: Boolean = false
 ) : Fingerprint128 {
     override val fpHi: Long = Hash128.combineHi(
         classId.toLong(),
-        (if (verified) 1L else 0L) or (if (escaped) 2L else 0L)
+        (if (verified) 1L else 0L) or (if (escaped) 2L else 0L) or (if (ioUsed) 4L else 0L)
     )
     override val fpLo: Long = Hash128.stringLo(methodName)
 }
@@ -646,6 +653,11 @@ data class PathCryptoState(
         return if (prev.verified) this else copy(sslSockets = sslSockets.put(id, prev.copy(verified = true)))
     }
 
+    fun markSslSocketIoUsed(id: Int): PathCryptoState {
+        val prev = sslSockets[id] ?: return this
+        return if (prev.ioUsed) this else copy(sslSockets = sslSockets.put(id, prev.copy(ioUsed = true)))
+    }
+
     fun markAllSslSocketsVerified(): PathCryptoState {
         if (sslSockets.isEmpty()) return this
         var next = sslSockets
@@ -675,6 +687,11 @@ data class PathCryptoState(
         return copy(ivs = ivs.put(id, next))
     }
 
+    fun markIvReusedStream(id: Int): PathCryptoState {
+        val prev = ivs[id] ?: return this
+        return if (prev.reusedStreamIv) this else copy(ivs = ivs.put(id, prev.copy(reusedStreamIv = true, usedInEncryptOrOther = true)))
+    }
+
     companion object {
         val EMPTY = PathCryptoState()
     }
@@ -694,6 +711,15 @@ object DomainOps {
     fun exactStringOf(v: SymVal?, heap: PersistentIntMap<HeapObj>): String? {
         if (v == null || v.nullness != Nullness.NON_NULL) return null
         return stringOf(v, heap)
+    }
+
+    /** Exact string value of [v], or partial string template (`$template`) with `{*}` placeholders when symbolic parts were concatenated. */
+    fun stringOrTemplateOf(v: SymVal?, heap: PersistentIntMap<HeapObj>): String? {
+        stringOf(v, heap)?.let { return it }
+        if (v != null && v.objId >= 0) {
+            return heap[v.objId]?.fields?.get("\$template")?.strVal
+        }
+        return null
     }
 
     /** Combined taint & crypto byte-origin bitmask across [v] and its reachable heap subgraph. */
@@ -782,8 +808,20 @@ object DomainOps {
             ArithOp.NOT_INT -> n.toInt().inv().toLong()
             ArithOp.NEG_LONG -> -n
             ArithOp.NOT_LONG -> n.inv()
+            ArithOp.NEG_FLOAT -> java.lang.Float.floatToRawIntBits(-java.lang.Float.intBitsToFloat(n.toInt())).toLong()
+            ArithOp.NEG_DOUBLE -> java.lang.Double.doubleToRawLongBits(-java.lang.Double.longBitsToDouble(n))
             ArithOp.INT_TO_LONG -> n.toInt().toLong()
+            ArithOp.INT_TO_FLOAT -> java.lang.Float.floatToRawIntBits(n.toInt().toFloat()).toLong()
+            ArithOp.INT_TO_DOUBLE -> java.lang.Double.doubleToRawLongBits(n.toInt().toDouble())
             ArithOp.LONG_TO_INT -> n.toInt().toLong()
+            ArithOp.LONG_TO_FLOAT -> java.lang.Float.floatToRawIntBits(n.toFloat()).toLong()
+            ArithOp.LONG_TO_DOUBLE -> java.lang.Double.doubleToRawLongBits(n.toDouble())
+            ArithOp.FLOAT_TO_INT -> java.lang.Float.intBitsToFloat(n.toInt()).toInt().toLong()
+            ArithOp.FLOAT_TO_LONG -> java.lang.Float.intBitsToFloat(n.toInt()).toLong()
+            ArithOp.FLOAT_TO_DOUBLE -> java.lang.Double.doubleToRawLongBits(java.lang.Float.intBitsToFloat(n.toInt()).toDouble())
+            ArithOp.DOUBLE_TO_INT -> java.lang.Double.longBitsToDouble(n).toInt().toLong()
+            ArithOp.DOUBLE_TO_LONG -> java.lang.Double.longBitsToDouble(n).toLong()
+            ArithOp.DOUBLE_TO_FLOAT -> java.lang.Float.floatToRawIntBits(java.lang.Double.longBitsToDouble(n).toFloat()).toLong()
             ArithOp.INT_TO_BYTE -> n.toInt().toByte().toLong()
             ArithOp.INT_TO_CHAR -> n.toInt().toChar().code.toLong()
             ArithOp.INT_TO_SHORT -> n.toInt().toShort().toLong()
@@ -819,7 +857,11 @@ object DomainOps {
             val aExact = ar.min == ar.max && !ar.minExclusive && !ar.maxExclusive
             val bExact = br.min == br.max && !br.minExclusive && !br.maxExclusive
             if (aExact && bExact) {
-                val c = ar.min.compareTo(br.min).toLong()
+                val c = when {
+                    ar.min < br.min -> -1L
+                    ar.min > br.min -> 1L
+                    else -> 0L
+                }
                 return SymVal.intConst(c, taint, tags)
             }
             if (ar.max < br.min || (ar.max == br.min && (ar.maxExclusive || br.minExclusive))) {
@@ -882,6 +924,16 @@ object DomainOps {
             ArithOp.SHL_LONG -> x shl y.toInt()
             ArithOp.SHR_LONG -> x shr y.toInt()
             ArithOp.USHR_LONG -> x ushr y.toInt()
+            ArithOp.ADD_FLOAT -> java.lang.Float.floatToRawIntBits(java.lang.Float.intBitsToFloat(x.toInt()) + java.lang.Float.intBitsToFloat(y.toInt())).toLong()
+            ArithOp.SUB_FLOAT -> java.lang.Float.floatToRawIntBits(java.lang.Float.intBitsToFloat(x.toInt()) - java.lang.Float.intBitsToFloat(y.toInt())).toLong()
+            ArithOp.MUL_FLOAT -> java.lang.Float.floatToRawIntBits(java.lang.Float.intBitsToFloat(x.toInt()) * java.lang.Float.intBitsToFloat(y.toInt())).toLong()
+            ArithOp.DIV_FLOAT -> java.lang.Float.floatToRawIntBits(java.lang.Float.intBitsToFloat(x.toInt()) / java.lang.Float.intBitsToFloat(y.toInt())).toLong()
+            ArithOp.REM_FLOAT -> java.lang.Float.floatToRawIntBits(java.lang.Float.intBitsToFloat(x.toInt()) % java.lang.Float.intBitsToFloat(y.toInt())).toLong()
+            ArithOp.ADD_DOUBLE -> java.lang.Double.doubleToRawLongBits(java.lang.Double.longBitsToDouble(x) + java.lang.Double.longBitsToDouble(y))
+            ArithOp.SUB_DOUBLE -> java.lang.Double.doubleToRawLongBits(java.lang.Double.longBitsToDouble(x) - java.lang.Double.longBitsToDouble(y))
+            ArithOp.MUL_DOUBLE -> java.lang.Double.doubleToRawLongBits(java.lang.Double.longBitsToDouble(x) * java.lang.Double.longBitsToDouble(y))
+            ArithOp.DIV_DOUBLE -> java.lang.Double.doubleToRawLongBits(java.lang.Double.longBitsToDouble(x) / java.lang.Double.longBitsToDouble(y))
+            ArithOp.REM_DOUBLE -> java.lang.Double.doubleToRawLongBits(java.lang.Double.longBitsToDouble(x) % java.lang.Double.longBitsToDouble(y))
             ArithOp.CMP_LONG -> x.compareTo(y).toLong()
             else -> return SymVal(nullness = Nullness.NON_NULL, taint = taint, sourceTags = tags)
         }
@@ -958,6 +1010,14 @@ object DomainOps {
             }
             if (a.classId >= 0 && b.classId >= 0 && a.isDefNonNull && b.isDefNonNull) {
                 return if (cond == CmpCond.EQ) a.classId == b.classId else a.classId != b.classId
+            }
+            if (a.objId < 0 && b.objId < 0 && a.strVal != null && b.strVal != null && a.isDefNonNull && b.isDefNonNull) {
+                return if (cond == CmpCond.EQ) a.strVal == b.strVal else a.strVal != b.strVal
+            }
+            if (((a.objId >= 0 && b.objId < 0 && b.strVal != null) || (b.objId >= 0 && a.objId < 0 && a.strVal != null)) &&
+                a.isDefNonNull && b.isDefNonNull
+            ) {
+                return cond == CmpCond.NE
             }
         }
         return null

@@ -27,6 +27,8 @@ enum class IrOp {
     NEW_ARRAY,
     FILLED_NEW_ARRAY,
     FILL_ARRAY_DATA,
+    MONITOR_ENTER,
+    MONITOR_EXIT,
     THROW,
     GOTO,
     SWITCH,
@@ -53,11 +55,18 @@ enum class InvokeKind { VIRTUAL, SUPER, DIRECT, STATIC, INTERFACE }
 
 enum class ArithOp {
     NEG_INT, NOT_INT, NEG_LONG, NOT_LONG,
-    INT_TO_LONG, LONG_TO_INT, INT_TO_BYTE, INT_TO_CHAR, INT_TO_SHORT,
+    NEG_FLOAT, NEG_DOUBLE,
+    INT_TO_LONG, INT_TO_FLOAT, INT_TO_DOUBLE,
+    LONG_TO_INT, LONG_TO_FLOAT, LONG_TO_DOUBLE,
+    FLOAT_TO_INT, FLOAT_TO_LONG, FLOAT_TO_DOUBLE,
+    DOUBLE_TO_INT, DOUBLE_TO_LONG, DOUBLE_TO_FLOAT,
+    INT_TO_BYTE, INT_TO_CHAR, INT_TO_SHORT,
     ADD_INT, SUB_INT, MUL_INT, DIV_INT, REM_INT,
     AND_INT, OR_INT, XOR_INT, SHL_INT, SHR_INT, USHR_INT, RSUB_INT,
     ADD_LONG, SUB_LONG, MUL_LONG, DIV_LONG, REM_LONG,
     AND_LONG, OR_LONG, XOR_LONG, SHL_LONG, SHR_LONG, USHR_LONG,
+    ADD_FLOAT, SUB_FLOAT, MUL_FLOAT, DIV_FLOAT, REM_FLOAT,
+    ADD_DOUBLE, SUB_DOUBLE, MUL_DOUBLE, DIV_DOUBLE, REM_DOUBLE,
     CMP_LONG, CMPL_FLOAT, CMPG_FLOAT, CMPL_DOUBLE, CMPG_DOUBLE, OTHER
 }
 
@@ -166,7 +175,8 @@ class IrClassMeta(
     val accessFlags: Int,
     val methodIds: IntArray,
     val fieldIds: IntArray,
-    val staticInitialValues: Map<Int, Any> // FieldId -> String | Long | Boolean
+    val staticInitialValues: Map<Int, Any>, // FieldId -> String | Long | Boolean
+    val hasTypeParameters: Boolean = false
 )
 
 /** Interned metadata for a method reference (defined in DEX or external bootclasspath). */
@@ -183,10 +193,15 @@ class IrMethodMeta(
     val isPublic: Boolean,
     val isAbstract: Boolean,
     val hasImplementation: Boolean,
-    val annotations: List<IrAnnotation>
+    val annotations: List<IrAnnotation>,
+    val accessFlags: Int = 0,
+    val isDeclared: Boolean = false
 ) {
     val isConstructor: Boolean get() = name == "<init>"
     val isClinit: Boolean get() = name == "<clinit>"
+    val isNative: Boolean get() = (accessFlags and 0x0100) != 0
+    val isSynchronized: Boolean get() = (accessFlags and 0x20020) != 0
+    val isPrivate: Boolean get() = (accessFlags and 0x0002) != 0
 }
 
 /** Interned metadata for a field reference (defined in DEX or external). */
@@ -198,5 +213,6 @@ class IrFieldMeta(
     val typeDescriptor: String,
     val isStatic: Boolean,
     val isFinal: Boolean,
-    val isDeclared: Boolean = false
+    val isDeclared: Boolean = false,
+    val accessFlags: Int = 0
 )

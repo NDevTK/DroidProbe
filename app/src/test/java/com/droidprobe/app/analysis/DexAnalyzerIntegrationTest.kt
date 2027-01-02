@@ -209,14 +209,22 @@ class DexAnalyzerIntegrationTest {
         assertTrue("Should extract FileProvider XML paths for com.droidprobe.testapp.fileprovider",
             dex.fileProviderPaths.any { it.authority == "com.droidprobe.testapp.fileprovider" })
 
-        // 5. Retrofit API endpoints paired with base URL
-        val getUserEp = dex.apiEndpoints.firstOrNull { it.sourceType == "Retrofit" && it.methodName == "getUser" }
-        assertNotNull("Should extract Retrofit ApiService.getUser endpoint", getUserEp)
-        assertEquals("GET", getUserEp!!.httpMethod)
-        assertEquals("users/{id}", getUserEp.path)
-        assertTrue(getUserEp.pathParams.contains("id"))
-        assertTrue(getUserEp.queryParams.contains("fields"))
-        assertTrue(getUserEp.headerParams.contains("Authorization"))
+        // 5. Pure-bytecode API endpoints & dropdown examples (zero Retrofit/OkHttp special-cases)
+        val placesEp = dex.apiEndpoints.firstOrNull {
+            it.fullUrl.startsWith("https://maps.googleapis.com/maps/api/place/nearbysearch/json")
+        }
+        assertNotNull("Should extract Uri.Builder places endpoint from ${dex.apiEndpoints}", placesEp)
+        assertTrue("placesEp queryParams should include key/language/radius: ${placesEp!!.queryParams}",
+            placesEp.queryParams.containsAll(listOf("key", "language", "radius")))
+        assertTrue("placesEp radius example should contain 1000: ${placesEp.queryParamExamples}",
+            placesEp.queryParamExamples["radius"]?.contains("1000") == true)
+
+        val directionsEp = dex.apiEndpoints.firstOrNull {
+            it.fullUrl.startsWith("https://maps.googleapis.com/maps/api/directions/json")
+        }
+        assertNotNull("Should extract Uri.Builder directions endpoint from ${dex.apiEndpoints}", directionsEp)
+        assertTrue("directionsEp queryParams should include origin/destination/key: ${directionsEp!!.queryParams}",
+            directionsEp.queryParams.containsAll(listOf("origin", "destination", "key")))
 
         // 6. Security warnings on testapp's actual manifest:
         //    - FileProvider root-path in res/xml/file_paths.xml is active and flagged.

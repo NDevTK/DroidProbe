@@ -76,6 +76,7 @@ class DexBytecodeSource private constructor(
 
     private val directSubtypes = HashMap<Int, MutableList<Int>>(1024)
     private val resolveMethodCache = HashMap<Long, Int>(4096)
+    private val resolveMethodDetailedCache = HashMap<Long, MethodResolution>(4096)
     private val resolveImplsCache = HashMap<Long, IntArray>(1024)
     private val subclassCache = HashMap<Long, Boolean>(4096)
     private val clinitByClass = HashMap<Int, Int>(512)
@@ -133,7 +134,8 @@ class DexBytecodeSource private constructor(
                     typeDesc = f.type,
                     isStatic = isStatic,
                     isFinal = AccessFlags.FINAL.isSet(f.accessFlags),
-                    isDeclared = true
+                    isDeclared = true,
+                    accessFlags = f.accessFlags
                 )
                 clsFieldIds.add(fid)
                 if (isStatic) {
@@ -158,6 +160,19 @@ class DexBytecodeSource private constructor(
                 }
             }
 
+            var hasTypeParams = false
+            for (ann in cls.annotations) {
+                if (ann.type == "Ldalvik/annotation/Signature;") {
+                    for (el in ann.elements) {
+                        if (el.name == "value") {
+                            val arr = (el.value as? ArrayEncodedValue)?.value
+                            val first = (arr?.firstOrNull() as? StringEncodedValue)?.value
+                            if (first != null && first.startsWith("<")) hasTypeParams = true
+                        }
+                    }
+                }
+            }
+
             classes[cid] = IrClassMeta(
                 classId = cid,
                 descriptor = classes[cid].descriptor,
@@ -167,7 +182,8 @@ class DexBytecodeSource private constructor(
                 accessFlags = cls.accessFlags,
                 methodIds = if (clsMethodIds.isEmpty()) EMPTY_INTS else clsMethodIds.toIntArray(),
                 fieldIds = if (clsFieldIds.isEmpty()) EMPTY_INTS else clsFieldIds.toIntArray(),
-                staticInitialValues = staticInits ?: emptyMap()
+                staticInitialValues = staticInits ?: emptyMap(),
+                hasTypeParameters = hasTypeParams
             )
         }
         dexClassIds = dexClassIdList.toIntArray()
@@ -304,7 +320,9 @@ class DexBytecodeSource private constructor(
             isPublic = AccessFlags.PUBLIC.isSet(m.accessFlags),
             isAbstract = AccessFlags.ABSTRACT.isSet(m.accessFlags),
             hasImplementation = hasImpl,
-            annotations = annos
+            annotations = annos,
+            accessFlags = m.accessFlags,
+            isDeclared = true
         )
         val id = if (existing != null) {
             methods[existing] = meta
@@ -359,7 +377,9 @@ class DexBytecodeSource private constructor(
                 isPublic = true,
                 isAbstract = false,
                 hasImplementation = false,
-                annotations = emptyList()
+                annotations = emptyList(),
+                accessFlags = 0,
+                isDeclared = false
             )
         )
         backedMethods.add(null)
@@ -374,7 +394,8 @@ class DexBytecodeSource private constructor(
         typeDesc: String,
         isStatic: Boolean,
         isFinal: Boolean,
-        isDeclared: Boolean = false
+        isDeclared: Boolean = false,
+        accessFlags: Int = 0
     ): Int {
         val cid = internClassStub(definingClass, false)
         val nameId = internString(name)
@@ -383,17 +404,20 @@ class DexBytecodeSource private constructor(
         val existing = fieldKeyToId[packed]
         if (existing != null) {
             val prev = fields[existing]
-            if ((!prev.isStatic && isStatic) || (!prev.isDeclared && isDeclared)) {
+            if (!prev.isDeclared && (isDeclared || (!prev.isStatic && isStatic))) {
                 fields[existing] = IrFieldMeta(
                     existing, cid, internedName, prev.typeId, prev.typeDescriptor,
-                    isStatic || prev.isStatic, isFinal || prev.isFinal, isDeclared || prev.isDeclared
+                    if (isDeclared) isStatic else (isStatic || prev.isStatic),
+                    if (isDeclared) isFinal else (isFinal || prev.isFinal),
+                    isDeclared,
+                    if (isDeclared) accessFlags else prev.accessFlags
                 )
             }
             return existing
         }
         val id = fields.size
         val typeId = internClassStub(typeDesc, false)
-        fields.add(IrFieldMeta(id, cid, internedName, typeId, classes[typeId].descriptor, isStatic, isFinal, isDeclared))
+        fields.add(IrFieldMeta(id, cid, internedName, typeId, classes[typeId].descriptor, isStatic, isFinal, isDeclared, accessFlags))
         fieldKeyToId[packed] = id
         return id
     }
@@ -482,35 +506,72 @@ class DexBytecodeSource private constructor(
     fun isSubclassOfId(classId: Int, ancestorId: Int): Boolean {
         if (classId == ancestorId) return true
         if (classId !in classes.indices || ancestorId !in classes.indices) return false
-        if (classes[ancestorId].descriptor == "Ljava/lang/Object;") {
-            val d = classes[classId].descriptor
-            if (d.startsWith("L") || d.startsWith("[")) return true
+        val subDesc = classes[classId].descriptor
+        val ancDesc = classes[ancestorId].descriptor
+        if (ancDesc == "Ljava/lang/Object;") {
+            return subDesc.startsWith("L") || subDesc.startsWith("[")
         }
         val cacheKey = packKey(classId, ancestorId)
         subclassCache[cacheKey]?.let { return it }
 
-        val visited = HashSet<Int>(8)
-        val queue = PriorityQueue<Pair<Int, Int>>(compareBy<Pair<Int, Int>> { it.first }.thenBy { it.second })
-        visited.add(classId)
-        queue.add(0 to classId)
-        var found = false
-        while (queue.isNotEmpty()) {
-            val (depth, cur) = queue.poll()!!
-            val meta = classes[cur]
-            val sup = meta.superClassId
-            if (sup == ancestorId) {
-                found = true
-                break
+        val found: Boolean = if (subDesc.startsWith("[")) {
+            when {
+                ancDesc == "Ljava/lang/Cloneable;" || ancDesc == "Ljava/io/Serializable;" -> true
+                ancDesc.startsWith("[") -> {
+                    val subComp = subDesc.substring(1)
+                    val ancComp = ancDesc.substring(1)
+                    if (subComp == ancComp) {
+                        true
+                    } else if (subComp.length == 1 || ancComp.length == 1) {
+                        false
+                    } else {
+                        val sc = internClassStub(subComp, false)
+                        val ac = internClassStub(ancComp, false)
+                        isSubclassOfId(sc, ac)
+                    }
+                }
+                else -> false
             }
-            if (sup >= 0 && visited.add(sup)) queue.add((depth + 1) to sup)
-            for (iface in meta.interfaceIds) {
-                if (iface == ancestorId) {
-                    found = true
+        } else if (ancDesc.startsWith("[")) {
+            false
+        } else {
+            val visited = HashSet<Int>(8)
+            val queue = PriorityQueue<Pair<Int, Int>>(compareBy<Pair<Int, Int>> { it.first }.thenBy { it.second })
+            visited.add(classId)
+            queue.add(0 to classId)
+            var hit = false
+            while (queue.isNotEmpty()) {
+                val (depth, cur) = queue.poll()!!
+                val meta = classes[cur]
+                val sup = meta.superClassId
+                if (sup == ancestorId) {
+                    hit = true
                     break
                 }
-                if (visited.add(iface)) queue.add((depth + 1) to iface)
+                if (sup >= 0 && visited.add(sup)) queue.add((depth + 1) to sup)
+                for (iface in meta.interfaceIds) {
+                    if (iface == ancestorId) {
+                        hit = true
+                        break
+                    }
+                    if (visited.add(iface)) queue.add((depth + 1) to iface)
+                }
+                if (!meta.isDefinedInDex) {
+                    val bootIfaces = BOOTCLASSPATH_INTERFACES[meta.descriptor]
+                    if (bootIfaces != null) {
+                        for (biDesc in bootIfaces) {
+                            val bi = classToId[biDesc] ?: continue
+                            if (bi == ancestorId) {
+                                hit = true
+                                break
+                            }
+                            if (visited.add(bi)) queue.add((depth + 1) to bi)
+                        }
+                    }
+                }
+                if (hit) break
             }
-            if (found) break
+            hit
         }
         subclassCache[cacheKey] = found
         return found
@@ -572,47 +633,148 @@ class DexBytecodeSource private constructor(
      */
     fun hasDexSubtypes(classId: Int): Boolean = directSubtypes[classId]?.isNotEmpty() == true
 
-    fun resolveConcreteMethod(startClassId: Int, sigId: Int): Int {
-        if (startClassId !in classes.indices || sigId < 0) return -1
-        val key = packKey(startClassId, sigId)
-        resolveMethodCache[key]?.let { return it }
+    sealed interface MethodResolution {
+        data class Concrete(val methodId: Int) : MethodResolution
+        data object Abstract : MethodResolution
+        data object Native : MethodResolution
+        data object ConflictingDefaults : MethodResolution
+        data object IncompatibleStatic : MethodResolution
+        data object NotFound : MethodResolution
+    }
 
-        // 1. Walk superclass chain first (class methods take precedence over interface defaults)
-        var cur = startClassId
-        val visited = HashSet<Int>(4)
+    /**
+     * Exact JVMS §5.4.3.3 / §5.4.3.4 & ART/Dalvik method resolution with maximally-specific
+     * superinterface default-method selection, distinguishing concrete, abstract, native,
+     * conflicting default, and static/instance mismatches.
+     */
+    fun resolveMethodDetailed(
+        startClassId: Int,
+        sigId: Int,
+        isInterfaceStart: Boolean = false,
+        wantStatic: Boolean = false
+    ): MethodResolution {
+        if (startClassId !in classes.indices || sigId !in sigs.indices) return MethodResolution.NotFound
+        val cacheKey = (startClassId.toLong() shl 32) or
+            (sigId.toLong() and 0x3FFFFFFFL) or
+            (if (isInterfaceStart) 1L shl 30 else 0L) or
+            (if (wantStatic) 1L shl 31 else 0L)
+        resolveMethodDetailedCache[cacheKey]?.let { return it }
+        val computed = computeResolveMethodDetailed(startClassId, sigId, isInterfaceStart, wantStatic)
+        resolveMethodDetailedCache[cacheKey] = computed
+        return computed
+    }
+
+    private fun computeResolveMethodDetailed(
+        startClassId: Int,
+        sigId: Int,
+        isInterfaceStart: Boolean,
+        wantStatic: Boolean
+    ): MethodResolution {
         val superChain = ArrayList<Int>(4)
-        while (cur >= 0 && visited.add(cur)) {
-            superChain.add(cur)
-            val mid = methodKeyToId[packKey(cur, sigId)]
-            if (mid != null && methods[mid].hasImplementation) {
-                resolveMethodCache[key] = mid
-                return mid
+        var hasNonObjectBootSuper = false
+        if (!isInterfaceStart) {
+            var cur = startClassId
+            val visited = HashSet<Int>(4)
+            while (cur >= 0 && visited.add(cur)) {
+                superChain.add(cur)
+                val cMeta = classes[cur]
+                if (!cMeta.isDefinedInDex && cMeta.descriptor != "Ljava/lang/Object;") {
+                    hasNonObjectBootSuper = true
+                }
+                val mid = methodKeyToId[packKey(cur, sigId)]
+                if (mid != null && methods[mid].isDeclared) {
+                    val mm = methods[mid]
+                    if (wantStatic != mm.isStatic) return MethodResolution.IncompatibleStatic
+                    if (mm.isNative) return MethodResolution.Native
+                    if (mm.isAbstract) return MethodResolution.Abstract
+                    if (mm.hasImplementation) return MethodResolution.Concrete(mid)
+                }
+                cur = cMeta.superClassId
             }
-            cur = classes[cur].superClassId
+            if (wantStatic) return MethodResolution.NotFound
+            if (sigs[sigId] in OBJECT_PUBLIC_METHOD_SIGS) return MethodResolution.NotFound
+        } else if (wantStatic) {
+            val mid = methodKeyToId[packKey(startClassId, sigId)]
+            if (mid != null && methods[mid].isDeclared) {
+                val mm = methods[mid]
+                if (!mm.isStatic) return MethodResolution.IncompatibleStatic
+                if (mm.isNative) return MethodResolution.Native
+                if (mm.isAbstract) return MethodResolution.Abstract
+                if (mm.hasImplementation) return MethodResolution.Concrete(mid)
+            }
+            return MethodResolution.NotFound
         }
 
-        // 2. Walk superinterfaces of the superclass chain for Java 8 / Kotlin default interface methods
+        // Walk superinterfaces (or start interface itself for interface invoke-super)
         val ifaceQueue = PriorityQueue<Pair<Int, Int>>(compareBy<Pair<Int, Int>> { it.first }.thenBy { it.second })
         val seenIface = HashSet<Int>(8)
-        for (clsId in superChain) {
-            for (ifaceId in classes[clsId].interfaceIds) {
-                if (seenIface.add(ifaceId)) ifaceQueue.add(0 to ifaceId)
+        if (isInterfaceStart) {
+            seenIface.add(startClassId)
+            ifaceQueue.add(0 to startClassId)
+        } else {
+            for (clsId in superChain) {
+                for (ifaceId in classes[clsId].interfaceIds) {
+                    if (seenIface.add(ifaceId)) ifaceQueue.add(0 to ifaceId)
+                }
             }
         }
+        val declaring = ArrayList<Pair<Int, Int>>(4)
         while (ifaceQueue.isNotEmpty()) {
             val (depth, ifaceId) = ifaceQueue.poll()!!
             val mid = methodKeyToId[packKey(ifaceId, sigId)]
-            if (mid != null && methods[mid].hasImplementation) {
-                resolveMethodCache[key] = mid
-                return mid
+            if (mid != null && methods[mid].isDeclared && !methods[mid].isStatic && !methods[mid].isPrivate) {
+                declaring.add(ifaceId to mid)
             }
             for (parentIface in classes[ifaceId].interfaceIds) {
                 if (seenIface.add(parentIface)) ifaceQueue.add((depth + 1) to parentIface)
             }
         }
+        if (declaring.isEmpty()) return MethodResolution.NotFound
 
-        resolveMethodCache[key] = -1
-        return -1
+        var nonAbstractCount = 0
+        var chosenMid = -1
+        for (i in declaring.indices) {
+            val (ifaceI, midI) = declaring[i]
+            var shadowed = false
+            for (j in declaring.indices) {
+                if (i == j) continue
+                val ifaceJ = declaring[j].first
+                if (ifaceJ != ifaceI && isSubclassOfId(ifaceJ, ifaceI)) {
+                    shadowed = true
+                    break
+                }
+            }
+            if (!shadowed) {
+                val mm = methods[midI]
+                if (!mm.isAbstract) {
+                    nonAbstractCount++
+                    chosenMid = midI
+                }
+            }
+        }
+        return when {
+            nonAbstractCount > 1 -> MethodResolution.ConflictingDefaults
+            nonAbstractCount == 1 -> {
+                val mm = methods[chosenMid]
+                when {
+                    mm.isNative -> MethodResolution.Native
+                    mm.hasImplementation -> MethodResolution.Concrete(chosenMid)
+                    else -> if (hasNonObjectBootSuper) MethodResolution.NotFound else MethodResolution.Abstract
+                }
+            }
+            else -> if (hasNonObjectBootSuper) MethodResolution.NotFound else MethodResolution.Abstract
+        }
+    }
+
+    fun resolveConcreteMethod(startClassId: Int, sigId: Int): Int {
+        if (startClassId !in classes.indices || sigId < 0) return -1
+        val key = packKey(startClassId, sigId)
+        resolveMethodCache[key]?.let { return it }
+        val isIface = (classes[startClassId].accessFlags and 0x0200) != 0
+        val res = resolveMethodDetailed(startClassId, sigId, isInterfaceStart = isIface, wantStatic = false)
+        val found = (res as? MethodResolution.Concrete)?.methodId ?: -1
+        resolveMethodCache[key] = found
+        return found
     }
 
     /** Resolves ALL concrete non-Binder-proxy DEX implementations for `(startClassId, sigId)`. */
@@ -686,6 +848,44 @@ class DexBytecodeSource private constructor(
         for (ins in impl.instructions) {
             val r = (ins as? ReferenceInstruction)?.reference as? MethodReference ?: continue
             if (r.definingClass == "Landroid/os/IBinder;" && r.name == "transact") return true
+        }
+        return false
+    }
+
+    /**
+     * Pure-bytecode scheduling signal applied uniformly to all DEX methods (zero library names
+     * or package filters): returns true if [methodId] loads a non-XML `http(s)://` URL literal
+     * or directly invokes a true Android OS / JDK bootclasspath network, URI, or dynamic-proxy API.
+     */
+    fun hasBootNetworkOrUrlSignal(methodId: Int): Boolean {
+        val m = backedMethods.getOrNull(methodId) ?: return false
+        val impl = m.implementation ?: return false
+        for (ins in impl.instructions) {
+            when (ins.opcode) {
+                Opcode.CONST_STRING, Opcode.CONST_STRING_JUMBO -> {
+                    val s = ((ins as? ReferenceInstruction)?.reference as? StringReference)?.string ?: continue
+                    if (isHttpUrlLiteral(s)) return true
+                }
+                Opcode.INVOKE_VIRTUAL, Opcode.INVOKE_VIRTUAL_RANGE,
+                Opcode.INVOKE_SUPER, Opcode.INVOKE_SUPER_RANGE,
+                Opcode.INVOKE_DIRECT, Opcode.INVOKE_DIRECT_RANGE,
+                Opcode.INVOKE_STATIC, Opcode.INVOKE_STATIC_RANGE,
+                Opcode.INVOKE_INTERFACE, Opcode.INVOKE_INTERFACE_RANGE -> {
+                    val r = (ins as? ReferenceInstruction)?.reference as? MethodReference ?: continue
+                    when (r.definingClass) {
+                        "Ljava/net/URL;",
+                        "Ljava/net/URI;",
+                        "Ljava/net/HttpURLConnection;",
+                        "Ljavax/net/ssl/HttpsURLConnection;",
+                        "Ljava/net/Socket;",
+                        "Ljavax/net/ssl/SSLSocket;",
+                        "Landroid/net/Uri\$Builder;" -> return true
+                        "Ljava/lang/reflect/Proxy;" -> if (r.name == "newProxyInstance") return true
+                        "Landroid/net/Uri;" -> if (r.name == "parse") return true
+                    }
+                }
+                else -> Unit
+            }
         }
         return false
     }
@@ -860,6 +1060,8 @@ class DexBytecodeSource private constructor(
                 IrInstr(IrOp.FILL_ARRAY_DATA, regA = one.registerA, targetIdx = tableIdx, canThrow = canThrow)
             }
 
+            Opcode.MONITOR_ENTER -> IrInstr(IrOp.MONITOR_ENTER, regA = (ins as OneRegisterInstruction).registerA, canThrow = true)
+            Opcode.MONITOR_EXIT -> IrInstr(IrOp.MONITOR_EXIT, regA = (ins as OneRegisterInstruction).registerA, canThrow = true)
             Opcode.THROW -> IrInstr(IrOp.THROW, regA = (ins as OneRegisterInstruction).registerA, canThrow = true)
 
             Opcode.GOTO, Opcode.GOTO_16, Opcode.GOTO_32 -> {
@@ -1005,18 +1207,36 @@ class DexBytecodeSource private constructor(
             }
 
             Opcode.NEG_INT, Opcode.NOT_INT, Opcode.NEG_LONG, Opcode.NOT_LONG,
-            Opcode.INT_TO_LONG, Opcode.LONG_TO_INT, Opcode.INT_TO_BYTE, Opcode.INT_TO_CHAR, Opcode.INT_TO_SHORT -> {
+            Opcode.NEG_FLOAT, Opcode.NEG_DOUBLE,
+            Opcode.INT_TO_LONG, Opcode.INT_TO_FLOAT, Opcode.INT_TO_DOUBLE,
+            Opcode.LONG_TO_INT, Opcode.LONG_TO_FLOAT, Opcode.LONG_TO_DOUBLE,
+            Opcode.FLOAT_TO_INT, Opcode.FLOAT_TO_LONG, Opcode.FLOAT_TO_DOUBLE,
+            Opcode.DOUBLE_TO_INT, Opcode.DOUBLE_TO_LONG, Opcode.DOUBLE_TO_FLOAT,
+            Opcode.INT_TO_BYTE, Opcode.INT_TO_CHAR, Opcode.INT_TO_SHORT -> {
                 val two = ins as TwoRegisterInstruction
                 val ao = when (op) {
                     Opcode.NEG_INT -> ArithOp.NEG_INT
                     Opcode.NOT_INT -> ArithOp.NOT_INT
                     Opcode.NEG_LONG -> ArithOp.NEG_LONG
                     Opcode.NOT_LONG -> ArithOp.NOT_LONG
+                    Opcode.NEG_FLOAT -> ArithOp.NEG_FLOAT
+                    Opcode.NEG_DOUBLE -> ArithOp.NEG_DOUBLE
                     Opcode.INT_TO_LONG -> ArithOp.INT_TO_LONG
+                    Opcode.INT_TO_FLOAT -> ArithOp.INT_TO_FLOAT
+                    Opcode.INT_TO_DOUBLE -> ArithOp.INT_TO_DOUBLE
                     Opcode.LONG_TO_INT -> ArithOp.LONG_TO_INT
+                    Opcode.LONG_TO_FLOAT -> ArithOp.LONG_TO_FLOAT
+                    Opcode.LONG_TO_DOUBLE -> ArithOp.LONG_TO_DOUBLE
+                    Opcode.FLOAT_TO_INT -> ArithOp.FLOAT_TO_INT
+                    Opcode.FLOAT_TO_LONG -> ArithOp.FLOAT_TO_LONG
+                    Opcode.FLOAT_TO_DOUBLE -> ArithOp.FLOAT_TO_DOUBLE
+                    Opcode.DOUBLE_TO_INT -> ArithOp.DOUBLE_TO_INT
+                    Opcode.DOUBLE_TO_LONG -> ArithOp.DOUBLE_TO_LONG
+                    Opcode.DOUBLE_TO_FLOAT -> ArithOp.DOUBLE_TO_FLOAT
                     Opcode.INT_TO_BYTE -> ArithOp.INT_TO_BYTE
                     Opcode.INT_TO_CHAR -> ArithOp.INT_TO_CHAR
-                    else -> ArithOp.INT_TO_SHORT
+                    Opcode.INT_TO_SHORT -> ArithOp.INT_TO_SHORT
+                    else -> ArithOp.OTHER
                 }
                 IrInstr(IrOp.UNARY_OP, regA = two.registerA, regB = two.registerB, arithOp = ao, isWide = op.setsWideRegister())
             }
@@ -1024,7 +1244,9 @@ class DexBytecodeSource private constructor(
             Opcode.ADD_INT, Opcode.SUB_INT, Opcode.MUL_INT, Opcode.DIV_INT, Opcode.REM_INT,
             Opcode.AND_INT, Opcode.OR_INT, Opcode.XOR_INT, Opcode.SHL_INT, Opcode.SHR_INT, Opcode.USHR_INT,
             Opcode.ADD_LONG, Opcode.SUB_LONG, Opcode.MUL_LONG, Opcode.DIV_LONG, Opcode.REM_LONG,
-            Opcode.AND_LONG, Opcode.OR_LONG, Opcode.XOR_LONG, Opcode.SHL_LONG, Opcode.SHR_LONG, Opcode.USHR_LONG -> {
+            Opcode.AND_LONG, Opcode.OR_LONG, Opcode.XOR_LONG, Opcode.SHL_LONG, Opcode.SHR_LONG, Opcode.USHR_LONG,
+            Opcode.ADD_FLOAT, Opcode.SUB_FLOAT, Opcode.MUL_FLOAT, Opcode.DIV_FLOAT, Opcode.REM_FLOAT,
+            Opcode.ADD_DOUBLE, Opcode.SUB_DOUBLE, Opcode.MUL_DOUBLE, Opcode.DIV_DOUBLE, Opcode.REM_DOUBLE -> {
                 val three = ins as ThreeRegisterInstruction
                 IrInstr(
                     IrOp.BINARY_OP,
@@ -1040,7 +1262,9 @@ class DexBytecodeSource private constructor(
             Opcode.ADD_INT_2ADDR, Opcode.SUB_INT_2ADDR, Opcode.MUL_INT_2ADDR, Opcode.DIV_INT_2ADDR, Opcode.REM_INT_2ADDR,
             Opcode.AND_INT_2ADDR, Opcode.OR_INT_2ADDR, Opcode.XOR_INT_2ADDR, Opcode.SHL_INT_2ADDR, Opcode.SHR_INT_2ADDR, Opcode.USHR_INT_2ADDR,
             Opcode.ADD_LONG_2ADDR, Opcode.SUB_LONG_2ADDR, Opcode.MUL_LONG_2ADDR, Opcode.DIV_LONG_2ADDR, Opcode.REM_LONG_2ADDR,
-            Opcode.AND_LONG_2ADDR, Opcode.OR_LONG_2ADDR, Opcode.XOR_LONG_2ADDR, Opcode.SHL_LONG_2ADDR, Opcode.SHR_LONG_2ADDR, Opcode.USHR_LONG_2ADDR -> {
+            Opcode.AND_LONG_2ADDR, Opcode.OR_LONG_2ADDR, Opcode.XOR_LONG_2ADDR, Opcode.SHL_LONG_2ADDR, Opcode.SHR_LONG_2ADDR, Opcode.USHR_LONG_2ADDR,
+            Opcode.ADD_FLOAT_2ADDR, Opcode.SUB_FLOAT_2ADDR, Opcode.MUL_FLOAT_2ADDR, Opcode.DIV_FLOAT_2ADDR, Opcode.REM_FLOAT_2ADDR,
+            Opcode.ADD_DOUBLE_2ADDR, Opcode.SUB_DOUBLE_2ADDR, Opcode.MUL_DOUBLE_2ADDR, Opcode.DIV_DOUBLE_2ADDR, Opcode.REM_DOUBLE_2ADDR -> {
                 val two = ins as TwoRegisterInstruction
                 IrInstr(
                     IrOp.BINARY_OP,
@@ -1124,6 +1348,16 @@ class DexBytecodeSource private constructor(
         Opcode.SHL_LONG, Opcode.SHL_LONG_2ADDR -> ArithOp.SHL_LONG
         Opcode.SHR_LONG, Opcode.SHR_LONG_2ADDR -> ArithOp.SHR_LONG
         Opcode.USHR_LONG, Opcode.USHR_LONG_2ADDR -> ArithOp.USHR_LONG
+        Opcode.ADD_FLOAT, Opcode.ADD_FLOAT_2ADDR -> ArithOp.ADD_FLOAT
+        Opcode.SUB_FLOAT, Opcode.SUB_FLOAT_2ADDR -> ArithOp.SUB_FLOAT
+        Opcode.MUL_FLOAT, Opcode.MUL_FLOAT_2ADDR -> ArithOp.MUL_FLOAT
+        Opcode.DIV_FLOAT, Opcode.DIV_FLOAT_2ADDR -> ArithOp.DIV_FLOAT
+        Opcode.REM_FLOAT, Opcode.REM_FLOAT_2ADDR -> ArithOp.REM_FLOAT
+        Opcode.ADD_DOUBLE, Opcode.ADD_DOUBLE_2ADDR -> ArithOp.ADD_DOUBLE
+        Opcode.SUB_DOUBLE, Opcode.SUB_DOUBLE_2ADDR -> ArithOp.SUB_DOUBLE
+        Opcode.MUL_DOUBLE, Opcode.MUL_DOUBLE_2ADDR -> ArithOp.MUL_DOUBLE
+        Opcode.DIV_DOUBLE, Opcode.DIV_DOUBLE_2ADDR -> ArithOp.DIV_DOUBLE
+        Opcode.REM_DOUBLE, Opcode.REM_DOUBLE_2ADDR -> ArithOp.REM_DOUBLE
         else -> ArithOp.OTHER
     }
 
@@ -1190,6 +1424,8 @@ class DexBytecodeSource private constructor(
         is ByteEncodedValue -> v.value.toLong()
         is CharEncodedValue -> v.value.code.toLong()
         is BooleanEncodedValue -> if (v.value) 1L else 0L
+        is FloatEncodedValue -> java.lang.Float.floatToRawIntBits(v.value).toLong()
+        is DoubleEncodedValue -> java.lang.Double.doubleToRawLongBits(v.value)
         else -> null
     }
 
@@ -1319,8 +1555,15 @@ class DexBytecodeSource private constructor(
                 bytes[2] == 'x'.code.toByte() &&
                 bytes[3] == '\n'.code.toByte()
 
-        /** True Android OS component bootclasspath inheritance edges absent from DEX bytecode. */
+        /** True Android OS / JDK bootclasspath inheritance edges absent from DEX bytecode. */
         private val BOOTCLASSPATH_SUPER: Map<String, String> = mapOf(
+            "Landroid/content/ContextWrapper;" to "Landroid/content/Context;",
+            "Landroid/content/MutableContextWrapper;" to "Landroid/content/ContextWrapper;",
+            "Landroid/view/ContextThemeWrapper;" to "Landroid/content/ContextWrapper;",
+            "Landroid/app/Application;" to "Landroid/content/ContextWrapper;",
+            "Landroid/app/Service;" to "Landroid/content/ContextWrapper;",
+            "Landroid/app/Activity;" to "Landroid/view/ContextThemeWrapper;",
+            "Landroid/app/backup/BackupAgent;" to "Landroid/content/ContextWrapper;",
             "Landroid/app/IntentService;" to "Landroid/app/Service;",
             "Landroid/app/job/JobService;" to "Landroid/app/Service;",
             "Landroid/accessibilityservice/AccessibilityService;" to "Landroid/app/Service;",
@@ -1340,6 +1583,51 @@ class DexBytecodeSource private constructor(
             "Landroid/app/AliasActivity;" to "Landroid/app/Activity;",
             "Landroid/accounts/AccountAuthenticatorActivity;" to "Landroid/app/Activity;",
             "Landroid/preference/PreferenceActivity;" to "Landroid/app/ListActivity;",
+            "Landroid/app/DialogFragment;" to "Landroid/app/Fragment;",
+            "Landroid/app/ListFragment;" to "Landroid/app/Fragment;",
+            "Landroid/preference/PreferenceFragment;" to "Landroid/app/Fragment;",
+            "Landroid/app/AlertDialog;" to "Landroid/app/Dialog;",
+            "Landroid/app/ProgressDialog;" to "Landroid/app/AlertDialog;",
+            "Landroid/os/Bundle;" to "Landroid/os/BaseBundle;",
+            "Landroid/os/PersistableBundle;" to "Landroid/os/BaseBundle;",
+            "Landroid/view/ViewGroup;" to "Landroid/view/View;",
+            "Landroid/widget/AbsoluteLayout;" to "Landroid/view/ViewGroup;",
+            "Landroid/webkit/WebView;" to "Landroid/widget/AbsoluteLayout;",
+            "Landroid/widget/FrameLayout;" to "Landroid/view/ViewGroup;",
+            "Landroid/widget/LinearLayout;" to "Landroid/view/ViewGroup;",
+            "Landroid/widget/RelativeLayout;" to "Landroid/view/ViewGroup;",
+            "Landroid/widget/ScrollView;" to "Landroid/widget/FrameLayout;",
+            "Landroid/widget/HorizontalScrollView;" to "Landroid/widget/FrameLayout;",
+            "Landroid/widget/AdapterView;" to "Landroid/view/ViewGroup;",
+            "Landroid/widget/AbsListView;" to "Landroid/widget/AdapterView;",
+            "Landroid/widget/ListView;" to "Landroid/widget/AbsListView;",
+            "Landroid/widget/GridView;" to "Landroid/widget/AbsListView;",
+            "Landroid/widget/TextView;" to "Landroid/view/View;",
+            "Landroid/widget/Button;" to "Landroid/widget/TextView;",
+            "Landroid/widget/EditText;" to "Landroid/widget/TextView;",
+            "Landroid/widget/CompoundButton;" to "Landroid/widget/Button;",
+            "Landroid/widget/CheckBox;" to "Landroid/widget/CompoundButton;",
+            "Landroid/widget/RadioButton;" to "Landroid/widget/CompoundButton;",
+            "Landroid/widget/Switch;" to "Landroid/widget/CompoundButton;",
+            "Landroid/widget/ToggleButton;" to "Landroid/widget/CompoundButton;",
+            "Landroid/widget/ImageView;" to "Landroid/view/View;",
+            "Landroid/widget/ImageButton;" to "Landroid/widget/ImageView;",
+            "Landroid/widget/ProgressBar;" to "Landroid/view/View;",
+            "Landroid/widget/SeekBar;" to "Landroid/widget/AbsSeekBar;",
+            "Landroid/widget/AbsSeekBar;" to "Landroid/widget/ProgressBar;",
+            "Landroid/view/SurfaceView;" to "Landroid/view/View;",
+            "Landroid/view/TextureView;" to "Landroid/view/View;",
+            "Landroid/database/AbstractWindowedCursor;" to "Landroid/database/AbstractCursor;",
+            "Landroid/database/sqlite/SQLiteCursor;" to "Landroid/database/AbstractWindowedCursor;",
+            "Landroid/database/MatrixCursor;" to "Landroid/database/AbstractCursor;",
+            "Landroid/content/AsyncTaskLoader;" to "Landroid/content/Loader;",
+            "Landroid/content/CursorLoader;" to "Landroid/content/AsyncTaskLoader;",
+            "Landroid/graphics/drawable/BitmapDrawable;" to "Landroid/graphics/drawable/Drawable;",
+            "Landroid/graphics/drawable/ColorDrawable;" to "Landroid/graphics/drawable/Drawable;",
+            "Landroid/graphics/drawable/ShapeDrawable;" to "Landroid/graphics/drawable/Drawable;",
+            "Landroid/graphics/drawable/StateListDrawable;" to "Landroid/graphics/drawable/Drawable;",
+            "Landroid/graphics/drawable/VectorDrawable;" to "Landroid/graphics/drawable/Drawable;",
+            "Landroid/graphics/drawable/LayerDrawable;" to "Landroid/graphics/drawable/Drawable;",
             "Ljavax/net/ssl/X509ExtendedTrustManager;" to "Ljavax/net/ssl/X509TrustManager;",
             "Ljavax/net/ssl/X509TrustManager;" to "Ljavax/net/ssl/TrustManager;",
             "Ljava/security/cert/X509Certificate;" to "Ljava/security/cert/Certificate;",
@@ -1359,7 +1647,188 @@ class DexBytecodeSource private constructor(
             "Ljava/lang/Integer;" to "Ljava/lang/Number;",
             "Ljava/lang/Long;" to "Ljava/lang/Number;",
             "Ljava/lang/Float;" to "Ljava/lang/Number;",
-            "Ljava/lang/Double;" to "Ljava/lang/Number;"
+            "Ljava/lang/Double;" to "Ljava/lang/Number;",
+            "Ljava/lang/Exception;" to "Ljava/lang/Throwable;",
+            "Ljava/lang/Error;" to "Ljava/lang/Throwable;",
+            "Ljava/lang/LinkageError;" to "Ljava/lang/Error;",
+            "Ljava/lang/IncompatibleClassChangeError;" to "Ljava/lang/LinkageError;",
+            "Ljava/lang/AbstractMethodError;" to "Ljava/lang/IncompatibleClassChangeError;",
+            "Ljava/lang/IllegalAccessError;" to "Ljava/lang/IncompatibleClassChangeError;",
+            "Ljava/lang/InstantiationError;" to "Ljava/lang/IncompatibleClassChangeError;",
+            "Ljava/lang/NoSuchFieldError;" to "Ljava/lang/IncompatibleClassChangeError;",
+            "Ljava/lang/NoSuchMethodError;" to "Ljava/lang/IncompatibleClassChangeError;",
+            "Ljava/lang/NoClassDefFoundError;" to "Ljava/lang/LinkageError;",
+            "Ljava/lang/ExceptionInInitializerError;" to "Ljava/lang/LinkageError;",
+            "Ljava/lang/UnsatisfiedLinkError;" to "Ljava/lang/LinkageError;",
+            "Ljava/lang/AssertionError;" to "Ljava/lang/Error;",
+            "Ljava/lang/VirtualMachineError;" to "Ljava/lang/Error;",
+            "Ljava/lang/OutOfMemoryError;" to "Ljava/lang/VirtualMachineError;",
+            "Ljava/lang/StackOverflowError;" to "Ljava/lang/VirtualMachineError;",
+            "Ljava/lang/RuntimeException;" to "Ljava/lang/Exception;",
+            "Ljava/lang/NullPointerException;" to "Ljava/lang/RuntimeException;",
+            "Ljava/lang/ArithmeticException;" to "Ljava/lang/RuntimeException;",
+            "Ljava/lang/ArrayStoreException;" to "Ljava/lang/RuntimeException;",
+            "Ljava/lang/ClassCastException;" to "Ljava/lang/RuntimeException;",
+            "Ljava/lang/NegativeArraySizeException;" to "Ljava/lang/RuntimeException;",
+            "Ljava/lang/IndexOutOfBoundsException;" to "Ljava/lang/RuntimeException;",
+            "Ljava/lang/ArrayIndexOutOfBoundsException;" to "Ljava/lang/IndexOutOfBoundsException;",
+            "Ljava/lang/StringIndexOutOfBoundsException;" to "Ljava/lang/IndexOutOfBoundsException;",
+            "Ljava/lang/IllegalArgumentException;" to "Ljava/lang/RuntimeException;",
+            "Ljava/lang/NumberFormatException;" to "Ljava/lang/IllegalArgumentException;",
+            "Ljava/lang/IllegalStateException;" to "Ljava/lang/RuntimeException;",
+            "Ljava/lang/IllegalMonitorStateException;" to "Ljava/lang/RuntimeException;",
+            "Ljava/lang/SecurityException;" to "Ljava/lang/RuntimeException;",
+            "Ljava/lang/UnsupportedOperationException;" to "Ljava/lang/RuntimeException;",
+            "Ljava/lang/ReflectiveOperationException;" to "Ljava/lang/Exception;",
+            "Ljava/lang/ClassNotFoundException;" to "Ljava/lang/ReflectiveOperationException;",
+            "Ljava/lang/NoSuchMethodException;" to "Ljava/lang/ReflectiveOperationException;",
+            "Ljava/lang/NoSuchFieldException;" to "Ljava/lang/ReflectiveOperationException;",
+            "Ljava/lang/InstantiationException;" to "Ljava/lang/ReflectiveOperationException;",
+            "Ljava/lang/IllegalAccessException;" to "Ljava/lang/ReflectiveOperationException;",
+            "Ljava/lang/reflect/InvocationTargetException;" to "Ljava/lang/ReflectiveOperationException;",
+            "Ljava/io/IOException;" to "Ljava/lang/Exception;",
+            "Ljava/io/InterruptedIOException;" to "Ljava/io/IOException;",
+            "Ljava/net/SocketException;" to "Ljava/io/IOException;",
+            "Ljava/net/SocketTimeoutException;" to "Ljava/io/InterruptedIOException;",
+            "Ljava/net/UnknownHostException;" to "Ljava/io/IOException;",
+            "Ljava/net/MalformedURLException;" to "Ljava/io/IOException;",
+            "Ljava/net/ProtocolException;" to "Ljava/io/IOException;",
+            "Ljavax/net/ssl/SSLException;" to "Ljava/io/IOException;",
+            "Ljavax/net/ssl/SSLHandshakeException;" to "Ljavax/net/ssl/SSLException;",
+            "Ljavax/net/ssl/SSLPeerUnverifiedException;" to "Ljavax/net/ssl/SSLException;",
+            "Ljava/net/InetSocketAddress;" to "Ljava/net/SocketAddress;",
+            "Ljavax/net/ssl/SSLSocket;" to "Ljava/net/Socket;",
+            "Ljavax/net/ssl/SSLSocketFactory;" to "Ljavax/net/SocketFactory;",
+            "Ljavax/net/ssl/HttpsURLConnection;" to "Ljava/net/HttpURLConnection;",
+            "Ljava/net/HttpURLConnection;" to "Ljava/net/URLConnection;",
+            "Ljava/io/FilterInputStream;" to "Ljava/io/InputStream;",
+            "Ljava/io/BufferedInputStream;" to "Ljava/io/FilterInputStream;",
+            "Ljava/io/ByteArrayInputStream;" to "Ljava/io/InputStream;",
+            "Ljava/io/FileInputStream;" to "Ljava/io/InputStream;",
+            "Ljava/io/FilterOutputStream;" to "Ljava/io/OutputStream;",
+            "Ljava/io/BufferedOutputStream;" to "Ljava/io/FilterOutputStream;",
+            "Ljava/io/ByteArrayOutputStream;" to "Ljava/io/OutputStream;",
+            "Ljava/io/FileOutputStream;" to "Ljava/io/OutputStream;",
+            "Ljava/io/PrintStream;" to "Ljava/io/FilterOutputStream;",
+            "Ljava/util/ArrayList;" to "Ljava/util/AbstractList;",
+            "Ljava/util/LinkedList;" to "Ljava/util/AbstractList;",
+            "Ljava/util/Vector;" to "Ljava/util/AbstractList;",
+            "Ljava/util/Stack;" to "Ljava/util/Vector;",
+            "Ljava/util/AbstractList;" to "Ljava/util/AbstractCollection;",
+            "Ljava/util/AbstractSet;" to "Ljava/util/AbstractCollection;",
+            "Ljava/util/HashSet;" to "Ljava/util/AbstractSet;",
+            "Ljava/util/LinkedHashSet;" to "Ljava/util/HashSet;",
+            "Ljava/util/TreeSet;" to "Ljava/util/AbstractSet;",
+            "Ljava/util/ArrayDeque;" to "Ljava/util/AbstractCollection;",
+            "Ljava/util/HashMap;" to "Ljava/util/AbstractMap;",
+            "Ljava/util/LinkedHashMap;" to "Ljava/util/HashMap;",
+            "Ljava/util/TreeMap;" to "Ljava/util/AbstractMap;",
+            "Ljava/util/concurrent/ConcurrentHashMap;" to "Ljava/util/AbstractMap;"
         )
+
+        private val OBJECT_PUBLIC_METHOD_SIGS: Set<String> = setOf(
+            "toString()Ljava/lang/String;",
+            "equals(Ljava/lang/Object;)Z",
+            "hashCode()I",
+            "getClass()Ljava/lang/Class;",
+            "notify()V",
+            "notifyAll()V",
+            "wait()V",
+            "wait(J)V",
+            "wait(JI)V"
+        )
+
+        private val BOOTCLASSPATH_INTERFACES: Map<String, Array<String>> = mapOf(
+            "Landroid/content/ComponentCallbacks2;" to arrayOf("Landroid/content/ComponentCallbacks;"),
+            "Landroid/app/Activity;" to arrayOf("Landroid/view/LayoutInflater\$Factory2;", "Landroid/view/Window\$Callback;", "Landroid/view/KeyEvent\$Callback;", "Landroid/content/ComponentCallbacks2;"),
+            "Landroid/app/Application;" to arrayOf("Landroid/content/ComponentCallbacks2;"),
+            "Landroid/app/Service;" to arrayOf("Landroid/content/ComponentCallbacks2;"),
+            "Landroid/content/ContentProvider;" to arrayOf("Landroid/content/ComponentCallbacks2;"),
+            "Landroid/view/View;" to arrayOf("Landroid/graphics/drawable/Drawable\$Callback;", "Landroid/view/KeyEvent\$Callback;"),
+            "Landroid/view/ViewGroup;" to arrayOf("Landroid/view/ViewParent;", "Landroid/view/ViewManager;"),
+            "Landroid/content/Intent;" to arrayOf("Landroid/os/Parcelable;", "Ljava/lang/Cloneable;"),
+            "Landroid/os/Bundle;" to arrayOf("Landroid/os/Parcelable;", "Ljava/lang/Cloneable;"),
+            "Landroid/os/PersistableBundle;" to arrayOf("Landroid/os/Parcelable;", "Ljava/lang/Cloneable;"),
+            "Landroid/net/Uri;" to arrayOf("Landroid/os/Parcelable;", "Ljava/lang/Comparable;"),
+            "Landroid/content/ComponentName;" to arrayOf("Landroid/os/Parcelable;", "Ljava/lang/Cloneable;", "Ljava/lang/Comparable;"),
+            "Landroid/graphics/Bitmap;" to arrayOf("Landroid/os/Parcelable;"),
+            "Landroid/content/pm/PackageInfo;" to arrayOf("Landroid/os/Parcelable;"),
+            "Landroid/os/ParcelFileDescriptor;" to arrayOf("Landroid/os/Parcelable;", "Ljava/io/Closeable;"),
+            "Landroid/os/Binder;" to arrayOf("Landroid/os/IBinder;"),
+            "Landroid/database/Cursor;" to arrayOf("Ljava/io/Closeable;"),
+            "Landroid/database/AbstractCursor;" to arrayOf("Landroid/database/Cursor;"),
+            "Landroid/database/CursorWrapper;" to arrayOf("Landroid/database/Cursor;"),
+            "Landroid/text/Spanned;" to arrayOf("Ljava/lang/CharSequence;"),
+            "Landroid/text/Spannable;" to arrayOf("Landroid/text/Spanned;"),
+            "Landroid/text/Editable;" to arrayOf("Ljava/lang/CharSequence;", "Ljava/lang/Appendable;", "Landroid/text/Spannable;"),
+            "Landroid/text/SpannableString;" to arrayOf("Landroid/text/Spannable;"),
+            "Landroid/text/SpannableStringBuilder;" to arrayOf("Landroid/text/Editable;"),
+            "Landroid/text/SpannedString;" to arrayOf("Landroid/text/Spanned;"),
+            "Ljava/lang/String;" to arrayOf("Ljava/io/Serializable;", "Ljava/lang/Comparable;", "Ljava/lang/CharSequence;"),
+            "Ljava/lang/Number;" to arrayOf("Ljava/io/Serializable;"),
+            "Ljava/lang/Integer;" to arrayOf("Ljava/lang/Comparable;"),
+            "Ljava/lang/Long;" to arrayOf("Ljava/lang/Comparable;"),
+            "Ljava/lang/Float;" to arrayOf("Ljava/lang/Comparable;"),
+            "Ljava/lang/Double;" to arrayOf("Ljava/lang/Comparable;"),
+            "Ljava/lang/Byte;" to arrayOf("Ljava/lang/Comparable;"),
+            "Ljava/lang/Short;" to arrayOf("Ljava/lang/Comparable;"),
+            "Ljava/lang/Boolean;" to arrayOf("Ljava/io/Serializable;", "Ljava/lang/Comparable;"),
+            "Ljava/lang/Character;" to arrayOf("Ljava/io/Serializable;", "Ljava/lang/Comparable;"),
+            "Ljava/lang/Throwable;" to arrayOf("Ljava/io/Serializable;"),
+            "Ljava/util/AbstractList;" to arrayOf("Ljava/util/List;"),
+            "Ljava/util/AbstractSet;" to arrayOf("Ljava/util/Set;"),
+            "Ljava/util/AbstractCollection;" to arrayOf("Ljava/util/Collection;"),
+            "Ljava/util/ArrayDeque;" to arrayOf("Ljava/util/Deque;"),
+            "Ljava/util/LinkedList;" to arrayOf("Ljava/util/Deque;"),
+            "Ljava/util/List;" to arrayOf("Ljava/util/Collection;"),
+            "Ljava/util/Set;" to arrayOf("Ljava/util/Collection;"),
+            "Ljava/util/SortedSet;" to arrayOf("Ljava/util/Set;"),
+            "Ljava/util/NavigableSet;" to arrayOf("Ljava/util/SortedSet;"),
+            "Ljava/util/Queue;" to arrayOf("Ljava/util/Collection;"),
+            "Ljava/util/Deque;" to arrayOf("Ljava/util/Queue;"),
+            "Ljava/util/Collection;" to arrayOf("Ljava/lang/Iterable;"),
+            "Ljava/util/ListIterator;" to arrayOf("Ljava/util/Iterator;"),
+            "Ljava/util/AbstractMap;" to arrayOf("Ljava/util/Map;"),
+            "Ljava/util/SortedMap;" to arrayOf("Ljava/util/Map;"),
+            "Ljava/util/NavigableMap;" to arrayOf("Ljava/util/SortedMap;"),
+            "Ljava/util/concurrent/ConcurrentMap;" to arrayOf("Ljava/util/Map;"),
+            "Ljava/util/concurrent/ConcurrentHashMap;" to arrayOf("Ljava/util/concurrent/ConcurrentMap;"),
+            "Ljava/util/concurrent/CopyOnWriteArrayList;" to arrayOf("Ljava/util/List;", "Ljava/util/RandomAccess;"),
+            "Ljava/util/concurrent/CopyOnWriteArraySet;" to arrayOf("Ljava/util/Set;"),
+            "Ljava/io/Closeable;" to arrayOf("Ljava/lang/AutoCloseable;"),
+            "Ljava/io/InputStream;" to arrayOf("Ljava/io/Closeable;"),
+            "Ljava/io/OutputStream;" to arrayOf("Ljava/io/Closeable;", "Ljava/io/Flushable;"),
+            "Ljava/io/Reader;" to arrayOf("Ljava/io/Closeable;", "Ljava/lang/Readable;"),
+            "Ljava/io/Writer;" to arrayOf("Ljava/io/Closeable;", "Ljava/io/Flushable;", "Ljava/lang/Appendable;"),
+            "Ljava/net/Socket;" to arrayOf("Ljava/io/Closeable;"),
+            "Ljava/util/concurrent/locks/ReentrantLock;" to arrayOf("Ljava/util/concurrent/locks/Lock;", "Ljava/io/Serializable;"),
+            "Ljava/util/concurrent/locks/ReentrantReadWriteLock;" to arrayOf("Ljava/util/concurrent/locks/ReadWriteLock;", "Ljava/io/Serializable;"),
+            "Ljava/util/concurrent/ExecutorService;" to arrayOf("Ljava/util/concurrent/Executor;"),
+            "Ljava/util/concurrent/ScheduledExecutorService;" to arrayOf("Ljava/util/concurrent/ExecutorService;"),
+            "Ljava/util/concurrent/ThreadPoolExecutor;" to arrayOf("Ljava/util/concurrent/ExecutorService;")
+        )
+
+        val BOOT_NETWORK_TYPE_DESCS: Set<String> = setOf(
+            "Ljava/net/URL;",
+            "Ljava/net/URI;",
+            "Ljava/net/HttpURLConnection;",
+            "Ljavax/net/ssl/HttpsURLConnection;",
+            "Ljava/net/Socket;",
+            "Ljavax/net/ssl/SSLSocket;"
+        )
+
+        fun isHttpUrlLiteral(s: String): Boolean {
+            if (s.length < 11) return false
+            if (!s.startsWith("https://") && !s.startsWith("http://")) return false
+            if (s.startsWith("http://schemas.android.com/") ||
+                s.startsWith("http://www.w3.org/") ||
+                s.startsWith("http://xml.org/") ||
+                s.startsWith("http://ns.adobe.com/")
+            ) return false
+            val afterScheme = s.substringAfter("://")
+            val authority = afterScheme.substringBefore('/').substringBefore('?').substringBefore('#')
+            val host = authority.substringAfterLast('@').substringBefore(':')
+            return host.isNotEmpty() && ('.' in host || host == "localhost") && host.none { it.isWhitespace() }
+        }
     }
 }

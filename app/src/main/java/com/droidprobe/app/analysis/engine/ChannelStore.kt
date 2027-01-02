@@ -51,8 +51,6 @@ class ChannelStore {
     private val activityResultBouncesIncoming = HashSet<Int>(16)
     private val activityResultSentExtrasByTarget = HashMap<Int, MutableSet<Pair<Int, String>>>(16)
     private val prefChangeListenersByFile = HashMap<String, MutableSet<Int>>(16)
-    private val retrofitBaseUrls = LinkedHashSet<String>()
-    private val retrofitBaseUrlsByInterface = HashMap<Int, MutableSet<String>>()
 
     /** Result of publishing a brand-new exact [fact] at 0-based [factIndex] with waiting [readers]. */
     data class PublishResult(
@@ -183,18 +181,6 @@ class ChannelStore {
 
     fun prefChangeListenersFor(fileName: String): Set<Int> =
         prefChangeListenersByFile[fileName].orEmpty() + prefChangeListenersByFile["*"].orEmpty()
-
-    fun recordRetrofitBaseUrl(url: String, interfaceClassId: Int = -1) {
-        if (url.isNotBlank()) {
-            retrofitBaseUrls.add(url)
-            if (interfaceClassId >= 0) {
-                retrofitBaseUrlsByInterface.getOrPut(interfaceClassId) { LinkedHashSet() }.add(url)
-            }
-        }
-    }
-
-    fun retrofitBaseUrlsFor(interfaceClassId: Int): Set<String> =
-        retrofitBaseUrlsByInterface[interfaceClassId]?.takeIf { it.isNotEmpty() } ?: retrofitBaseUrls
 
     /** Flattens a path-local [SymVal] into a self-contained heap-independent [ChannelFact]. */
     fun flatten(v: SymVal, heap: PersistentIntMap<HeapObj>): ChannelFact {

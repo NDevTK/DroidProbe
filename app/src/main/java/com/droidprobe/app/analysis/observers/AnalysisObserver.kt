@@ -35,15 +35,33 @@ class ApkResourceContext(
     val hasManifestComponents: Boolean,
     val layoutFragmentsByResId: Map<Int, Set<Int>> = emptyMap(),
     val layoutFragmentsByViewId: Map<Int, Set<Int>> = emptyMap(),
-    val layoutFragmentsByTag: Map<String, Set<Int>> = emptyMap()
+    val layoutFragmentsByTag: Map<String, Set<Int>> = emptyMap(),
+    val bundledEntryNames: Set<String> = emptySet(),
+    val bundledTextResources: Map<String, String> = emptyMap(),
+    val appVersionName: String? = null,
+    val appVersionCode: Long? = null
 ) {
     fun resolveStringResource(resId: Int): String? = arsc.resolveId(resId)
+
+    fun hasBundledEntry(path: String): Boolean {
+        val norm = path.removePrefix("/")
+        return norm in bundledEntryNames
+    }
+
+    fun resolveBundledTextResource(path: String): String? {
+        val norm = path.removePrefix("/")
+        return bundledTextResources[norm]
+    }
 
     fun isExportedComponent(classId: Int): Boolean =
         classId in exportedByClassId || providerByClassId[classId]?.let { it.isExported && it.isEnabled } == true
 
     companion object {
         private const val TAG = "ApkResourceContext"
+        private const val MAX_BUNDLED_TEXT_BYTES = 65_536L
+        private val BUNDLED_TEXT_EXTENSIONS = setOf(
+            ".properties", ".txt", ".cfg", ".conf", ".ini", ".json", ".sh", ".bat", ".yml", ".yaml"
+        )
         private val FILE_PROVIDER_TAGS = setOf(
             "files-path", "cache-path", "external-path",
             "external-files-path", "external-cache-path", "external-media-path", "root-path"
@@ -118,6 +136,10 @@ class ApkResourceContext(
             val layoutFragmentsByViewId = HashMap<Int, MutableSet<Int>>()
             val layoutFragmentsByTag = HashMap<String, MutableSet<Int>>()
             val xmlFpPaths = ArrayList<FileProviderInfo>()
+            val bundledEntryNames = HashSet<String>()
+            val bundledTextResources = HashMap<String, String>()
+            var appVersionName: String? = null
+            var appVersionCode: Long? = null
             val axml = AxmlParser()
 
             // Collect FileProvider authority -> xml resource path from AndroidManifest.xml metadata
@@ -135,14 +157,23 @@ class ApkResourceContext(
                 if (!file.exists() || !file.canRead()) continue
                 try {
                     ZipFile(file).use { zip ->
-                        // Inspect AndroidManifest.xml for android.support.FILE_PROVIDER_PATHS metadata
+                        // Inspect AndroidManifest.xml for android.support.FILE_PROVIDER_PATHS metadata and manifest version
                         zip.getEntry("AndroidManifest.xml")?.let { me ->
                             val events = axml.parse(zip.getInputStream(me).use { it.readBytes() }).orEmpty()
                             var currentProviderAuth: String? = null
                             for (ev in events) {
                                 when (ev) {
                                     is AxmlParser.XmlEvent.StartElement -> {
-                                        if (ev.name == "provider") {
+                                        if (ev.name == "manifest") {
+                                            if (appVersionName == null) {
+                                                appVersionName = arsc.resolveReference(ev.attributes["versionName"])
+                                            }
+                                            if (appVersionCode == null) {
+                                                val vcRaw = ev.attributes["versionCode"]
+                                                appVersionCode = vcRaw?.removePrefix("0x")
+                                                    ?.toLongOrNull(if (vcRaw.startsWith("0x")) 16 else 10)
+                                            }
+                                        } else if (ev.name == "provider") {
                                             currentProviderAuth = arsc.resolveReference(ev.attributes["authorities"])
                                         } else if (ev.name == "meta-data" && currentProviderAuth != null) {
                                             val metaName = arsc.resolveReference(ev.attributes["name"])
@@ -162,12 +193,32 @@ class ApkResourceContext(
                             }
                         }
 
-                        // Scan res/*.xml for FileProvider paths (including R8-shrunk res/XX.xml) and layouts
+                        // Scan res/*.xml for FileProvider paths (including R8-shrunk res/XX.xml) and layouts,
+                        // and index bundled classpath/asset text resources for ClassLoader/AssetManager models.
                         val entries = zip.entries()
                         while (entries.hasMoreElements()) {
                             val entry = entries.nextElement()
                             val name = entry.name
-                            if (entry.isDirectory || !name.endsWith(".xml")) continue
+                            if (entry.isDirectory) continue
+                            bundledEntryNames.add(name)
+                            if (!name.startsWith("res/") && !name.startsWith("lib/") && !name.startsWith("META-INF/") &&
+                                !name.endsWith(".dex") && entry.size in 0L..MAX_BUNDLED_TEXT_BYTES
+                            ) {
+                                val lower = name.lowercase()
+                                val isTextRes = BUNDLED_TEXT_EXTENSIONS.any { lower.endsWith(it) } ||
+                                    (name.startsWith("assets/") && !lower.endsWith(".png") && !lower.endsWith(".webp") &&
+                                        !lower.endsWith(".jpg") && !lower.endsWith(".so") && !lower.endsWith(".bin") &&
+                                        !lower.endsWith(".ttf") && !lower.endsWith(".otf") && !lower.endsWith(".db") &&
+                                        !lower.endsWith(".zip") && !lower.endsWith(".gz") && !lower.endsWith(".mp3") &&
+                                        !lower.endsWith(".ogg") && !lower.endsWith(".wav"))
+                                if (isTextRes && name !in bundledTextResources) {
+                                    val raw = zip.getInputStream(entry).use { it.readBytes() }
+                                    if (raw.size <= MAX_BUNDLED_TEXT_BYTES) {
+                                        bundledTextResources[name] = String(raw, Charsets.UTF_8)
+                                    }
+                                }
+                            }
+                            if (!name.endsWith(".xml")) continue
                             val isExplicitFpXml = name.startsWith("res/xml") || name in fpXmlPathsByResource
                             val isPotentialLayoutOrShrunk = name.startsWith("res/layout") ||
                                 (name.startsWith("res/") && !name.startsWith("res/xml") && !name.startsWith("res/drawable") &&
@@ -297,7 +348,11 @@ class ApkResourceContext(
                 hasManifestComponents = hasComponents,
                 layoutFragmentsByResId = layoutFragmentsByResId,
                 layoutFragmentsByViewId = layoutFragmentsByViewId,
-                layoutFragmentsByTag = layoutFragmentsByTag
+                layoutFragmentsByTag = layoutFragmentsByTag,
+                bundledEntryNames = bundledEntryNames,
+                bundledTextResources = bundledTextResources,
+                appVersionName = appVersionName,
+                appVersionCode = appVersionCode
             )
         }
 

@@ -6,6 +6,7 @@ import com.droidprobe.app.analysis.engine.HeapObj
 import com.droidprobe.app.analysis.engine.ObjFlags
 import com.droidprobe.app.analysis.engine.PathCipherSite
 import com.droidprobe.app.analysis.engine.PathIvSite
+import com.droidprobe.app.analysis.engine.PathSslSocketSite
 import com.droidprobe.app.analysis.engine.PersistentIntMap
 import com.droidprobe.app.analysis.engine.SymVal
 import com.droidprobe.app.analysis.engine.TaintBits
@@ -71,11 +72,19 @@ class SecurityFindingObserver(
         var emitted = false
     }
 
+    private class SslSocketAggregation(var site: PathSslSocketSite) {
+        var sawVerified = false
+        var sawUnverifiedIoUsed = false
+        var sawUnverifiedNonEscaped = false
+        var emitted = false
+    }
+
     private val findings = LinkedHashMap<String, DetectedFinding>()
     private val digestCalls = LinkedHashSet<ResolvedDigestCall>()
     private val trustManagerStats = HashMap<Int, TrustManagerStats>()
     private val hostnameVerifierStats = HashMap<Int, HostnameVerifierStats>()
     private val ivAggByRoot = HashMap<Int, LinkedHashMap<Int, IvAggregation>>()
+    private val sslAggByRoot = HashMap<Int, LinkedHashMap<Int, SslSocketAggregation>>()
 
     val findingCount: Int get() = findings.size
     fun snapshotFindings(): List<DetectedFinding> = findings.values.toList()
@@ -91,6 +100,21 @@ class SecurityFindingObserver(
 
     // ==================== Path-End Crypto & Universal TLS Aggregation ====================
 
+    private fun emitUnverifiedSslSocketFinding(ssl: PathSslSocketSite) {
+        val clsDesc = source.classDescriptor(ssl.classId)
+        recordFinding(
+            DetectedFinding(
+                category = "UNVERIFIED_SSL_SOCKET",
+                title = "SSLSocket Without Hostname Verification",
+                description = "SSLSocketFactory.createSocket() in ${DexBytecodeSource.shortClassName(clsDesc)}.${ssl.methodName}() does not verify the server hostname via HostnameVerifier.verify() or SSLParameters.setEndpointIdentificationAlgorithm(\"HTTPS\"), enabling MitM attacks with any valid CA-signed certificate.",
+                sourceClass = clsDesc,
+                sourceMethod = ssl.methodName,
+                componentName = resolveComponentName(ssl.classId),
+                evidence = "SSLSocketFactory.createSocket() without HostnameVerifier.verify() in ${DexBytecodeSource.shortClassName(clsDesc)}.${ssl.methodName}()"
+            )
+        )
+    }
+
     private fun onPathFinished(ev: ObserverEvent.PathFinishedEvent) {
         // 1. Live streaming for used/escaped weak ciphers & ECB mode, MessageDigest, unverified SSLSockets, and WebSettings
         if (ev.emitSinks) {
@@ -101,23 +125,34 @@ class SecurityFindingObserver(
                 val clsDesc = source.classDescriptor(dig.classId)
                 digestCalls.add(ResolvedDigestCall(clsDesc, dig.methodName, dig.algo, dig.used || dig.escaped))
             }
-            if (!ev.threwException) {
-                ev.cryptoState.sslSockets.forEach { _, ssl ->
-                    if (!ssl.verified && !ssl.escaped) {
-                        val clsDesc = source.classDescriptor(ssl.classId)
-                        recordFinding(
-                            DetectedFinding(
-                                category = "UNVERIFIED_SSL_SOCKET",
-                                title = "SSLSocket Without Hostname Verification",
-                                description = "SSLSocketFactory.createSocket() in ${DexBytecodeSource.shortClassName(clsDesc)}.${ssl.methodName}() does not verify the server hostname via HostnameVerifier.verify() or SSLParameters.setEndpointIdentificationAlgorithm(\"HTTPS\"), enabling MitM attacks with any valid CA-signed certificate.",
-                                sourceClass = clsDesc,
-                                sourceMethod = ssl.methodName,
-                                componentName = resolveComponentName(ssl.classId),
-                                evidence = "SSLSocketFactory.createSocket() without HostnameVerifier.verify() in ${DexBytecodeSource.shortClassName(clsDesc)}.${ssl.methodName}()"
-                            )
-                        )
+            val rootSsls = if (!ev.cryptoState.sslSockets.isEmpty()) {
+                sslAggByRoot.getOrPut(ev.rootMethodId) { LinkedHashMap() }
+            } else {
+                sslAggByRoot[ev.rootMethodId]
+            }
+            ev.cryptoState.sslSockets.forEach { sslId, ssl ->
+                val agg = rootSsls!!.getOrPut(sslId) { SslSocketAggregation(ssl) }
+                if (ssl.verified) {
+                    agg.sawVerified = true
+                } else if (!ev.threwException && !ssl.escaped) {
+                    agg.sawUnverifiedNonEscaped = true
+                    if (ssl.ioUsed) {
+                        agg.sawUnverifiedIoUsed = true
+                        if (!agg.emitted) {
+                            agg.emitted = true
+                            emitUnverifiedSslSocketFinding(ssl)
+                        }
                     }
                 }
+            }
+            if (ev.allPathsForRootDone && rootSsls != null) {
+                for (agg in rootSsls.values) {
+                    if (!agg.emitted && (agg.sawUnverifiedIoUsed || (!agg.sawVerified && agg.sawUnverifiedNonEscaped))) {
+                        agg.emitted = true
+                        emitUnverifiedSslSocketFinding(agg.site)
+                    }
+                }
+                sslAggByRoot.remove(ev.rootMethodId)
             }
             ev.cryptoState.webSettings.forEach { _, ws ->
                 if (!ws.fileAccessDisabled) {
@@ -298,6 +333,17 @@ class SecurityFindingObserver(
         val origin = iv.originBits
         val hasSecure = (origin and TaintBits.BYTE_SECURE_RANDOM) != 0L
         when {
+            iv.reusedStreamIv -> recordFinding(
+                DetectedFinding(
+                    category = "STATIC_IV",
+                    title = "Reused Nonce/IV in Stream or AEAD Cipher",
+                    description = "${iv.apiName} reuses the same unrefreshed IV/nonce byte array across multiple stream/AEAD encryptions, breaking confidentiality.",
+                    sourceClass = clsDesc,
+                    sourceMethod = iv.methodName,
+                    componentName = comp,
+                    evidence = "${iv.apiName}(<reused-iv>) in ${DexBytecodeSource.shortClassName(clsDesc)}.${iv.methodName}()"
+                )
+            )
             (origin and TaintBits.BYTE_PREDICTABLE_SEED) != 0L -> recordFinding(
                 DetectedFinding(
                     category = "PREDICTABLE_PRNG_SEED",
@@ -376,8 +422,95 @@ class SecurityFindingObserver(
                 }
                 return
             }
+            "Ljavax/crypto/NullCipher;" -> if (mn == "<init>") {
+                recordFinding(
+                    DetectedFinding(
+                        category = "WEAK_CRYPTO_ALGORITHM",
+                        title = "NullCipher Performs No Encryption",
+                        description = "javax.crypto.NullCipher is an identity cipher that outputs plaintext unchanged without encryption.",
+                        sourceClass = clsDesc,
+                        sourceMethod = mName,
+                        componentName = comp,
+                        evidence = "new NullCipher() in ${DexBytecodeSource.shortClassName(clsDesc)}.$mName()"
+                    )
+                )
+                return
+            }
+            "Ljavax/crypto/SecretKeyFactory;" -> if (mn == "getInstance") {
+                val a = DomainOps.stringOf(ev.args.getOrNull(0), ev.heap)?.trim()
+                if (a != null) {
+                    val u = a.uppercase()
+                    val isWeakPbe = u == "PBE" ||
+                        (u.startsWith("PBE") && ("DES" in u || "RC2" in u || "RC4" in u || "MD5" in u))
+                    if (isWeakPbe) {
+                        recordFinding(
+                            DetectedFinding(
+                                category = "WEAK_CRYPTO_ALGORITHM",
+                                title = "Weak PBE Key Derivation Algorithm ($a)",
+                                description = "SecretKeyFactory.getInstance(\"$a\") uses a deprecated or broken password-based encryption algorithm.",
+                                sourceClass = clsDesc,
+                                sourceMethod = mName,
+                                componentName = comp,
+                                evidence = "SecretKeyFactory.getInstance(\"$a\") in ${DexBytecodeSource.shortClassName(clsDesc)}.$mName()"
+                            )
+                        )
+                    }
+                }
+                return
+            }
+            "Landroid/security/keystore/KeyGenParameterSpec\$Builder;",
+            "Landroid/security/keystore/KeyProtection\$Builder;" -> if (mn == "setBlockModes" && ev.args.size >= 2) {
+                val arrVal = ev.args[1]
+                val arrObj = if (arrVal.objId >= 0) ev.heap[arrVal.objId] else null
+                var hasEcb = false
+                if (arrObj != null) {
+                    arrObj.arrayElems.forEach { _, elem ->
+                        if (DomainOps.stringOf(elem, ev.heap)?.equals("ECB", ignoreCase = true) == true) {
+                            hasEcb = true
+                        }
+                    }
+                }
+                if (hasEcb) {
+                    recordFinding(
+                        DetectedFinding(
+                            category = "ECB_CIPHER_MODE",
+                            title = "Android Keystore Key Configured With ECB Mode",
+                            description = "${DexBytecodeSource.shortClassName(dc)}.setBlockModes(\"ECB\") authorizes deterministic ECB block mode on an Android Keystore key.",
+                            sourceClass = clsDesc,
+                            sourceMethod = mName,
+                            componentName = comp,
+                            evidence = "${DexBytecodeSource.shortClassName(dc)}.setBlockModes(\"ECB\") in ${DexBytecodeSource.shortClassName(clsDesc)}.$mName()"
+                        )
+                    )
+                }
+                return
+            }
+            "Ljava/security/SecureRandom;" -> if ((mn == "setSeed" || mn == "<init>") && ev.args.size >= 2) {
+                val seedArg = ev.args[1]
+                val seedOrigin = TaintBits.byteOriginOf(DomainOps.combinedTaint(seedArg, ev.heap))
+                val hasSec = (seedOrigin and TaintBits.BYTE_SECURE_RANDOM) != 0L
+                val isPred = !hasSec && (seedArg.intVal != null ||
+                    (seedOrigin and (TaintBits.BYTE_CONSTANT or TaintBits.BYTE_PREDICTABLE_SEED or TaintBits.BYTE_INSECURE_RANDOM)) != 0L)
+                if (isPred) {
+                    recordFinding(
+                        DetectedFinding(
+                            category = "PREDICTABLE_PRNG_SEED",
+                            title = "Predictable or Low-Entropy SecureRandom Seed",
+                            description = "SecureRandom.$mn() is seeded with a constant, static byte array, or non-cryptographic PRNG output.",
+                            sourceClass = clsDesc,
+                            sourceMethod = mName,
+                            componentName = comp,
+                            evidence = "SecureRandom.$mn(<predictable-seed>) in ${DexBytecodeSource.shortClassName(clsDesc)}.$mName()"
+                        )
+                    )
+                }
+                return
+            }
             "Ljavax/crypto/spec/SecretKeySpec;" -> if (mn == "<init>" && ev.args.size >= 2) {
-                val keyOrigin = TaintBits.byteOriginOf(DomainOps.combinedTaint(ev.args[1], ev.heap))
+                val keyArg = ev.args[1]
+                val keyLen = keyArg.objId.takeIf { it >= 0 }?.let { ev.heap[it]?.arrayLength }
+                if (keyLen == 0) return
+                val keyOrigin = TaintBits.byteOriginOf(DomainOps.combinedTaint(keyArg, ev.heap))
                 val hasSec = (keyOrigin and TaintBits.BYTE_SECURE_RANDOM) != 0L
                 when {
                     (keyOrigin and TaintBits.BYTE_PREDICTABLE_SEED) != 0L -> recordFinding(
@@ -408,7 +541,7 @@ class SecurityFindingObserver(
                 }
                 return
             }
-            "Ljava/security/KeyPairGenerator;", "Ljavax/crypto/KeyGenerator;" -> if (mn == "initialize" || mn == "init") {
+            "Ljava/security/KeyPairGenerator;", "Ljavax/crypto/KeyGenerator;", "Ljava/security/AlgorithmParameterGenerator;" -> if (mn == "initialize" || mn == "init") {
                 val bits = ev.args.getOrNull(1)?.intVal
                 val algo = ev.args.firstOrNull()?.objId?.takeIf { it >= 0 }?.let { ev.heap[it]?.cryptoAlgo }
                 if (bits != null && bits > 0 && algo != null) {
@@ -462,18 +595,6 @@ class SecurityFindingObserver(
                             DetectedFinding("HARDCODED_KEYSTORE_PASSWORD", "Hardcoded KeyStore Password", "KeyStore.load() uses a hardcoded constant password.", clsDesc, mName, comp, "KeyStore.load(..., <constant-password>)")
                         )
                     }
-                }
-                return
-            }
-            "Ljava/security/SecureRandom;" -> if ((mn == "<init>" || mn == "setSeed") && ev.args.size >= 2) {
-                val seedArg = ev.args[1]
-                val seedOrigin = TaintBits.byteOriginOf(DomainOps.combinedTaint(seedArg, ev.heap))
-                val isPredictable = seedArg.intVal != null ||
-                    (seedOrigin and (TaintBits.BYTE_CONSTANT or TaintBits.BYTE_PREDICTABLE_SEED)) != 0L
-                if (isPredictable) {
-                    recordFinding(
-                        DetectedFinding("PREDICTABLE_PRNG_SEED", "Predictable SecureRandom Seed", "SecureRandom.$mn() is seeded with a constant/predictable value.", clsDesc, mName, comp, "SecureRandom.$mn(<constant-seed>) in ${DexBytecodeSource.shortClassName(clsDesc)}.$mName()")
-                    )
                 }
                 return
             }
@@ -547,7 +668,6 @@ class SecurityFindingObserver(
 
         // 4. Network sinks (sensitive data leak & cleartext HTTP leak)
         if ((dc == "Ljava/net/URL;" && mn == "<init>") ||
-            (dc == "Lokhttp3/Request\$Builder;" && mn == "url") ||
             (dc.startsWith("Lorg/apache/http/") && mn == "execute") ||
             ((dc == "Ljava/net/HttpURLConnection;" || dc == "Ljava/net/URLConnection;" || dc == "Ljavax/net/ssl/HttpsURLConnection;") &&
                 (mn == "connect" || mn == "getInputStream" || mn == "getResponseCode"))
@@ -840,8 +960,9 @@ class SecurityFindingObserver(
             (dc == "Ljava/lang/ProcessBuilder;" && (mn == "<init>" || mn == "command"))
         ) {
             val cmdArg = ev.args.getOrNull(1)
-            val t = DomainOps.combinedTaint(cmdArg, ev.heap)
-            val tags = DomainOps.combinedSourceTags(cmdArg, ev.heap).joinToString(", ")
+            val envArg = if (dc == "Ljava/lang/Runtime;" && mn == "exec") ev.args.getOrNull(2) else null
+            val t = DomainOps.combinedTaint(cmdArg, ev.heap) or DomainOps.combinedTaint(envArg, ev.heap)
+            val tags = (DomainOps.combinedSourceTags(cmdArg, ev.heap) + DomainOps.combinedSourceTags(envArg, ev.heap)).joinToString(", ")
             if (TaintBits.hasAttackerInput(t)) {
                 recordFinding(
                     DetectedFinding("COMMAND_INJECTION", "OS Command Injection", "Untrusted input ($tags) flows into $dc.$mn().", clsDesc, mName, comp, "$dc.$mn($tags)")
@@ -889,9 +1010,10 @@ class SecurityFindingObserver(
         ) {
             val flagsVal = ev.args[3].intVal
             val isImmutable = flagsVal != null && (flagsVal and 0x04000000L) != 0L
+            val hasExplicitMutable = flagsVal != null && (flagsVal and 0x02000000L) != 0L
             val isMutable = !isImmutable && (
-                (flagsVal != null && (flagsVal and 0x02000000L) != 0L) ||
-                    (flagsVal != null && resources.manifest.targetSdkVersion in 1..30)
+                hasExplicitMutable ||
+                    (flagsVal != null && resources.manifest.targetSdkVersion in 0..30)
                 )
             if (isMutable) {
                 val intentVal = ev.args[2]
@@ -906,12 +1028,16 @@ class SecurityFindingObserver(
                         val hasData = intentObj.fields["\$data"] != null
                         val isEmptyIntent = !hasAction && !hasData
                         val hasExtras = intentObj.mapEntries.isNotEmpty() || intentObj.mapUnknown != null
-                        if (isEmptyIntent || hasExtras) {
-                            val reason = if (isEmptyIntent) "empty base Intent" else "implicit base Intent with extras"
+                        if (isEmptyIntent || hasExtras || hasExplicitMutable) {
+                            val reason = when {
+                                isEmptyIntent -> "empty base Intent"
+                                hasExtras -> "implicit base Intent with extras"
+                                else -> "implicit base Intent with FLAG_MUTABLE"
+                            }
                             recordFinding(
                                 DetectedFinding(
                                     category = "UNSAFE_PENDING_INTENT",
-                                    title = if (isEmptyIntent) "Mutable PendingIntent Wraps Empty Intent" else "Mutable Implicit PendingIntent with Extras",
+                                    title = if (isEmptyIntent) "Mutable PendingIntent Wraps Empty Intent" else "Mutable Implicit PendingIntent",
                                     description = "PendingIntent.$mn() creates a mutable PendingIntent wrapping an $reason, enabling unauthorized component launch or intent hijacking.",
                                     sourceClass = clsDesc,
                                     sourceMethod = mName,
@@ -1004,6 +1130,50 @@ class SecurityFindingObserver(
             }
             return
         }
+
+        // 16. Unencrypted private key or credential written to plain SharedPreferences
+        if (dc == "Landroid/content/SharedPreferences\$Editor;" &&
+            (mn == "putString" || mn == "putStringSet") &&
+            ev.args.size >= 3
+        ) {
+            val editorObj = ev.args[0].objId.takeIf { it >= 0 }?.let { ev.heap[it] }
+            if (editorObj != null && (editorObj.flags and ObjFlags.SHARED_PREFS) != 0) {
+                val valArg = ev.args[2]
+                val prefKey = DomainOps.stringOf(ev.args[1], ev.heap) ?: "<key>"
+                val hasPrivateKey = containsPemPrivateKey(valArg, ev.heap)
+                val valTaint = DomainOps.combinedTaint(valArg, ev.heap)
+                if (hasPrivateKey || (valTaint and TaintBits.SENSITIVE_CREDENTIAL) != 0L) {
+                    val detail = if (hasPrivateKey) "PEM private key" else DomainOps.combinedSourceTags(valArg, ev.heap).joinToString(", ")
+                    recordFinding(
+                        DetectedFinding(
+                            category = "SENSITIVE_DATA_LEAK",
+                            title = "Unencrypted Secret Stored in SharedPreferences",
+                            description = "SharedPreferences.Editor.$mn(\"$prefKey\", ...) stores unencrypted sensitive material ($detail) in plain XML SharedPreferences.",
+                            sourceClass = clsDesc,
+                            sourceMethod = mName,
+                            componentName = comp,
+                            evidence = "SharedPreferences.Editor.$mn(\"$prefKey\", $detail) in ${DexBytecodeSource.shortClassName(clsDesc)}.$mName()",
+                            sensitivityTier = 0
+                        )
+                    )
+                }
+            }
+            return
+        }
+    }
+
+    private fun containsPemPrivateKey(v: SymVal?, heap: PersistentIntMap<HeapObj>): Boolean {
+        if (v == null) return false
+        fun isPem(s: String?): Boolean = s != null && "-----BEGIN " in s && "PRIVATE KEY-----" in s
+        if (isPem(DomainOps.stringOf(v, heap))) return true
+        val obj = v.objId.takeIf { it >= 0 }?.let { heap[it] } ?: return false
+        for (elem in obj.listEntries) {
+            if (isPem(DomainOps.stringOf(elem, heap))) return true
+        }
+        for (elem in obj.mapEntries.values) {
+            if (isPem(DomainOps.stringOf(elem, heap))) return true
+        }
+        return false
     }
 
     private fun checkPbeParams(
@@ -1019,6 +1189,12 @@ class SecurityFindingObserver(
         if ((saltOrigin and (TaintBits.BYTE_CONSTANT or TaintBits.BYTE_ZERO_INIT)) != 0L && !hasSec) {
             recordFinding(
                 DetectedFinding("WEAK_PBE_PARAMETERS", "Static PBE Salt", "PBE uses a hardcoded/constant salt.", clsDesc, mName, comp, "PBE(<static-salt>) in ${DexBytecodeSource.shortClassName(clsDesc)}.$mName()")
+            )
+        }
+        val saltLen = saltArg.objId.takeIf { it >= 0 }?.let { heap[it]?.arrayLength }
+        if (saltLen != null && saltLen in 0 until 8) {
+            recordFinding(
+                DetectedFinding("WEAK_PBE_PARAMETERS", "Short PBE Salt ($saltLen bytes)", "PBE salt length ($saltLen bytes) is shorter than the 8-byte (64-bit) minimum.", clsDesc, mName, comp, "PBE(saltLength=$saltLen) in ${DexBytecodeSource.shortClassName(clsDesc)}.$mName()")
             )
         }
         val iters = iterArg.intVal
@@ -1082,8 +1258,7 @@ class SecurityFindingObserver(
             dc == "Landroid/app/Activity;" ||
             dc == "Landroid/app/Service;" ||
             dc == "Landroid/app/Application;" ||
-            dc == "Landroid/app/Fragment;" ||
-            dc == "Landroidx/fragment/app/Fragment;"
+            dc == "Landroid/app/Fragment;"
         ) return true
         val cid = source.classIdOf(dc)
         return cid >= 0 && (

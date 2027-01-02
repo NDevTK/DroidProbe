@@ -5,13 +5,16 @@ import com.droidprobe.app.analysis.engine.ChannelStore
 import com.droidprobe.app.analysis.engine.DomainOps
 import com.droidprobe.app.analysis.engine.DoubleRange
 import com.droidprobe.app.analysis.engine.HeapObj
+import com.droidprobe.app.analysis.engine.ModelOutcome
 import com.droidprobe.app.analysis.engine.Nullness
 import com.droidprobe.app.analysis.engine.ObjFlags
 import com.droidprobe.app.analysis.engine.PathCryptoState
+import com.droidprobe.app.analysis.engine.PathIvSite
 import com.droidprobe.app.analysis.engine.PathSslSocketSite
 import com.droidprobe.app.analysis.engine.PathWebSettingsSite
 import com.droidprobe.app.analysis.engine.PersistentIntMap
 import com.droidprobe.app.analysis.engine.RegFile
+import com.droidprobe.app.analysis.engine.RuntimeModels
 import com.droidprobe.app.analysis.engine.SummaryMemoizer
 import com.droidprobe.app.analysis.engine.SymVal
 import com.droidprobe.app.analysis.engine.TaintBits
@@ -24,6 +27,7 @@ import com.droidprobe.app.analysis.ir.IrOp
 import com.droidprobe.app.analysis.observers.ApkResourceContext
 import com.droidprobe.app.analysis.observers.DataAndApiObserver
 import com.droidprobe.app.analysis.observers.ObserverEvent
+import com.droidprobe.app.analysis.observers.SecurityFindingObserver
 import com.droidprobe.app.data.model.ApiEndpoint
 import com.droidprobe.app.data.model.CrossAppActivityAffinity
 import com.droidprobe.app.data.model.CrossAppGenericActionTarget
@@ -904,11 +908,12 @@ class UnifiedEngineUnitTest {
 
         val callerCid = source.dexClassIds.first()
         val callerMid = source.classMeta(callerCid).methodIds.first()
-        val builderHeap = PersistentIntMap.empty<HeapObj>()
-            .put(1, HeapObj(concreteClassId = source.internClassId("Lokhttp3/Request\$Builder;")))
-        val builderRef = SymVal.obj(1)
+        val urlStr = "https://api.example.com/v1/items?limit=25&mode=full"
+        val connHeap = PersistentIntMap.empty<HeapObj>()
+            .put(1, HeapObj(concreteClassId = source.internClassId("Ljavax/net/ssl/HttpsURLConnection;"), stringContent = urlStr))
+        val connRef = SymVal.obj(1)
 
-        // Header & verb added BEFORE .url() must merge cleanly when .url() arrives
+        // 1. Bootclasspath HttpURLConnection headers + verb + query examples
         observer.onEvent(
             ObserverEvent.InvokeEvent(
                 callerMethodId = callerMid,
@@ -916,13 +921,13 @@ class UnifiedEngineUnitTest {
                 rootMethodId = callerMid,
                 rootClassId = callerCid,
                 instrIdx = 1,
-                calleeOwner = "Lokhttp3/Request\$Builder;",
-                calleeName = "header",
+                calleeOwner = "Ljava/net/HttpURLConnection;",
+                calleeName = "setRequestProperty",
                 paramDescriptors = arrayOf("Ljava/lang/String;", "Ljava/lang/String;"),
-                returnDescriptor = "Lokhttp3/Request\$Builder;",
-                args = listOf(builderRef, SymVal.strConst("Accept"), SymVal.strConst("application/json")),
-                heap = builderHeap,
-                returnVal = builderRef,
+                returnDescriptor = "V",
+                args = listOf(connRef, SymVal.strConst("Accept"), SymVal.strConst("application/json")),
+                heap = connHeap,
+                returnVal = SymVal.UNKNOWN,
                 emitSinks = true,
                 cryptoState = PathCryptoState.EMPTY
             )
@@ -934,15 +939,30 @@ class UnifiedEngineUnitTest {
                 rootMethodId = callerMid,
                 rootClassId = callerCid,
                 instrIdx = 2,
-                calleeOwner = "Lokhttp3/Request\$Builder;",
-                calleeName = "post",
-                paramDescriptors = arrayOf("Lokhttp3/RequestBody;"),
-                returnDescriptor = "Lokhttp3/Request\$Builder;",
-                args = listOf(builderRef, SymVal.NON_NULL_UNKNOWN),
-                heap = builderHeap,
-                returnVal = builderRef,
+                calleeOwner = "Ljava/net/HttpURLConnection;",
+                calleeName = "setRequestMethod",
+                paramDescriptors = arrayOf("Ljava/lang/String;"),
+                returnDescriptor = "V",
+                args = listOf(connRef, SymVal.strConst("POST")),
+                heap = connHeap,
+                returnVal = SymVal.UNKNOWN,
                 emitSinks = true,
                 cryptoState = PathCryptoState.EMPTY
+            )
+        )
+
+        // 2. Bootclasspath SSLSocket OutputStream HTTP/1.1 wire write (library-agnostic)
+        val wireReq = "GET /v2/search?q=android&page=3 HTTP/1.1\r\nHost: api.example.com\r\nX-Client: droidprobe\r\n\r\n"
+        val sockOutHeap = PersistentIntMap.empty<HeapObj>().put(
+            2,
+            HeapObj(
+                concreteClassId = source.internClassId("Ljava/io/OutputStream;"),
+                fields = mapOf(
+                    "\$isSocketOut" to SymVal.intConst(1L),
+                    "\$isTls" to SymVal.intConst(1L),
+                    "\$host" to SymVal.strConst("api.example.com"),
+                    "\$wireBuf" to SymVal.strConst(wireReq)
+                )
             )
         )
         observer.onEvent(
@@ -952,26 +972,33 @@ class UnifiedEngineUnitTest {
                 rootMethodId = callerMid,
                 rootClassId = callerCid,
                 instrIdx = 3,
-                calleeOwner = "Lokhttp3/Request\$Builder;",
-                calleeName = "url",
-                paramDescriptors = arrayOf("Ljava/lang/String;"),
-                returnDescriptor = "Lokhttp3/Request\$Builder;",
-                args = listOf(builderRef, SymVal.strConst("https://api.example.com/v1/items?limit=25&mode=full")),
-                heap = builderHeap,
-                returnVal = builderRef,
+                calleeOwner = "Ljava/io/OutputStream;",
+                calleeName = "write",
+                paramDescriptors = arrayOf("[B"),
+                returnDescriptor = "V",
+                args = listOf(SymVal.obj(2), SymVal.strConst(wireReq)),
+                heap = sockOutHeap,
+                returnVal = SymVal.UNKNOWN,
                 emitSinks = true,
                 cryptoState = PathCryptoState.EMPTY
             )
         )
 
         val endpoints = observer.snapshotApiEndpoints()
-        val okEp = endpoints.firstOrNull { it.baseUrl == "https://api.example.com" && it.path == "/v1/items" }
-        assertNotNull("Expected OkHttp endpoint to be extracted", okEp)
-        assertEquals("POST", okEp!!.httpMethod)
-        assertTrue(okEp.hasBody)
-        assertEquals(listOf("25"), okEp.queryParamExamples["limit"])
-        assertEquals(listOf("full"), okEp.queryParamExamples["mode"])
-        assertEquals(listOf("application/json"), okEp.headerParamExamples["Accept"])
+        val connEp = endpoints.firstOrNull { it.baseUrl == "https://api.example.com" && it.path == "/v1/items" }
+        assertNotNull("Expected HttpURLConnection endpoint to be extracted", connEp)
+        assertEquals("POST", connEp!!.httpMethod)
+        assertTrue(connEp.hasBody)
+        assertEquals(listOf("25"), connEp.queryParamExamples["limit"])
+        assertEquals(listOf("full"), connEp.queryParamExamples["mode"])
+        assertEquals(listOf("application/json"), connEp.headerParamExamples["Accept"])
+
+        val wireEp = endpoints.firstOrNull { it.baseUrl == "https://api.example.com" && it.path == "/v2/search" }
+        assertNotNull("Expected SSLSocket HTTP/1.1 wire endpoint to be extracted", wireEp)
+        assertEquals("GET", wireEp!!.httpMethod)
+        assertEquals(listOf("android"), wireEp.queryParamExamples["q"])
+        assertEquals(listOf("3"), wireEp.queryParamExamples["page"])
+        assertEquals(listOf("droidprobe"), wireEp.headerParamExamples["X-Client"])
 
         // Verify ApiSpecFetcher wires query, header, and path examples into DiscoveryParameter.enumValues for UI dropdowns
         val withPathEx = ApiEndpoint(
@@ -980,7 +1007,7 @@ class UnifiedEngineUnitTest {
             path = "/v1/users/{id}",
             httpMethod = "GET",
             sourceClass = "Lcom/example/Api;",
-            sourceType = "Retrofit",
+            sourceType = "HTTP",
             methodName = "getUser",
             pathParams = listOf("id"),
             queryParams = listOf("fields"),
@@ -989,7 +1016,7 @@ class UnifiedEngineUnitTest {
             queryParamExamples = mapOf("fields" to listOf("profile")),
             headerParamExamples = mapOf("X-Client" to listOf("android"))
         )
-        val doc = ApiSpecFetcher().synthesizeFromEndpoints("https://api.example.com", listOf(okEp, withPathEx))
+        val doc = ApiSpecFetcher().synthesizeFromEndpoints("https://api.example.com", listOf(connEp, wireEp, withPathEx))
         assertNotNull(doc)
         val allMethods = doc!!.resources.values.flatMap { it.methods.values }
         val userMethod = allMethods.first { it.path == "/v1/users/{id}" }
@@ -1001,7 +1028,399 @@ class UnifiedEngineUnitTest {
         assertEquals(listOf("25"), itemsMethod.parameters["limit"]?.enumValues)
         assertEquals(listOf("application/json"), itemsMethod.parameters["Accept"]?.enumValues)
     }
+
+    @Test
+    fun `SecurityFindingObserver aggregates SSLSocket verification across try-catch paths and flags unverified I-O`() {
+        val apk = File("src/test/resources/testapp.apk")
+        assertTrue(apk.exists())
+        val manifest = ManifestAnalysis("com.droidprobe.testapp", emptyList(), emptyList(), emptyList(), emptyList(), emptyList())
+        val source = DexBytecodeSource.loadFromApks(listOf(apk.absolutePath))
+        val resources = ApkResourceContext.build(listOf(apk.absolutePath), manifest, source)
+        val observer = SecurityFindingObserver(source, resources, ChannelStore())
+
+        val cid = source.dexClassIds.first()
+        val mids = source.classMeta(cid).methodIds
+        val verifiedRoot = mids[0]
+        val unverifiedRoot = mids.getOrElse(1) { mids[0] }
+
+        // Root 1: Path A takes a caught exception before verify (ioUsed=false); Path B verifies normally -> MUST NOT emit FP
+        observer.onEvent(
+            ObserverEvent.PathFinishedEvent(
+                rootMethodId = verifiedRoot,
+                rootClassId = cid,
+                returnVal = SymVal.UNKNOWN,
+                heap = PersistentIntMap.empty(),
+                threwException = false,
+                reachedReturn = true,
+                cryptoState = PathCryptoState.EMPTY.withSslSocket(10, PathSslSocketSite(cid, "verifiedMethod", verified = false, ioUsed = false)),
+                emitSinks = true,
+                allPathsForRootDone = false
+            )
+        )
+        observer.onEvent(
+            ObserverEvent.PathFinishedEvent(
+                rootMethodId = verifiedRoot,
+                rootClassId = cid,
+                returnVal = SymVal.UNKNOWN,
+                heap = PersistentIntMap.empty(),
+                threwException = false,
+                reachedReturn = true,
+                cryptoState = PathCryptoState.EMPTY.withSslSocket(10, PathSslSocketSite(cid, "verifiedMethod", verified = true, ioUsed = true)),
+                emitSinks = true,
+                allPathsForRootDone = true
+            )
+        )
+        assertTrue(
+            "Verified SSLSocket with caught-exception path must not emit UNVERIFIED_SSL_SOCKET",
+            observer.snapshotFindings().none { it.category == "UNVERIFIED_SSL_SOCKET" }
+        )
+
+        // Root 2: Never verified on any path -> emits UNVERIFIED_SSL_SOCKET once allPathsForRootDone fires
+        observer.onEvent(
+            ObserverEvent.PathFinishedEvent(
+                rootMethodId = unverifiedRoot,
+                rootClassId = cid,
+                returnVal = SymVal.UNKNOWN,
+                heap = PersistentIntMap.empty(),
+                threwException = false,
+                reachedReturn = true,
+                cryptoState = PathCryptoState.EMPTY.withSslSocket(20, PathSslSocketSite(cid, "unverifiedMethod", verified = false, ioUsed = false)),
+                emitSinks = true,
+                allPathsForRootDone = false
+            )
+        )
+        observer.onEvent(
+            ObserverEvent.PathFinishedEvent(
+                rootMethodId = unverifiedRoot,
+                rootClassId = cid,
+                returnVal = SymVal.UNKNOWN,
+                heap = PersistentIntMap.empty(),
+                threwException = false,
+                reachedReturn = false,
+                cryptoState = PathCryptoState.EMPTY,
+                emitSinks = true,
+                allPathsForRootDone = true
+            )
+        )
+        assertTrue(
+            "Unverified SSLSocket must emit UNVERIFIED_SSL_SOCKET on root completion",
+            observer.snapshotFindings().any { it.category == "UNVERIFIED_SSL_SOCKET" && it.sourceMethod == "unverifiedMethod" }
+        )
+    }
+
+    @Test
+    fun `SecurityFindingObserver detects NullCipher, weak PBE, Keystore ECB, Runtime exec envp, and ignores empty SecretKeySpec`() {
+        val apk = File("src/test/resources/testapp.apk")
+        assertTrue(apk.exists())
+        val manifest = ManifestAnalysis("com.droidprobe.testapp", emptyList(), emptyList(), emptyList(), emptyList(), emptyList())
+        val source = DexBytecodeSource.loadFromApks(listOf(apk.absolutePath))
+        val resources = ApkResourceContext.build(listOf(apk.absolutePath), manifest, source)
+        val observer = SecurityFindingObserver(source, resources, ChannelStore())
+
+        val cid = source.dexClassIds.first()
+        val mid = source.classMeta(cid).methodIds.first()
+        fun emit(owner: String, name: String, args: List<SymVal>, heap: PersistentIntMap<HeapObj> = PersistentIntMap.empty()) {
+            observer.onEvent(
+                ObserverEvent.InvokeEvent(
+                    callerMethodId = mid,
+                    callerClassId = cid,
+                    rootMethodId = mid,
+                    rootClassId = cid,
+                    instrIdx = 1,
+                    calleeOwner = owner,
+                    calleeName = name,
+                    paramDescriptors = emptyArray(),
+                    returnDescriptor = "V",
+                    args = args,
+                    heap = heap,
+                    returnVal = SymVal.UNKNOWN,
+                    emitSinks = true,
+                    cryptoState = PathCryptoState.EMPTY
+                )
+            )
+        }
+
+        // Empty byte[0] key in SecretKeySpec throws IllegalArgumentException per JCA spec -> must NOT emit HARDCODED_CRYPTO_KEY
+        val emptyKeyHeap = PersistentIntMap.empty<HeapObj>()
+            .put(1, HeapObj(concreteClassId = source.internClassId("[B"), arrayLength = 0, taint = TaintBits.BYTE_CONSTANT))
+        emit("Ljavax/crypto/spec/SecretKeySpec;", "<init>", listOf(SymVal.obj(99), SymVal.obj(1), SymVal.strConst("AES")), emptyKeyHeap)
+        assertTrue(observer.snapshotFindings().none { it.category == "HARDCODED_CRYPTO_KEY" })
+
+        // NullCipher
+        emit("Ljavax/crypto/NullCipher;", "<init>", listOf(SymVal.obj(2)))
+        assertTrue(observer.snapshotFindings().any { it.category == "WEAK_CRYPTO_ALGORITHM" && "NullCipher" in it.title })
+
+        // Weak PBE SecretKeyFactory
+        emit("Ljavax/crypto/SecretKeyFactory;", "getInstance", listOf(SymVal.strConst("PBEWithMD5AndDES")))
+        assertTrue(observer.snapshotFindings().any { it.category == "WEAK_CRYPTO_ALGORITHM" && "PBE" in it.title })
+
+        // Short PBE salt (2 bytes < 8)
+        val shortSaltHeap = PersistentIntMap.empty<HeapObj>()
+            .put(3, HeapObj(concreteClassId = source.internClassId("[B"), arrayLength = 2, taint = TaintBits.BYTE_SECURE_RANDOM))
+        emit("Ljavax/crypto/spec/PBEParameterSpec;", "<init>", listOf(SymVal.obj(98), SymVal.obj(3), SymVal.intConst(2048L)), shortSaltHeap)
+        assertTrue(observer.snapshotFindings().any { it.category == "WEAK_PBE_PARAMETERS" && "Short PBE Salt" in it.title })
+
+        // Android Keystore KeyGenParameterSpec.Builder.setBlockModes("ECB")
+        val ecbArrHeap = PersistentIntMap.empty<HeapObj>()
+            .put(4, HeapObj(concreteClassId = source.internClassId("[Ljava/lang/String;"), arrayElems = PersistentIntMap.empty<SymVal>().put(0, SymVal.strConst("ECB"))))
+        emit("Landroid/security/keystore/KeyGenParameterSpec\$Builder;", "setBlockModes", listOf(SymVal.obj(97), SymVal.obj(4)), ecbArrHeap)
+        assertTrue(observer.snapshotFindings().any { it.category == "ECB_CIPHER_MODE" && "Keystore" in it.title })
+
+        // Runtime.exec(cleanCmd, taintedEnvp)
+        val taintedEnv = SymVal.tainted(TaintBits.INTENT_EXTRA, "Intent.getStringExtra(env)")
+        emit("Ljava/lang/Runtime;", "exec", listOf(SymVal.obj(96), SymVal.strConst("/bin/sh"), taintedEnv))
+        assertTrue(observer.snapshotFindings().any { it.category == "COMMAND_INJECTION" })
+    }
+
+    @Test
+    fun `DomainOps NON_NEG_INT bounds prove negative length branches infeasible`() {
+        assertEquals(false, DomainOps.evalIfCmp(CmpCond.EQ, 0, 1, SymVal.NON_NEG_INT, SymVal.intConst(-1L)))
+        assertEquals(true, DomainOps.evalIfCmp(CmpCond.NE, 0, 1, SymVal.NON_NEG_INT, SymVal.intConst(-1L)))
+        assertEquals(false, DomainOps.evalIfCmp(CmpCond.LT, 0, 1, SymVal.NON_NEG_INT, SymVal.intConst(0L)))
+        assertEquals(true, DomainOps.evalIfCmp(CmpCond.GE, 0, 1, SymVal.NON_NEG_INT, SymVal.intConst(0L)))
+        assertNull(DomainOps.evalIfCmp(CmpCond.EQ, 0, 1, SymVal.NON_NEG_INT, SymVal.intConst(0L)))
+    }
+
+    @Test
+    fun `RuntimeModels preserves ObjectOutput serialization, boxed Map key equality, and String length bounds`() {
+        val apk = File("src/test/resources/testapp.apk")
+        assertTrue(apk.exists())
+        val manifest = ManifestAnalysis("com.droidprobe.testapp", emptyList(), emptyList(), emptyList(), emptyList(), emptyList())
+        val source = DexBytecodeSource.loadFromApks(listOf(apk.absolutePath))
+        val resources = ApkResourceContext.build(listOf(apk.absolutePath), manifest, source)
+        val channels = ChannelStore()
+        val models = RuntimeModels(source, resources, channels) {}
+        val cid = source.dexClassIds.first()
+        val mid = source.classMeta(cid).methodIds.first()
+        var nextId = 100
+        val alloc = { nextId++ }
+
+        var heap = PersistentIntMap.empty<HeapObj>()
+        var statics = PersistentIntMap.empty<SymVal>()
+        var crypto = PathCryptoState.EMPTY
+        fun invoke(owner: String, name: String, params: Array<String>, ret: String, args: List<SymVal>, isStatic: Boolean = false): SymVal {
+            val res = models.modelBootclasspathSpecific(
+                callerMethodId = mid,
+                callerClassId = cid,
+                rootMethodId = mid,
+                rootClassId = cid,
+                instrIdx = 0,
+                dc = owner,
+                mn = name,
+                params = params,
+                retDesc = ret,
+                isStaticInvoke = isStatic,
+                args = args,
+                heap = heap,
+                statics = statics,
+                cryptoState = crypto,
+                emitSinks = true,
+                allocSiteId = alloc
+            )
+            assertTrue("Expected RuntimeModels to handle $owner.$name", res is ModelOutcome.Handled)
+            val r = res as ModelOutcome.Handled
+            heap = r.heap
+            statics = r.statics
+            crypto = r.cryptoState
+            return r.returnVals.first()
+        }
+
+        // 1. Unknown String.length() -> NON_NEG_INT; unknown String.isEmpty() -> BOOL_UNKNOWN
+        val symStr = SymVal.tainted(TaintBits.SENSITIVE_DEVICE_ID, "Build.getSerial()")
+        val lenVal = invoke("Ljava/lang/String;", "length", emptyArray(), "I", listOf(symStr))
+        assertEquals(0L, lenVal.intMin)
+        assertEquals(Int.MAX_VALUE.toLong(), lenVal.intMax)
+        assertEquals(false, DomainOps.evalIfCmp(CmpCond.EQ, 0, 1, lenVal, SymVal.intConst(-1L)))
+
+        // 2. Boxed Integer Map key value equality (distinct Integer objects with same int value)
+        val mapId = alloc()
+        heap = heap.put(mapId, HeapObj(source.internClassId("Ljava/util/HashMap;")))
+        val mapRef = SymVal.obj(mapId)
+        val k1 = invoke("Ljava/lang/Integer;", "valueOf", arrayOf("I"), "Ljava/lang/Integer;", listOf(SymVal.intConst(2L)), isStatic = true)
+        val k2 = invoke("Ljava/lang/Integer;", "valueOf", arrayOf("I"), "Ljava/lang/Integer;", listOf(SymVal.intConst(2L)), isStatic = true)
+        assertNotEquals("Distinct Integer.valueOf allocations should have distinct objIds", k1.objId, k2.objId)
+        val secretVal = SymVal.tainted(TaintBits.INTENT_EXTRA, "Intent.getStringExtra(k)")
+        invoke("Ljava/util/Map;", "put", arrayOf("Ljava/lang/Object;", "Ljava/lang/Object;"), "Ljava/lang/Object;", listOf(mapRef, k1, secretVal))
+        val got = invoke("Ljava/util/Map;", "get", arrayOf("Ljava/lang/Object;"), "Ljava/lang/Object;", listOf(mapRef, k2))
+        assertEquals(TaintBits.INTENT_EXTRA, got.taint and TaintBits.ATTACKER_MASK)
+
+        // 3. ObjectOutput -> ByteArrayOutputStream -> ByteArrayInputStream -> ObjectInput exact round-trip
+        val baosId = alloc()
+        heap = heap.put(baosId, HeapObj(source.internClassId("Ljava/io/ByteArrayOutputStream;")))
+        val baosRef = SymVal.obj(baosId)
+        val oosId = alloc()
+        heap = heap.put(oosId, HeapObj(source.internClassId("Ljava/io/ObjectOutputStream;")))
+        val oosRef = SymVal.obj(oosId)
+        invoke("Ljava/io/ObjectOutputStream;", "<init>", arrayOf("Ljava/io/OutputStream;"), "V", listOf(oosRef, baosRef))
+        invoke("Ljava/io/ObjectOutput;", "writeObject", arrayOf("Ljava/lang/Object;"), "V", listOf(oosRef, SymVal.strConst("hardcoded_key_16", TaintBits.INTENT_EXTRA, "src")))
+        val bytesRef = invoke("Ljava/io/ByteArrayOutputStream;", "toByteArray", emptyArray(), "[B", listOf(baosRef))
+        val baisId = alloc()
+        heap = heap.put(baisId, HeapObj(source.internClassId("Ljava/io/ByteArrayInputStream;")))
+        val baisRef = SymVal.obj(baisId)
+        invoke("Ljava/io/ByteArrayInputStream;", "<init>", arrayOf("[B"), "V", listOf(baisRef, bytesRef))
+        val oisId = alloc()
+        heap = heap.put(oisId, HeapObj(source.internClassId("Ljava/io/ObjectInputStream;")))
+        val oisRef = SymVal.obj(oisId)
+        invoke("Ljava/io/ObjectInputStream;", "<init>", arrayOf("Ljava/io/InputStream;"), "V", listOf(oisRef, baisRef))
+        val readBack = invoke("Ljava/io/ObjectInput;", "readObject", emptyArray(), "Ljava/lang/Object;", listOf(oisRef))
+        assertEquals("hardcoded_key_16", DomainOps.stringOf(readBack, heap))
+        assertEquals(TaintBits.INTENT_EXTRA, DomainOps.combinedTaint(readBack, heap) and TaintBits.ATTACKER_MASK)
+    }
+
+    @Test
+    fun `DomainOps implements exact IEEE-754 float-double ops and NaN CMPL-CMPG semantics`() {
+        val nanF = SymVal.intConst(java.lang.Float.floatToRawIntBits(Float.NaN).toLong())
+        val oneF = SymVal.intConst(java.lang.Float.floatToRawIntBits(1.0f).toLong())
+        val twoF = SymVal.intConst(java.lang.Float.floatToRawIntBits(2.0f).toLong())
+        assertEquals(-1L, DomainOps.evalBinary(ArithOp.CMPL_FLOAT, nanF, oneF).intVal)
+        assertEquals(1L, DomainOps.evalBinary(ArithOp.CMPG_FLOAT, nanF, oneF).intVal)
+        assertEquals(-1L, DomainOps.evalBinary(ArithOp.CMPL_FLOAT, oneF, twoF).intVal)
+
+        val sumF = DomainOps.evalBinary(ArithOp.ADD_FLOAT, oneF, twoF).intVal!!
+        assertEquals(3.0f, java.lang.Float.intBitsToFloat(sumF.toInt()), 0.0f)
+
+        val nanD = SymVal.intConst(java.lang.Double.doubleToRawLongBits(Double.NaN))
+        val piD = SymVal.intConst(java.lang.Double.doubleToRawLongBits(3.5))
+        assertEquals(-1L, DomainOps.evalBinary(ArithOp.CMPL_DOUBLE, nanD, piD).intVal)
+        assertEquals(1L, DomainOps.evalBinary(ArithOp.CMPG_DOUBLE, nanD, piD).intVal)
+        assertEquals(0L, DomainOps.evalUnary(ArithOp.DOUBLE_TO_INT, nanD).intVal)
+        assertEquals(3L, DomainOps.evalUnary(ArithOp.DOUBLE_TO_INT, piD).intVal)
+
+        // Exact bootclasspath hierarchy and URL literal signal helper
+        val apk = File("src/test/resources/testapp.apk")
+        assertTrue(apk.exists())
+        val source = DexBytecodeSource.loadFromApks(listOf(apk.absolutePath))
+        assertTrue(source.isSubclassOf(source.internClassId("Ljava/util/ListIterator;"), "Ljava/util/Iterator;"))
+        assertTrue(source.isSubclassOf(source.internClassId("Ljavax/net/ssl/SSLSocket;"), "Ljava/net/Socket;"))
+        assertTrue(source.isSubclassOf(source.internClassId("Ljava/util/concurrent/locks/ReentrantLock;"), "Ljava/util/concurrent/locks/Lock;"))
+        assertTrue(source.isSubclassOf(source.internClassId("Landroid/app/Activity;"), "Landroid/content/Context;"))
+        assertTrue(source.isSubclassOf(source.internClassId("Landroid/app/Service;"), "Landroid/content/Context;"))
+        assertTrue(source.isSubclassOf(source.internClassId("Landroid/app/Application;"), "Landroid/content/Context;"))
+        assertTrue(source.isSubclassOf(source.internClassId("Landroid/webkit/WebView;"), "Landroid/view/View;"))
+        assertTrue(source.isSubclassOf(source.internClassId("Landroid/content/Intent;"), "Landroid/os/Parcelable;"))
+        assertTrue(source.isSubclassOf(source.internClassId("Landroid/os/Binder;"), "Landroid/os/IBinder;"))
+        assertTrue(DexBytecodeSource.isHttpUrlLiteral("https://api.example.org/v1/items"))
+        assertFalse(DexBytecodeSource.isHttpUrlLiteral("https://"))
+        assertFalse(DexBytecodeSource.isHttpUrlLiteral("http://schemas.android.com/apk/res/android"))
+    }
+
+    @Test
+    fun `RuntimeModels supports Unsafe reflection, Pattern-Matcher, PackageInfo, and Socket HTTP wire API extraction`() {
+        val apk = File("src/test/resources/testapp.apk")
+        assertTrue(apk.exists())
+        val manifest = ManifestAnalysis("com.droidprobe.testapp", emptyList(), emptyList(), emptyList(), emptyList(), emptyList(), targetSdkVersion = 34)
+        val source = DexBytecodeSource.loadFromApks(listOf(apk.absolutePath))
+        val resources = ApkResourceContext.build(listOf(apk.absolutePath), manifest, source)
+        val channels = ChannelStore()
+        val dataObs = DataAndApiObserver(source, resources, channels)
+        val models = RuntimeModels(source, resources, channels) { ev -> dataObs.onEvent(ev) }
+        val cid = source.dexClassIds.first()
+        val mid = source.classMeta(cid).methodIds.first()
+        var nextId = 200
+        val alloc = { nextId++ }
+        var heap = PersistentIntMap.empty<HeapObj>()
+        var statics = PersistentIntMap.empty<SymVal>()
+        var crypto = PathCryptoState.EMPTY
+
+        fun call(owner: String, name: String, params: Array<String>, ret: String, args: List<SymVal>, isStatic: Boolean = false): SymVal {
+            val res = models.modelBootclasspathSpecific(
+                callerMethodId = mid,
+                callerClassId = cid,
+                rootMethodId = mid,
+                rootClassId = cid,
+                instrIdx = 0,
+                dc = owner,
+                mn = name,
+                params = params,
+                retDesc = ret,
+                isStaticInvoke = isStatic,
+                args = args,
+                heap = heap,
+                statics = statics,
+                cryptoState = crypto,
+                emitSinks = true,
+                allocSiteId = alloc
+            )
+            assertTrue("Expected RuntimeModels to handle $owner.$name", res is ModelOutcome.Handled)
+            val h = res as ModelOutcome.Handled
+            heap = h.heap
+            statics = h.statics
+            crypto = h.cryptoState
+            return h.returnVals.first()
+        }
+
+        // 1. Android System.getProperty("java.version") == "0"
+        val jver = call("Ljava/lang/System;", "getProperty", arrayOf("Ljava/lang/String;"), "Ljava/lang/String;", listOf(SymVal.strConst("java.version")), isStatic = true)
+        assertEquals("0", jver.strVal)
+
+        // 2. sun.misc.Unsafe reflective lookup + array/CAS semantics (used by desugared ConcurrentHashMap)
+        val unsafeCid = source.internClassId("Lsun/misc/Unsafe;")
+        val fieldsArr = call("Ljava/lang/Class;", "getDeclaredFields", emptyArray(), "[Ljava/lang/reflect/Field;", listOf(SymVal.classConst(unsafeCid)))
+        val field0 = heap[fieldsArr.objId]?.arrayElems?.get(0)
+        assertNotNull("Unsafe.getDeclaredFields should expose theUnsafe", field0)
+        val mods = call("Ljava/lang/reflect/Field;", "getModifiers", emptyArray(), "I", listOf(field0!!))
+        assertEquals(1L, call("Ljava/lang/reflect/Modifier;", "isStatic", arrayOf("I"), "Z", listOf(mods), isStatic = true).intVal)
+        val unsafeObj = call("Ljava/lang/reflect/Field;", "get", arrayOf("Ljava/lang/Object;"), "Ljava/lang/Object;", listOf(field0, SymVal.NULL))
+        assertTrue(unsafeObj.objId >= 0)
+        val abase = call("Lsun/misc/Unsafe;", "arrayBaseOffset", arrayOf("Ljava/lang/Class;"), "I", listOf(unsafeObj, SymVal.classConst(source.internClassId("[Ljava/lang/Object;")))).intVal!!
+        val scale = call("Lsun/misc/Unsafe;", "arrayIndexScale", arrayOf("Ljava/lang/Class;"), "I", listOf(unsafeObj, SymVal.classConst(source.internClassId("[Ljava/lang/Object;")))).intVal!!
+        assertEquals(16L, abase)
+        assertEquals(4L, scale)
+        val arrId = alloc()
+        heap = heap.put(arrId, HeapObj(source.internClassId("[Ljava/lang/Object;"), arrayLength = 4))
+        val slotOff = abase + 2 * scale
+        val casOk = call(
+            "Lsun/misc/Unsafe;", "compareAndSwapObject",
+            arrayOf("Ljava/lang/Object;", "J", "Ljava/lang/Object;", "Ljava/lang/Object;"), "Z",
+            listOf(unsafeObj, SymVal.obj(arrId), SymVal.intConst(slotOff), SymVal.NULL, SymVal.strConst("node_2"))
+        )
+        assertEquals(1L, casOk.intVal)
+        val readSlot = call("Lsun/misc/Unsafe;", "getObjectVolatile", arrayOf("Ljava/lang/Object;", "J"), "Ljava/lang/Object;", listOf(unsafeObj, SymVal.obj(arrId), SymVal.intConst(slotOff)))
+        assertEquals("node_2", readSlot.strVal)
+
+        // 3. Pattern / Matcher & String.regionMatches
+        val pat = call("Ljava/util/regex/Pattern;", "compile", arrayOf("Ljava/lang/String;"), "Ljava/util/regex/Pattern;", listOf(SymVal.strConst("v(\\d+)\\.(\\d+)")), isStatic = true)
+        val mat = call("Ljava/util/regex/Pattern;", "matcher", arrayOf("Ljava/lang/CharSequence;"), "Ljava/util/regex/Matcher;", listOf(pat, SymVal.strConst("release v2.14")))
+        assertEquals(1L, call("Ljava/util/regex/Matcher;", "find", emptyArray(), "Z", listOf(mat)).intVal)
+        assertEquals("2", call("Ljava/util/regex/Matcher;", "group", arrayOf("I"), "Ljava/lang/String;", listOf(mat, SymVal.intConst(1L))).strVal)
+        assertEquals(1L, call(
+            "Ljava/lang/String;", "regionMatches",
+            arrayOf("Z", "I", "Ljava/lang/String;", "I", "I"), "Z",
+            listOf(SymVal.strConst("https://api.example.org"), SymVal.intConst(1L), SymVal.intConst(0L), SymVal.strConst("HTTPS:"), SymVal.intConst(0L), SymVal.intConst(6L))
+        ).intVal)
+
+        // 4. PackageManager.getPackageInfo populates manifest versionName/versionCode
+        val pmId = alloc()
+        heap = heap.put(pmId, HeapObj(source.internClassId("Landroid/content/pm/PackageManager;")))
+        val pkgInfo = call("Landroid/content/pm/PackageManager;", "getPackageInfo", arrayOf("Ljava/lang/String;", "I"), "Landroid/content/pm/PackageInfo;", listOf(SymVal.obj(pmId), SymVal.strConst("com.droidprobe.testapp"), SymVal.intConst(0L)))
+        assertEquals("1.0.0", heap[pkgInfo.objId]?.fields?.get("versionName")?.strVal)
+
+        // 5. SSLSocket -> getOutputStream() -> write(byte[], off, len) extracts HTTP verb, URL, query & header examples
+        val sockFactory = call("Ljavax/net/ssl/SSLSocketFactory;", "getDefault", emptyArray(), "Ljavax/net/SocketFactory;", emptyList(), isStatic = true)
+        val sslSock = call(
+            "Ljavax/net/ssl/SSLSocketFactory;", "createSocket",
+            arrayOf("Ljava/lang/String;", "I"), "Ljava/net/Socket;",
+            listOf(sockFactory, SymVal.strConst("api.example.org"), SymVal.intConst(443L))
+        )
+        val outStream = call("Ljavax/net/ssl/SSLSocket;", "getOutputStream", emptyArray(), "Ljava/io/OutputStream;", listOf(sslSock))
+        val wireReq = "GET /v2/items?sort=asc HTTP/1.1\r\nHost: api.example.org\r\nUser-Agent: TestClient/1.0\r\nX-Mode: fast\r\n\r\n"
+        val wireBytes = wireReq.toByteArray(Charsets.UTF_8)
+        val bufId = alloc()
+        var bElems = PersistentIntMap.empty<SymVal>()
+        for (i in wireBytes.indices) bElems = bElems.put(i, SymVal.intConst(wireBytes[i].toLong()))
+        heap = heap.put(bufId, HeapObj(source.internClassId("[B"), arrayElems = bElems, arrayLength = wireBytes.size))
+        call("Ljava/io/OutputStream;", "write", arrayOf("[B", "I", "I"), "V", listOf(outStream, SymVal.obj(bufId), SymVal.intConst(0L), SymVal.intConst(wireBytes.size.toLong())))
+
+        val ep = dataObs.snapshotApiEndpoints().firstOrNull { it.sourceType == "Socket" }
+        assertNotNull("Socket wire write should produce a Socket API endpoint", ep)
+        assertEquals("GET", ep!!.httpMethod)
+        assertEquals("https://api.example.org/v2/items", ep.fullUrl)
+        assertEquals(listOf("asc"), ep.queryParamExamples["sort"])
+        assertEquals(listOf("TestClient/1.0"), ep.headerParamExamples["User-Agent"])
+        assertEquals(listOf("fast"), ep.headerParamExamples["X-Mode"])
+    }
 }
+
 
 
 

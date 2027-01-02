@@ -32,7 +32,9 @@ sealed interface ModelOutcome {
         val mayThrow: Boolean = true,
         val mayThrowArrayOob: Boolean = false,
         val channelBridges: List<Pair<ChannelStore.ChannelKey, ChannelStore.ChannelKey>> = emptyList(),
-        val attachedFragments: List<AttachedFragment> = emptyList()
+        val attachedFragments: List<AttachedFragment> = emptyList(),
+        val registeredProxies: List<RegisteredProxy> = emptyList(),
+        val initClassId: Int = -1
     ) : ModelOutcome
 
     data class RegisteredCallback(
@@ -47,6 +49,37 @@ sealed interface ModelOutcome {
         val existingObjId: Int = -1
     )
 
+    data class RegisteredProxy(
+        val ifaceClassId: Int,
+        val proxyObjId: Int,
+        val handlerObjId: Int
+    )
+
+    sealed interface PostReturnAction {
+        data class PopulateCollectionFromArray(
+            val targetObjId: Int,
+            val append: Boolean,
+            val isSet: Boolean,
+            val insertIdx: Int = -1
+        ) : PostReturnAction
+
+        data class SortListStep(
+            val listObjId: Int,
+            val i: Int,
+            val j: Int,
+            val comparatorVal: SymVal?
+        ) : PostReturnAction
+
+        data class BinarySearchStep(
+            val listObjId: Int,
+            val keyVal: SymVal,
+            val lo: Int,
+            val hi: Int,
+            val mid: Int,
+            val comparatorVal: SymVal?
+        ) : PostReturnAction
+    }
+
     class DispatchDex(
         val targetMethodIds: IntArray,
         val callArgs: List<SymVal>,
@@ -56,7 +89,8 @@ sealed interface ModelOutcome {
         val overrideReturnVal: SymVal? = null,
         val publishedChannels: List<Pair<ChannelStore.ChannelKey, SymVal>> = emptyList(),
         val preInitMethodId: Int = -1,
-        val isThreadStart: Boolean = false
+        val isThreadStart: Boolean = false,
+        val postReturn: PostReturnAction? = null
     ) : ModelOutcome
 
     class Throws(
@@ -82,6 +116,9 @@ class RuntimeModels(
     private val emitEvent: (ObserverEvent) -> Unit
 ) {
     private val locationClassId = source.classIdOf("Landroid/location/Location;")
+    private val unsafeFieldNameByOffset = HashMap<Long, String>()
+    private val unsafeOffsetByKey = HashMap<String, Long>()
+    private var nextUnsafeOffset = 1024L
 
     private fun isLocationObject(v: SymVal?, heap: PersistentIntMap<HeapObj>): Boolean {
         if (v == null || v.objId < 0 || locationClassId < 0) return false
@@ -139,7 +176,7 @@ class RuntimeModels(
         }
 
         // Never intercept DEX-defined classes EXCEPT inherited bootclasspath methods
-        // that are NOT overridden with an implementation in DEX.
+        // that are NOT overridden with an implementation (or DEX linkage error) in DEX.
         if (source.isDefinedInDex(ownerId)) {
             if (!isStaticInvoke && mn == "getClass" && params.isEmpty()) {
                 val res = modelBootclasspathSpecific(
@@ -150,37 +187,41 @@ class RuntimeModels(
                 if (res != null) return res
             }
             val sigId = source.methodSigId(calleeMethodId)
-            val hasDexImpl: Boolean
+            val handledByDex: Boolean
             val bootLookupCid: Int
             when (invokeKind) {
                 InvokeKind.SUPER -> {
-                    val superId = source.classMeta(callerClassId).superClassId
-                    hasDexImpl = superId >= 0 && source.resolveConcreteMethod(superId, sigId) >= 0
-                    bootLookupCid = if (superId >= 0 && source.isDefinedInDex(superId)) superId else ownerId
+                    val targetIsIface = (source.classMeta(ownerId).accessFlags and 0x0200) != 0
+                    val startCid = if (targetIsIface) ownerId else source.classMeta(callerClassId).superClassId
+                    handledByDex = startCid >= 0 && source.isDefinedInDex(startCid) &&
+                        source.resolveMethodDetailed(startCid, sigId, isInterfaceStart = targetIsIface, wantStatic = false) !is DexBytecodeSource.MethodResolution.NotFound
+                    bootLookupCid = if (startCid >= 0 && source.isDefinedInDex(startCid)) startCid else ownerId
                 }
                 InvokeKind.VIRTUAL, InvokeKind.INTERFACE -> {
                     val recvCid = args.firstOrNull()?.objId?.takeIf { it >= 0 }?.let { heap[it]?.concreteClassId } ?: -1
                     if (recvCid >= 0 && source.isDefinedInDex(recvCid)) {
                         val isConcrete = (source.classMeta(recvCid).accessFlags and 0x0600) == 0
-                        hasDexImpl = if (isConcrete) {
-                            source.resolveConcreteMethod(recvCid, sigId) >= 0
+                        handledByDex = if (isConcrete) {
+                            (invokeKind == InvokeKind.INTERFACE && !source.isSubclassOfId(recvCid, ownerId)) ||
+                                source.resolveMethodDetailed(recvCid, sigId, isInterfaceStart = false, wantStatic = false) !is DexBytecodeSource.MethodResolution.NotFound
                         } else {
                             source.resolveAllConcreteImplementations(recvCid, sigId).isNotEmpty()
                         }
                         bootLookupCid = recvCid
                     } else {
-                        hasDexImpl = source.resolveAllConcreteImplementations(ownerId, sigId).isNotEmpty()
+                        handledByDex = (invokeKind == InvokeKind.INTERFACE && (source.classMeta(ownerId).accessFlags and 0x0200) == 0) ||
+                            source.resolveAllConcreteImplementations(ownerId, sigId).isNotEmpty()
                         bootLookupCid = ownerId
                     }
                 }
                 InvokeKind.DIRECT, InvokeKind.STATIC -> {
-                    hasDexImpl = source.resolveConcreteMethod(ownerId, sigId) >= 0
+                    val isIface = (source.classMeta(ownerId).accessFlags and 0x0200) != 0
+                    handledByDex = source.resolveMethodDetailed(ownerId, sigId, isInterfaceStart = isIface, wantStatic = isStaticInvoke) !is DexBytecodeSource.MethodResolution.NotFound
                     bootLookupCid = ownerId
                 }
             }
-            if (hasDexImpl) return ModelOutcome.NotModeled
+            if (handledByDex) return ModelOutcome.NotModeled
             val ancestors = orderedBootclasspathAncestors(bootLookupCid)
-            if (ancestors.isEmpty()) return ModelOutcome.NotModeled
             for (bootOwner in ancestors) {
                 val res = modelBootclasspathSpecific(
                     callerMethodId, callerClassId, rootMethodId, rootClassId, instrIdx, bootOwner, mn, params, retDesc,
@@ -188,6 +229,14 @@ class RuntimeModels(
                 )
                 if (res != null) return res
             }
+            if (!isStaticInvoke && (mn == "toString" && params.isEmpty() || mn == "equals" && params.size == 1 && params[0] == "Ljava/lang/Object;" || mn == "hashCode" && params.isEmpty())) {
+                val objRes = modelBootclasspathSpecific(
+                    callerMethodId, callerClassId, rootMethodId, rootClassId, instrIdx, "Ljava/lang/Object;", mn, params, retDesc,
+                    false, args, heap, statics, cryptoState, emitSinks, allocSiteId
+                )
+                if (objRes != null) return objRes
+            }
+            if (ancestors.isEmpty()) return ModelOutcome.NotModeled
             return modelBootclasspathFallback(
                 callerMethodId, callerClassId, rootMethodId, rootClassId, instrIdx, ancestors.first(), mn, params, retDesc,
                 args, heap, statics, cryptoState, emitSinks
@@ -260,8 +309,10 @@ class RuntimeModels(
         val registeredCallbacks: MutableList<ModelOutcome.RegisteredCallback> = ArrayList(),
         var mayThrow: Boolean = true,
         var mayThrowArrayOob: Boolean = false,
+        var throwsClassId: Int = -1,
         val channelBridges: MutableList<Pair<ChannelStore.ChannelKey, ChannelStore.ChannelKey>> = ArrayList(),
-        val attachedFragments: MutableList<ModelOutcome.AttachedFragment> = ArrayList()
+        val attachedFragments: MutableList<ModelOutcome.AttachedFragment> = ArrayList(),
+        val registeredProxies: MutableList<ModelOutcome.RegisteredProxy> = ArrayList()
     ) {
         fun updateObj(objId: Int, fn: (HeapObj) -> HeapObj) {
             if (objId < 0) return
@@ -276,7 +327,7 @@ class RuntimeModels(
         }
     }
 
-    private fun modelBootclasspathSpecific(
+    internal fun modelBootclasspathSpecific(
         callerMethodId: Int,
         callerClassId: Int,
         rootMethodId: Int,
@@ -296,7 +347,16 @@ class RuntimeModels(
     ): ModelOutcome? {
         val ctx = CallCtx(heap, statics, cryptoState)
 
-        fun emitOne(ret: SymVal): ModelOutcome.Handled {
+        fun emitOne(ret: SymVal): ModelOutcome {
+            if (ctx.throwsClassId >= 0) {
+                emitEvent(
+                    ObserverEvent.InvokeEvent(
+                        callerMethodId, callerClassId, rootMethodId, rootClassId, instrIdx,
+                        dc, mn, params, retDesc, args, ctx.heap, SymVal.UNKNOWN, emitSinks, ctx.crypto
+                    )
+                )
+                return ModelOutcome.Throws(ctx.throwsClassId, ctx.heap, ctx.statics, ctx.crypto)
+            }
             emitEvent(
                 ObserverEvent.InvokeEvent(
                     callerMethodId, callerClassId, rootMethodId, rootClassId, instrIdx,
@@ -325,7 +385,8 @@ class RuntimeModels(
                 mayThrow = ctx.mayThrow,
                 mayThrowArrayOob = ctx.mayThrowArrayOob,
                 channelBridges = ctx.channelBridges,
-                attachedFragments = ctx.attachedFragments
+                attachedFragments = ctx.attachedFragments,
+                registeredProxies = ctx.registeredProxies
             )
         }
 
@@ -359,19 +420,20 @@ class RuntimeModels(
                 mayThrow = ctx.mayThrow,
                 mayThrowArrayOob = ctx.mayThrowArrayOob,
                 channelBridges = ctx.channelBridges,
-                attachedFragments = ctx.attachedFragments
+                attachedFragments = ctx.attachedFragments,
+                registeredProxies = ctx.registeredProxies
             )
         }
 
         // ==================== 1. String & CharSequence ====================
         if (dc == "Ljava/lang/String;" || dc == "Ljava/lang/CharSequence;") {
-            val res = modelString(callerMethodId, callerClassId, mn, isStaticInvoke, args, ctx, allocSiteId)
+            val res = modelString(callerMethodId, callerClassId, mn, isStaticInvoke, params, args, ctx, allocSiteId)
             if (res != null) return emitOne(res)
         }
 
         // ==================== 2. StringBuilder / StringBuffer ====================
         if (dc == "Ljava/lang/StringBuilder;" || dc == "Ljava/lang/StringBuffer;") {
-            val res = modelStringBuilder(dc, mn, params, args, ctx)
+            val res = modelStringBuilder(dc, mn, params, args, ctx, allocSiteId)
             if (res != null) return emitOne(res)
         }
 
@@ -407,6 +469,7 @@ class RuntimeModels(
                 val dexImpl = source.resolveConcreteMethod(recvCid, source.internSignature("toString", emptyList(), "Ljava/lang/String;"))
                 if (dexImpl >= 0) return ModelOutcome.NotModeled
             }
+            if (recv.isDefNonNull) ctx.mayThrow = false
             var t = DomainOps.combinedTaint(recv, ctx.heap)
             var tags = DomainOps.combinedSourceTags(recv, ctx.heap)
             if (isLocationObject(recv, ctx.heap)) {
@@ -417,6 +480,13 @@ class RuntimeModels(
             val out = if (s != null) SymVal.strConst(s, t).copy(sourceTags = tags)
             else SymVal(nullness = Nullness.NON_NULL, taint = t, sourceTags = tags)
             return emitOne(out.withExtraProvenance(recv.extraKeyTag, recv.extraOwnerClassId))
+        }
+        if (dc == "Ljava/lang/Object;" && mn == "hashCode" && !isStaticInvoke && args.isNotEmpty()) {
+            val recv = args[0]
+            if (recv.isDefNonNull) ctx.mayThrow = false
+            val s = DomainOps.exactStringOf(recv, ctx.heap)
+            if (s != null) return emitOne(SymVal.intConst(s.hashCode().toLong()))
+            return emitOne(SymVal.INT_UNKNOWN)
         }
         if (dc == "Ljava/lang/Object;" && mn == "equals" && args.size >= 2) {
             val a0 = args[0]
@@ -483,217 +553,7 @@ class RuntimeModels(
                 }
             }
         }
-        if (dc in BOXED_CLASSES) {
-            if (mn == "<init>" && args.size >= 2) {
-                val v = args[1]
-                val t = DomainOps.combinedTaint(v, ctx.heap)
-                ctx.updateObj(args[0].objId) { it.copy(fields = it.fields + ("\$val" to v), taint = it.taint or t) }
-                return emitOne(SymVal.UNKNOWN)
-            }
-            if (mn == "valueOf" && args.isNotEmpty()) {
-                val arg = args[0]
-                if (dc == "Ljava/lang/String;") return emitOne(arg)
-                val p0 = params.firstOrNull()
-                val innerVal = if (p0 == "Ljava/lang/String;") {
-                    val s = DomainOps.exactStringOf(arg, ctx.heap)
-                    val t = DomainOps.combinedTaint(arg, ctx.heap)
-                    val tags = DomainOps.combinedSourceTags(arg, ctx.heap)
-                    val parsed = when (dc) {
-                        "Ljava/lang/Boolean;" -> s?.let { if (it.equals("true", ignoreCase = true)) 1L else 0L }
-                        "Ljava/lang/Integer;", "Ljava/lang/Long;", "Ljava/lang/Short;", "Ljava/lang/Byte;" -> s?.toLongOrNull()
-                        else -> null
-                    }
-                    if (parsed != null) SymVal.intConst(parsed, t, tags)
-                    else SymVal(nullness = Nullness.NON_NULL, taint = t, sourceTags = tags)
-                } else {
-                    arg.copy(nullness = Nullness.NON_NULL)
-                }
-                val id = allocSiteId()
-                val t = DomainOps.combinedTaint(innerVal, ctx.heap)
-                val tags = DomainOps.combinedSourceTags(innerVal, ctx.heap)
-                ctx.heap = ctx.heap.put(
-                    id,
-                    HeapObj(
-                        concreteClassId = source.classIdOf(dc),
-                        fields = mapOf("\$val" to innerVal),
-                        taint = t,
-                        sourceTags = tags,
-                        flags = ObjFlags.FRESH_LOCAL_NEW
-                    )
-                )
-                ctx.mayThrow = p0 == "Ljava/lang/String;" && dc != "Ljava/lang/Boolean;"
-                return emitOne(SymVal.obj(id, t).copy(sourceTags = tags).withExtraProvenance(arg.extraKeyTag, arg.extraOwnerClassId))
-            }
-            if (mn == "equals" && args.size >= 2) {
-                ctx.mayThrow = false
-                val eq = evalExactEquals(args[0], args[1], ctx.heap, nullSafe = false)
-                return emitOne(if (eq != null) SymVal.intConst(if (eq) 1L else 0L) else SymVal.BOOL_UNKNOWN)
-            }
-            if (mn == "compareTo" && args.size >= 2) {
-                val i0 = args[0].intVal ?: args[0].objId.takeIf { it >= 0 }?.let { ctx.heap[it]?.fields?.get("\$val")?.intVal }
-                val i1 = args[1].intVal ?: args[1].objId.takeIf { it >= 0 }?.let { ctx.heap[it]?.fields?.get("\$val")?.intVal }
-                if (i0 != null && i1 != null) return emitOne(SymVal.intConst(i0.compareTo(i1).toLong()))
-                return emitOne(SymVal.INT_UNKNOWN)
-            }
-            if (mn in UNBOX_METHODS && args.isNotEmpty()) {
-                val a0 = args[0]
-                val fv = if (a0.objId >= 0) ctx.heap[a0.objId]?.fields?.get("\$val") else null
-                return emitOne(fv ?: a0)
-            }
-            if (mn == "toString" && args.isNotEmpty()) {
-                val v = args[0]
-                val fv = if (v.objId >= 0) ctx.heap[v.objId]?.fields?.get("\$val") else null
-                val eff = fv ?: v
-                val s = eff.intVal?.toString() ?: DomainOps.stringOf(eff, ctx.heap)
-                val out = if (s != null) SymVal.strConst(s, eff.taint).copy(sourceTags = eff.sourceTags)
-                else SymVal(nullness = Nullness.NON_NULL, taint = eff.taint, sourceTags = eff.sourceTags)
-                return emitOne(out.withExtraProvenance(eff.extraKeyTag, eff.extraOwnerClassId))
-            }
-            if (mn == "parseInt" || mn == "parseLong" || mn == "parseShort" || mn == "parseByte" ||
-                mn == "parseBoolean" || mn == "parseFloat" || mn == "parseDouble"
-            ) {
-                val a0 = args.getOrNull(0)
-                val s = DomainOps.exactStringOf(a0, ctx.heap)
-                val t = DomainOps.combinedTaint(a0, ctx.heap)
-                val tags = DomainOps.combinedSourceTags(a0, ctx.heap)
-                val parsed = when (mn) {
-                    "parseBoolean" -> s?.let { if (it.equals("true", ignoreCase = true)) 1L else 0L }
-                    "parseInt", "parseLong", "parseShort", "parseByte" -> s?.toLongOrNull()
-                    else -> null
-                }
-                val base = if (parsed != null) {
-                    SymVal.intConst(parsed, t, tags)
-                } else {
-                    SymVal(nullness = Nullness.NON_NULL, taint = t, sourceTags = tags)
-                }
-                return emitOne(base.withExtraProvenance(a0?.extraKeyTag, a0?.extraOwnerClassId ?: -1))
-            }
-            if (dc == "Ljava/lang/Character;" && isStaticInvoke && args.isNotEmpty()) {
-                val a0 = args[0]
-                val cp = a0.intVal?.toInt()
-                when (mn) {
-                    "isLetter", "isDigit", "isLetterOrDigit", "isAlphabetic",
-                    "isWhitespace", "isUpperCase", "isLowerCase",
-                    "isJavaIdentifierStart", "isJavaIdentifierPart" -> {
-                        if (cp != null) {
-                            val b = when (mn) {
-                                "isLetter" -> Character.isLetter(cp)
-                                "isDigit" -> Character.isDigit(cp)
-                                "isLetterOrDigit" -> Character.isLetterOrDigit(cp)
-                                "isAlphabetic" -> Character.isAlphabetic(cp)
-                                "isWhitespace" -> Character.isWhitespace(cp)
-                                "isUpperCase" -> Character.isUpperCase(cp)
-                                "isLowerCase" -> Character.isLowerCase(cp)
-                                "isJavaIdentifierStart" -> Character.isJavaIdentifierStart(cp)
-                                "isJavaIdentifierPart" -> Character.isJavaIdentifierPart(cp)
-                                else -> false
-                            }
-                            return emitOne(SymVal.intConst(if (b) 1L else 0L, a0.taint, a0.sourceTags))
-                        }
-                        return emitOne(SymVal.BOOL_UNKNOWN.withTaint(a0.taint, a0.sourceTags))
-                    }
-                    "toLowerCase", "toUpperCase" -> {
-                        if (cp != null) {
-                            val converted = if (mn == "toLowerCase") Character.toLowerCase(cp) else Character.toUpperCase(cp)
-                            return emitOne(SymVal.intConst(converted.toLong(), a0.taint, a0.sourceTags))
-                        }
-                        return emitOne(SymVal(nullness = Nullness.NON_NULL, intMin = 0L, intMax = 65535L, taint = a0.taint, sourceTags = a0.sourceTags))
-                    }
-                }
-            }
-        }
-
-        // ==================== 4. Arrays / reflect.Array / System.arraycopy / ByteBuffer / Base64 ====================
-        if (dc == "Ljava/lang/reflect/Array;" && mn == "newInstance") {
-            val outerId = allocSiteId()
-            val innerId = allocSiteId()
-            ctx.heap = ctx.heap
-                .put(innerId, HeapObj(source.classIdOf("[Ljava/lang/Object;")))
-                .put(
-                    outerId,
-                    HeapObj(
-                        concreteClassId = source.classIdOf("[[Ljava/lang/Object;"),
-                        arrayElems = PersistentIntMap.empty<SymVal>().put(0, SymVal.obj(innerId)),
-                        arrayUnknown = SymVal.obj(innerId)
-                    )
-                )
-            return emitOne(SymVal.obj(outerId))
-        }
-        if (dc == "Ljava/lang/System;") {
-            if (mn == "currentTimeMillis" || mn == "nanoTime") {
-                ctx.mayThrow = false
-                return emitOne(SymVal(nullness = Nullness.NON_NULL, taint = TaintBits.BYTE_PREDICTABLE_SEED))
-            }
-            if (mn == "getProperty" && args.isNotEmpty()) {
-                ctx.mayThrow = false
-                val key = DomainOps.stringOf(args[0], ctx.heap)
-                val defVal = args.getOrNull(1) ?: SymVal.NULL
-                val known = when (key) {
-                    "line.separator" -> "\n"
-                    "file.separator" -> "/"
-                    "path.separator" -> ":"
-                    "os.name" -> "Linux"
-                    "java.vm.name" -> "Dalvik"
-                    "java.specification.version" -> "0.9"
-                    else -> null
-                }
-                return emitOne(if (known != null) SymVal.strConst(known) else defVal)
-            }
-            if (mn == "arraycopy" && args.size >= 5) {
-            val src = args[0]
-            val srcPos = args[1].intVal?.toInt()
-            val dst = args[2]
-            val dstPos = args[3].intVal?.toInt()
-            val len = args[4].intVal?.toInt()
-            val srcObj = if (src.objId >= 0) ctx.heap[src.objId] else null
-            val srcTaint = DomainOps.combinedTaint(src, ctx.heap)
-            val srcTags = DomainOps.combinedSourceTags(src, ctx.heap)
-            if (dst.objId >= 0) {
-                val srcFresh = srcObj != null && (srcObj.flags and ObjFlags.FRESH_LOCAL_NEW) != 0
-                ctx.updateObj(dst.objId) { dstObj ->
-                    var nextElems = dstObj.arrayElems
-                    var nextUnknown = dstObj.arrayUnknown
-                    if (srcObj != null && srcPos != null && dstPos != null && len != null && srcPos >= 0 && dstPos >= 0 && len >= 0) {
-                        for (k in 0 until len) {
-                            val ev = srcObj.arrayElems[srcPos + k] ?: srcObj.arrayUnknown ?: continue
-                            nextElems = nextElems.put(dstPos + k, ev)
-                        }
-                    } else {
-                        nextUnknown = SymVal(taint = srcTaint, sourceTags = srcTags)
-                    }
-                    val nextFlags = if (srcFresh && srcPos != null && dstPos != null && len != null) {
-                        dstObj.flags
-                    } else {
-                        dstObj.flags and ObjFlags.FRESH_LOCAL_NEW.inv()
-                    }
-                    dstObj.copy(
-                        arrayElems = nextElems,
-                        arrayUnknown = nextUnknown,
-                        taint = (dstObj.taint and TaintBits.BYTE_ZERO_INIT.inv()) or srcTaint,
-                        sourceTags = dstObj.sourceTags + srcTags,
-                        stringContent = srcObj?.stringContent ?: dstObj.stringContent,
-                        flags = nextFlags
-                    )
-                }
-            }
-            ctx.mayThrowArrayOob = srcPos == null || dstPos == null || len == null
-            return emitOne(SymVal.UNKNOWN)
-            }
-        }
-        if (dc == "Ljava/lang/Runtime;") {
-            when (mn) {
-                "getRuntime" -> {
-                    ctx.mayThrow = false
-                    val id = allocSiteId()
-                    ctx.heap = ctx.heap.put(id, HeapObj(concreteClassId = source.classIdOf(dc)))
-                    return emitOne(SymVal.obj(id))
-                }
-                "availableProcessors" -> {
-                    ctx.mayThrow = false
-                    return emitOne(SymVal.intConst(2L))
-                }
-            }
-        }
+        modelBoxedMathArraySystem(dc, mn, isStaticInvoke, params, args, ctx, allocSiteId, ::emitOne)?.let { return it }
         if (dc == "Ljava/util/Date;" || dc == "Ljava/sql/Date;" || dc == "Ljava/sql/Timestamp;" || dc == "Ljava/sql/Time;") {
             when (mn) {
                 "<init>" -> {
@@ -754,15 +614,65 @@ class RuntimeModels(
             when (mn) {
                 "copyOf", "copyOfRange" -> {
                     val src = args.getOrNull(0)
+                    if (src?.isDefNull == true) {
+                        return ModelOutcome.Throws(source.internClassId("Ljava/lang/NullPointerException;"), ctx.heap, ctx.statics, ctx.crypto)
+                    }
                     val srcObj = if (src != null && src.objId >= 0) ctx.heap[src.objId] else null
                     val id = allocSiteId()
+                    val fromIdx = if (mn == "copyOfRange") args.getOrNull(1)?.intVal?.toInt() else 0
+                    val toOrLen = if (mn == "copyOfRange") args.getOrNull(2)?.intVal?.toInt() else args.getOrNull(1)?.intVal?.toInt()
+                    val newTypeCls = if (params.lastOrNull() == "Ljava/lang/Class;") args.lastOrNull()?.classId?.takeIf { it >= 0 } else null
                     if (srcObj != null) {
-                        ctx.heap = ctx.heap.put(id, srcObj.copy())
+                        val outCid = newTypeCls ?: srcObj.concreteClassId
+                        val arrDesc = if (outCid >= 0) source.classDescriptor(outCid) else ""
+                        val defElem = when (arrDesc) {
+                            "[Z", "[B", "[S", "[C", "[I", "[J", "[F", "[D" -> SymVal.intConst(0L)
+                            else -> SymVal.NULL
+                        }
+                        if (fromIdx != null && toOrLen != null) {
+                            val newLen = toOrLen - fromIdx
+                            if (newLen < 0) {
+                                val ex = if (mn == "copyOfRange") "Ljava/lang/IllegalArgumentException;" else "Ljava/lang/NegativeArraySizeException;"
+                                return ModelOutcome.Throws(source.internClassId(ex), ctx.heap, ctx.statics, ctx.crypto)
+                            }
+                            if (mn == "copyOfRange" && srcObj.arrayLength != null && (fromIdx < 0 || fromIdx > srcObj.arrayLength)) {
+                                return ModelOutcome.Throws(source.internClassId("Ljava/lang/ArrayIndexOutOfBoundsException;"), ctx.heap, ctx.statics, ctx.crypto)
+                            }
+                            var elems = PersistentIntMap.empty<SymVal>()
+                            val srcLen = srcObj.arrayLength
+                            val copyCount = minOf(newLen, 512)
+                            for (k in 0 until copyCount) {
+                                val si = fromIdx + k
+                                val ev = when {
+                                    srcLen != null && si >= srcLen -> defElem
+                                    else -> srcObj.arrayElems[si] ?: srcObj.arrayUnknown ?: if ((srcObj.flags and ObjFlags.FRESH_LOCAL_NEW) != 0) defElem else null
+                                }
+                                if (ev != null) elems = elems.put(k, ev)
+                            }
+                            ctx.mayThrow = false
+                            ctx.heap = ctx.heap.put(
+                                id,
+                                HeapObj(
+                                    concreteClassId = outCid,
+                                    arrayElems = elems,
+                                    arrayUnknown = if (newLen > 512) srcObj.arrayUnknown else null,
+                                    arrayLength = newLen,
+                                    taint = srcObj.taint,
+                                    sourceTags = srcObj.sourceTags,
+                                    stringContent = if (fromIdx == 0 && srcLen != null && newLen == srcLen) srcObj.stringContent else null,
+                                    flags = ObjFlags.FRESH_LOCAL_NEW
+                                )
+                            )
+                            return emitOne(SymVal.obj(id, srcObj.taint).copy(sourceTags = srcObj.sourceTags))
+                        }
+                        ctx.heap = ctx.heap.put(id, srcObj.copy(concreteClassId = outCid, flags = ObjFlags.FRESH_LOCAL_NEW))
                         return emitOne(SymVal.obj(id, srcObj.taint).copy(sourceTags = srcObj.sourceTags))
                     }
                     val t = DomainOps.combinedTaint(src, ctx.heap)
                     val tags = DomainOps.combinedSourceTags(src, ctx.heap)
-                    ctx.heap = ctx.heap.put(id, HeapObj(source.classIdOf("[B"), taint = t, sourceTags = tags))
+                    val outCid = newTypeCls ?: source.classIdOf(params.firstOrNull() ?: "[B")
+                    val newLen = if (fromIdx != null && toOrLen != null && toOrLen >= fromIdx) toOrLen - fromIdx else null
+                    ctx.heap = ctx.heap.put(id, HeapObj(outCid, arrayLength = newLen, taint = t, sourceTags = tags, flags = ObjFlags.FRESH_LOCAL_NEW))
                     return emitOne(SymVal.obj(id, t).copy(sourceTags = tags))
                 }
                 "fill" -> {
@@ -771,11 +681,55 @@ class RuntimeModels(
                     val t = DomainOps.combinedTaint(fillVal, ctx.heap)
                     val origin = if (fillVal?.intVal != null) TaintBits.BYTE_CONSTANT else TaintBits.byteOriginOf(t)
                     if (arr != null && arr.objId >= 0) {
-                        ctx.updateObj(arr.objId) {
-                            it.copy(
-                                arrayUnknown = fillVal ?: it.arrayUnknown,
-                                taint = (it.taint and TaintBits.BYTE_ZERO_INIT.inv()) or t or origin
-                            )
+                        val isRange = args.size >= 4
+                        val fromIdx = if (isRange) args[1].intVal?.toInt() else 0
+                        val toIdx = if (isRange) args[2].intVal?.toInt() else null
+                        ctx.updateObj(arr.objId) { obj ->
+                            val len = obj.arrayLength
+                            val effTo = toIdx ?: len
+                            if (fillVal != null && fromIdx != null && effTo != null && fromIdx >= 0 && effTo >= fromIdx && (effTo - fromIdx) <= 512) {
+                                var nextElems = obj.arrayElems
+                                for (k in fromIdx until effTo) {
+                                    nextElems = nextElems.put(k, fillVal)
+                                }
+                                ctx.mayThrow = false
+                                obj.copy(
+                                    arrayElems = nextElems,
+                                    arrayUnknown = if (!isRange) fillVal else obj.arrayUnknown,
+                                    stringContent = null,
+                                    taint = (obj.taint and TaintBits.BYTE_ZERO_INIT.inv()) or t or origin
+                                )
+                            } else {
+                                obj.copy(
+                                    arrayElems = if (!isRange) PersistentIntMap.empty() else obj.arrayElems,
+                                    arrayUnknown = fillVal ?: obj.arrayUnknown,
+                                    stringContent = null,
+                                    taint = (obj.taint and TaintBits.BYTE_ZERO_INIT.inv()) or t or origin
+                                )
+                            }
+                        }
+                    }
+                    return emitOne(SymVal.UNKNOWN)
+                }
+                "sort" -> {
+                    val arr = args.getOrNull(0)
+                    val arrObj = if (arr != null && arr.objId >= 0) ctx.heap[arr.objId] else null
+                    val arrLen = arrObj?.arrayLength
+                    if (arrObj != null && arrLen != null && arrLen in 2..256 && arrObj.arrayUnknown == null && args.size == 1) {
+                        val elems = ArrayList<SymVal>(arrLen)
+                        var allInline = true
+                        for (k in 0 until arrLen) {
+                            val ev = arrObj.arrayElems[k] ?: if ((arrObj.flags and ObjFlags.FRESH_LOCAL_NEW) != 0) SymVal.intConst(0L) else { allInline = false; break }
+                            elems.add(ev)
+                        }
+                        if (allInline) {
+                            val sorted = tryInlineSort(elems, ctx.heap)
+                            if (sorted != null) {
+                                var nextElems = PersistentIntMap.empty<SymVal>()
+                                for (k in sorted.indices) nextElems = nextElems.put(k, sorted[k])
+                                ctx.heap = ctx.heap.put(arr!!.objId, arrObj.copy(arrayElems = nextElems))
+                                ctx.mayThrow = false
+                            }
                         }
                     }
                     return emitOne(SymVal.UNKNOWN)
@@ -785,20 +739,25 @@ class RuntimeModels(
                     val arrObj = if (arr != null && arr.objId >= 0) ctx.heap[arr.objId] else null
                     val entries = ArrayList<SymVal>()
                     if (arrObj != null) {
-                        val n = arrObj.arrayLength ?: arrObj.arrayElems.size
-                        for (k in 0 until n) {
-                            arrObj.arrayElems[k]?.let { entries.add(it) }
+                        val n = arrObj.arrayLength
+                        if (n != null && n >= 0) {
+                            for (k in 0 until minOf(n, 512)) {
+                                entries.add(arrObj.arrayElems[k] ?: arrObj.arrayUnknown ?: SymVal.NULL)
+                            }
+                        } else {
+                            arrObj.arrayElems.forEach { _, v -> entries.add(v) }
                         }
                     }
                     val id = allocSiteId()
                     val t = DomainOps.combinedTaint(arr, ctx.heap)
                     val tags = DomainOps.combinedSourceTags(arr, ctx.heap)
+                    ctx.mayThrow = arr?.isDefNonNull == true
                     ctx.heap = ctx.heap.put(
                         id,
                         HeapObj(
                             concreteClassId = source.classIdOf("Ljava/util/List;"),
                             listEntries = entries,
-                            listUnknown = arrObj?.arrayUnknown,
+                            listUnknown = if (arrObj == null || arrObj.arrayLength == null) arrObj?.arrayUnknown else null,
                             taint = t,
                             sourceTags = tags
                         )
@@ -806,12 +765,60 @@ class RuntimeModels(
                     return emitOne(SymVal.obj(id, t).copy(sourceTags = tags))
                 }
                 "toString" -> {
+                    ctx.mayThrow = false
                     val src = args.getOrNull(0)
+                    val t = DomainOps.combinedTaint(src, ctx.heap)
+                    val tags = DomainOps.combinedSourceTags(src, ctx.heap)
+                    if (src?.isDefNull == true) {
+                        return emitOne(SymVal.strConst("null", t).copy(sourceTags = tags))
+                    }
+                    val arrObj = if (src != null && src.objId >= 0) ctx.heap[src.objId] else null
+                    val arrLen = arrObj?.arrayLength
+                    if (arrObj != null && arrLen != null && arrLen in 0..256) {
+                        val arrDesc = params.firstOrNull()
+                            ?: if (arrObj.concreteClassId >= 0) source.classDescriptor(arrObj.concreteClassId) else ""
+                        val sb = StringBuilder(arrLen * 4 + 2)
+                        sb.append('[')
+                        var allKnown = true
+                        for (k in 0 until arrLen) {
+                            if (k > 0) sb.append(", ")
+                            val ev = arrObj.arrayElems[k] ?: arrObj.arrayUnknown ?: if ((arrObj.flags and ObjFlags.FRESH_LOCAL_NEW) != 0) {
+                                when (arrDesc) {
+                                    "[Z", "[B", "[S", "[C", "[I", "[J", "[F", "[D" -> SymVal.intConst(0L)
+                                    else -> SymVal.NULL
+                                }
+                            } else null
+                            if (ev == null) {
+                                allKnown = false
+                                break
+                            }
+                            val elemStr: String? = when (arrDesc) {
+                                "[Z" -> ev.intVal?.let { if (it != 0L) "true" else "false" }
+                                "[B" -> ev.intVal?.toInt()?.toByte()?.toString()
+                                "[S" -> ev.intVal?.toInt()?.toShort()?.toString()
+                                "[C" -> ev.intVal?.toInt()?.toChar()?.toString()
+                                "[I" -> ev.intVal?.toInt()?.toString()
+                                "[J" -> ev.intVal?.toString()
+                                "[F" -> ev.intVal?.let { java.lang.Float.intBitsToFloat(it.toInt()).toString() }
+                                "[D" -> ev.intVal?.let { java.lang.Double.longBitsToDouble(it).toString() }
+                                else -> if (ev.isDefNull) "null" else DomainOps.stringOf(ev, ctx.heap)
+                            }
+                            if (elemStr == null) {
+                                allKnown = false
+                                break
+                            }
+                            sb.append(elemStr)
+                        }
+                        if (allKnown) {
+                            sb.append(']')
+                            return emitOne(SymVal.strConst(sb.toString(), t).copy(sourceTags = tags))
+                        }
+                    }
                     return emitOne(
                         SymVal(
                             nullness = Nullness.NON_NULL,
-                            taint = DomainOps.combinedTaint(src, ctx.heap),
-                            sourceTags = DomainOps.combinedSourceTags(src, ctx.heap)
+                            taint = t,
+                            sourceTags = tags
                         )
                     )
                 }
@@ -835,14 +842,15 @@ class RuntimeModels(
 
         // ==================== 5. Collections, Maps & Iterators ====================
         if (dc in LIST_CLASSES) {
-            val res = modelList(dc, mn, params, args, ctx, allocSiteId)
-            if (res != null) return emitMany(res)
+            val res = modelList(dc, mn, params, args, ctx, allocSiteId, ::emitMany)
+            if (res != null) return res
         }
         if (dc == "Ljava/util/Iterator;" || dc == "Ljava/util/ListIterator;" || dc == "Ljava/util/Enumeration;") {
             val recv = args.firstOrNull()
             val obj = if (recv != null && recv.objId >= 0) ctx.heap[recv.objId] else null
             return when (mn) {
                 "hasNext", "hasMoreElements" -> {
+                    if (recv?.isDefNonNull == true) ctx.mayThrow = false
                     if (obj == null) return emitOne(SymVal.INT_UNKNOWN)
                     val idx = obj.fields["\$iterIdx"]?.intVal?.toInt() ?: 0
                     when {
@@ -855,6 +863,7 @@ class RuntimeModels(
                     if (obj != null) {
                         val idx = obj.fields["\$iterIdx"]?.intVal?.toInt() ?: 0
                         if (idx < obj.listEntries.size) {
+                            ctx.mayThrow = false
                             val elem = obj.listEntries[idx]
                             ctx.updateObj(recv!!.objId) {
                                 it.copy(fields = it.fields + ("\$iterIdx" to SymVal.intConst((idx + 1).toLong())))
@@ -867,6 +876,7 @@ class RuntimeModels(
                     emitOne(SymVal.UNKNOWN)
                 }
                 "hasPrevious" -> {
+                    if (recv?.isDefNonNull == true) ctx.mayThrow = false
                     if (obj == null) return emitOne(SymVal.INT_UNKNOWN)
                     val idx = obj.fields["\$iterIdx"]?.intVal?.toInt() ?: 0
                     emitOne(SymVal.intConst(if (idx > 0) 1L else 0L))
@@ -875,6 +885,7 @@ class RuntimeModels(
                     if (obj != null) {
                         val idx = (obj.fields["\$iterIdx"]?.intVal?.toInt() ?: 0) - 1
                         if (idx in obj.listEntries.indices) {
+                            ctx.mayThrow = false
                             val elem = obj.listEntries[idx]
                             ctx.updateObj(recv!!.objId) {
                                 it.copy(fields = it.fields + ("\$iterIdx" to SymVal.intConst(idx.toLong())))
@@ -960,7 +971,7 @@ class RuntimeModels(
                         val idx = obj.fields["\$iterIdx"]?.intVal?.toInt() ?: 0
                         emitOne(SymVal.intConst((obj.listEntries.size - idx).coerceAtLeast(0).toLong()))
                     } else {
-                        emitOne(SymVal.INT_UNKNOWN)
+                        emitOne(SymVal.NON_NEG_INT)
                     }
                 }
                 else -> emitOne(SymVal.UNKNOWN)
@@ -1001,12 +1012,110 @@ class RuntimeModels(
             else SymVal(nullness = Nullness.NON_NULL, taint = decTaint, sourceTags = tags)
             return emitOne(out)
         }
+        if (dc == "Ljava/nio/charset/Charset;" && mn == "forName" && args.isNotEmpty()) {
+            val csName = DomainOps.exactStringOf(args[0], ctx.heap)
+            if (csName != null && runCatching { java.nio.charset.Charset.isSupported(csName) }.getOrDefault(false)) {
+                ctx.mayThrow = false
+                val id = allocSiteId()
+                ctx.heap = ctx.heap.put(id, HeapObj(source.classIdOf(dc), stringContent = csName))
+                return emitOne(SymVal.obj(id))
+            }
+            return emitOne(SymVal.NON_NULL_UNKNOWN)
+        }
+        if (dc == "Ljava/util/Properties;") {
+            val recv = args.firstOrNull()
+            when (mn) {
+                "load" -> {
+                    val srcArg = args.getOrNull(1)
+                    val srcObj = srcArg?.let { if (it.objId >= 0) ctx.heap[it.objId] else null }
+                    val rawText = srcObj?.stringContent ?: srcArg?.strVal
+                    if (rawText != null && recv != null && recv.objId >= 0) {
+                        val parsed = java.util.Properties()
+                        val loadedOk = try {
+                            parsed.load(java.io.StringReader(rawText))
+                            true
+                        } catch (e: Exception) {
+                            android.util.Log.d("RuntimeModels", "Failed to parse Properties resource", e)
+                            false
+                        }
+                        if (loadedOk) {
+                            val srcTaint = DomainOps.combinedTaint(srcArg, ctx.heap)
+                            val srcTags = DomainOps.combinedSourceTags(srcArg, ctx.heap)
+                            ctx.updateObj(recv.objId) { obj ->
+                                val nextEntries = LinkedHashMap(obj.mapEntries)
+                                for (k in parsed.stringPropertyNames()) {
+                                    val v = parsed.getProperty(k)
+                                    nextEntries[k] = SymVal.strConst(v, srcTaint).copy(sourceTags = srcTags)
+                                }
+                                obj.copy(
+                                    mapEntries = nextEntries,
+                                    taint = obj.taint or srcTaint,
+                                    sourceTags = obj.sourceTags + srcTags
+                                )
+                            }
+                            ctx.mayThrow = false
+                        }
+                    } else if (recv != null && recv.objId >= 0) {
+                        val srcTaint = DomainOps.combinedTaint(srcArg, ctx.heap)
+                        val srcTags = DomainOps.combinedSourceTags(srcArg, ctx.heap)
+                        ctx.updateObj(recv.objId) { obj ->
+                            obj.copy(
+                                mapUnknown = SymVal(nullness = Nullness.MAYBE_NULL, taint = srcTaint, sourceTags = srcTags),
+                                taint = obj.taint or srcTaint,
+                                sourceTags = obj.sourceTags + srcTags
+                            )
+                        }
+                    }
+                    return emitOne(SymVal.UNKNOWN)
+                }
+                "getProperty" -> {
+                    ctx.mayThrow = false
+                    val obj = recv?.let { if (it.objId >= 0) ctx.heap[it.objId] else null }
+                    val key = DomainOps.stringOf(args.getOrNull(1), ctx.heap)
+                    val defVal = args.getOrNull(2) ?: SymVal.NULL
+                    if (obj != null && key != null) {
+                        obj.mapEntries[key]?.let { return emitOne(it) }
+                        if (obj.mapUnknown == null) return emitOne(defVal)
+                        return emitMany(listOf(obj.mapUnknown, defVal).distinct())
+                    }
+                    val allVals = LinkedHashSet<SymVal>()
+                    if (obj != null) {
+                        allVals.addAll(obj.mapEntries.values)
+                        obj.mapUnknown?.let { allVals.add(it) }
+                    }
+                    if (allVals.isEmpty()) allVals.add(defVal)
+                    return emitMany(allVals.toList())
+                }
+                "setProperty" -> {
+                    ctx.mayThrow = false
+                    val key = DomainOps.stringOf(args.getOrNull(1), ctx.heap)
+                    val v = args.getOrNull(2) ?: SymVal.UNKNOWN
+                    val t = DomainOps.combinedTaint(v, ctx.heap)
+                    val tags = DomainOps.combinedSourceTags(v, ctx.heap)
+                    var prev = SymVal.NULL
+                    if (recv != null && recv.objId >= 0) {
+                        ctx.updateObj(recv.objId) { obj ->
+                            if (key != null) {
+                                prev = obj.mapEntries[key] ?: obj.mapUnknown ?: SymVal.NULL
+                                obj.copy(mapEntries = obj.mapEntries + (key to v), taint = obj.taint or t, sourceTags = obj.sourceTags + tags)
+                            } else {
+                                prev = obj.mapUnknown ?: SymVal.UNKNOWN
+                                obj.copy(mapUnknown = v, taint = obj.taint or t, sourceTags = obj.sourceTags + tags)
+                            }
+                        }
+                    }
+                    return emitOne(prev)
+                }
+            }
+        }
         if (dc in MAP_CLASSES) {
             val res = modelMap(mn, params, args, ctx, allocSiteId)
             if (res != null) return emitMany(res)
         }
         if (dc == "Ljava/util/Map\$Entry;") {
-            val obj = args.firstOrNull()?.let { if (it.objId >= 0) ctx.heap[it.objId] else null }
+            val recv = args.firstOrNull()
+            if (recv?.isDefNonNull == true) ctx.mayThrow = false
+            val obj = recv?.let { if (it.objId >= 0) ctx.heap[it.objId] else null }
             return when (mn) {
                 "getKey" -> emitOne(obj?.fields?.get("\$key") ?: SymVal(taint = obj?.taint ?: 0L, sourceTags = obj?.sourceTags.orEmpty()))
                 "getValue" -> emitOne(obj?.fields?.get("\$val") ?: SymVal(taint = obj?.taint ?: 0L, sourceTags = obj?.sourceTags.orEmpty()))
@@ -1016,16 +1125,19 @@ class RuntimeModels(
         if (dc == "Ljava/util/Collections;") {
             when (mn) {
                 "emptyList", "emptySet" -> {
+                    ctx.mayThrow = false
                     val id = allocSiteId()
                     ctx.heap = ctx.heap.put(id, HeapObj(source.classIdOf(if (mn == "emptySet") "Ljava/util/Set;" else "Ljava/util/List;")))
                     return emitOne(SymVal.obj(id))
                 }
                 "emptyMap" -> {
+                    ctx.mayThrow = false
                     val id = allocSiteId()
                     ctx.heap = ctx.heap.put(id, HeapObj(source.classIdOf("Ljava/util/Map;")))
                     return emitOne(SymVal.obj(id))
                 }
                 "emptyIterator", "emptyListIterator" -> {
+                    ctx.mayThrow = false
                     val id = allocSiteId()
                     ctx.heap = ctx.heap.put(
                         id,
@@ -1037,6 +1149,7 @@ class RuntimeModels(
                     return emitOne(SymVal.obj(id))
                 }
                 "singletonList", "singleton" -> {
+                    ctx.mayThrow = false
                     val elem = args.getOrNull(0) ?: SymVal.UNKNOWN
                     val id = allocSiteId()
                     ctx.heap = ctx.heap.put(
@@ -1051,6 +1164,7 @@ class RuntimeModels(
                     return emitOne(SymVal.obj(id))
                 }
                 "singletonMap" -> {
+                    ctx.mayThrow = false
                     val k = mapKeyOf(args.getOrNull(0), ctx.heap)
                     val v = args.getOrNull(1) ?: SymVal.UNKNOWN
                     val id = allocSiteId()
@@ -1068,40 +1182,85 @@ class RuntimeModels(
                 }
                 "unmodifiableList", "unmodifiableSet", "unmodifiableCollection", "unmodifiableMap",
                 "synchronizedList", "synchronizedSet", "synchronizedCollection", "synchronizedMap" -> {
-                    return emitOne(args.getOrNull(0) ?: SymVal.UNKNOWN)
+                    val arg0 = args.getOrNull(0)
+                    if (arg0?.isDefNonNull == true) ctx.mayThrow = false
+                    return emitOne(arg0 ?: SymVal.UNKNOWN)
+                }
+                "addAll" -> {
+                    val coll = args.getOrNull(0)
+                    val arr = args.getOrNull(1)
+                    val collObj = if (coll != null && coll.objId >= 0) ctx.heap[coll.objId] else null
+                    val arrObj = if (arr != null && arr.objId >= 0) ctx.heap[arr.objId] else null
+                    if (coll != null && coll.objId >= 0 && collObj != null && arrObj != null) {
+                        val isSet = collObj.concreteClassId >= 0 && source.classDescriptor(collObj.concreteClassId) in SET_CLASSES
+                        val addedList = ArrayList(collObj.listEntries)
+                        var changed = false
+                        val n = arrObj.arrayLength
+                        if (n != null && n >= 0) {
+                            for (k in 0 until minOf(n, 512)) {
+                                val ev = arrObj.arrayElems[k] ?: arrObj.arrayUnknown ?: SymVal.NULL
+                                if (!isSet || addedList.none { symValEqualsExact(it, ev, ctx.heap) == true }) {
+                                    addedList.add(ev)
+                                    changed = true
+                                }
+                            }
+                        } else {
+                            arrObj.arrayElems.forEach { _, ev ->
+                                if (!isSet || addedList.none { symValEqualsExact(it, ev, ctx.heap) == true }) {
+                                    addedList.add(ev)
+                                    changed = true
+                                }
+                            }
+                        }
+                        ctx.heap = ctx.heap.put(
+                            coll.objId,
+                            collObj.copy(
+                                listEntries = addedList,
+                                listUnknown = if (n == null) (arrObj.arrayUnknown ?: collObj.listUnknown) else collObj.listUnknown,
+                                taint = collObj.taint or arrObj.taint,
+                                sourceTags = collObj.sourceTags + arrObj.sourceTags
+                            )
+                        )
+                        ctx.mayThrow = false
+                        return emitOne(SymVal.intConst(if (changed) 1L else 0L))
+                    }
+                    return emitOne(SymVal.BOOL_UNKNOWN)
+                }
+                "reverse" -> {
+                    val listArg = args.getOrNull(0)
+                    val listObj = if (listArg != null && listArg.objId >= 0) ctx.heap[listArg.objId] else null
+                    if (listArg != null && listArg.objId >= 0 && listObj != null && listObj.listUnknown == null) {
+                        ctx.heap = ctx.heap.put(listArg.objId, listObj.copy(listEntries = listObj.listEntries.reversed()))
+                        ctx.mayThrow = false
+                    }
+                    return emitOne(SymVal.UNKNOWN)
+                }
+                "sort" -> {
+                    val listArg = args.getOrNull(0)
+                    val cmpArg = args.getOrNull(1)
+                    if (listArg != null && listArg.objId >= 0) {
+                        startListSort(listArg.objId, cmpArg, ctx)?.let { return it }
+                    }
+                    return emitOne(SymVal.UNKNOWN)
+                }
+                "binarySearch" -> {
+                    val listArg = args.getOrNull(0)
+                    val keyArg = args.getOrNull(1)
+                    val cmpArg = args.getOrNull(2)
+                    if (listArg != null && listArg.objId >= 0 && keyArg != null) {
+                        startListBinarySearch(listArg.objId, keyArg, cmpArg, ctx, ::emitOne)?.let { return it }
+                    }
+                    return emitOne(SymVal.INT_UNKNOWN)
                 }
             }
-        }
-        if (dc == "Ljava/util/Arrays;" && mn == "asList" && args.isNotEmpty()) {
-            val arrVal = args[0]
-            val arrObj = if (arrVal.objId >= 0) ctx.heap[arrVal.objId] else null
-            val id = allocSiteId()
-            val entries = ArrayList<SymVal>()
-            if (arrObj != null && arrObj.arrayLength != null && arrObj.arrayLength >= 0) {
-                for (i in 0 until arrObj.arrayLength) {
-                    entries.add(arrObj.arrayElems[i] ?: arrObj.arrayUnknown ?: SymVal.NULL)
-                }
-            } else if (arrObj != null) {
-                arrObj.arrayElems.forEach { _, v -> entries.add(v) }
-            }
-            ctx.heap = ctx.heap.put(
-                id,
-                HeapObj(
-                    concreteClassId = source.classIdOf("Ljava/util/List;"),
-                    listEntries = entries,
-                    listUnknown = if (arrObj == null || arrObj.arrayLength == null) arrObj?.arrayUnknown ?: SymVal.UNKNOWN else null,
-                    taint = DomainOps.combinedTaint(arrVal, ctx.heap),
-                    sourceTags = DomainOps.combinedSourceTags(arrVal, ctx.heap)
-                )
-            )
-            return emitOne(SymVal.obj(id))
         }
 
-        // ==================== 6. Reflection (Class / Method / Field / Constructor) ====================
+        // ==================== 6. Reflection (Class / Method / Field / Constructor / Modifier / Unsafe) ====================
         if (dc == "Ljava/lang/Class;" || dc == "Ljava/lang/ClassLoader;" ||
             dc == "Ldalvik/system/DexClassLoader;" || dc == "Ldalvik/system/PathClassLoader;" ||
             dc == "Ljava/lang/reflect/Method;" || dc == "Ljava/lang/reflect/Field;" ||
-            dc == "Ljava/lang/reflect/Constructor;"
+            dc == "Ljava/lang/reflect/Constructor;" || dc == "Ljava/lang/reflect/Proxy;" ||
+            dc == "Ljava/lang/reflect/AccessibleObject;" || dc == "Ljava/lang/reflect/Modifier;"
         ) {
             val res = modelReflection(
                 callerMethodId, callerClassId, rootMethodId, rootClassId, instrIdx,
@@ -1109,582 +1268,15 @@ class RuntimeModels(
             )
             if (res != null) return res
         }
+        if (dc == "Lsun/misc/Unsafe;" || dc == "Ljdk/internal/misc/Unsafe;") {
+            modelUnsafe(mn, args, ctx, allocSiteId, ::emitOne)?.let { return it }
+        }
 
         // ==================== 7. Reference / Atomic / ThreadLocal / Thread / Executor / AsyncTask / Handler / Messenger ====================
-        if (dc == "Ljava/lang/ref/Reference;" ||
-            dc == "Ljava/lang/ref/WeakReference;" ||
-            dc == "Ljava/lang/ref/SoftReference;" ||
-            dc == "Ljava/lang/ref/PhantomReference;"
-        ) {
-            val recv = args.firstOrNull()
-            ctx.mayThrow = recv?.isDefNonNull != true
-            when (mn) {
-                "<init>" -> {
-                    val referent = args.getOrNull(1) ?: SymVal.NULL
-                    ctx.updateObj(recv?.objId ?: -1) { it.copy(fields = it.fields + ("\$referent" to referent)) }
-                    return emitOne(SymVal.UNKNOWN)
-                }
-                "get" -> {
-                    val ref = recv?.objId?.takeIf { it >= 0 }?.let { ctx.heap[it]?.fields?.get("\$referent") }
-                    return emitOne(ref ?: SymVal.NULL)
-                }
-                "clear" -> {
-                    ctx.updateObj(recv?.objId ?: -1) { it.copy(fields = it.fields + ("\$referent" to SymVal.NULL)) }
-                    return emitOne(SymVal.UNKNOWN)
-                }
-            }
-        }
-        if (dc == "Ljava/util/concurrent/atomic/AtomicReference;" ||
-            dc == "Ljava/util/concurrent/atomic/AtomicInteger;" ||
-            dc == "Ljava/util/concurrent/atomic/AtomicLong;" ||
-            dc == "Ljava/util/concurrent/atomic/AtomicBoolean;"
-        ) {
-            val isRef = dc.endsWith("AtomicReference;")
-            val defVal = if (isRef) SymVal.NULL else SymVal.intConst(0L)
-            val recv = args.firstOrNull()
-            ctx.mayThrow = recv?.isDefNonNull != true
-            val curVal = recv?.objId?.takeIf { it >= 0 }?.let { ctx.heap[it]?.fields?.get("\$atomicVal") } ?: defVal
-            when (mn) {
-                "<init>" -> {
-                    val initV = args.getOrNull(1) ?: defVal
-                    ctx.updateObj(recv?.objId ?: -1) { it.copy(fields = it.fields + ("\$atomicVal" to initV)) }
-                    return emitOne(SymVal.UNKNOWN)
-                }
-                "get" -> return emitOne(curVal)
-                "set", "lazySet" -> {
-                    val nv = args.getOrNull(1) ?: defVal
-                    ctx.updateObj(recv?.objId ?: -1) { it.copy(fields = it.fields + ("\$atomicVal" to nv)) }
-                    return emitOne(SymVal.UNKNOWN)
-                }
-                "getAndSet" -> {
-                    val nv = args.getOrNull(1) ?: defVal
-                    ctx.updateObj(recv?.objId ?: -1) { it.copy(fields = it.fields + ("\$atomicVal" to nv)) }
-                    return emitOne(curVal)
-                }
-                "compareAndSet", "weakCompareAndSet" -> {
-                    val exp = args.getOrNull(1) ?: SymVal.UNKNOWN
-                    val upd = args.getOrNull(2) ?: defVal
-                    val eq = exactAtomicEquals(curVal, exp, isRef)
-                    return when (eq) {
-                        true -> {
-                            ctx.updateObj(recv?.objId ?: -1) { it.copy(fields = it.fields + ("\$atomicVal" to upd)) }
-                            emitOne(SymVal.intConst(1L))
-                        }
-                        false -> emitOne(SymVal.intConst(0L))
-                        null -> {
-                            ctx.updateObj(recv?.objId ?: -1) { it.copy(fields = it.fields + ("\$atomicVal" to upd)) }
-                            emitOne(SymVal.intConst(1L))
-                        }
-                    }
-                }
-                "incrementAndGet", "decrementAndGet", "addAndGet", "getAndIncrement", "getAndDecrement", "getAndAdd" -> {
-                    val delta = when (mn) {
-                        "incrementAndGet", "getAndIncrement" -> 1L
-                        "decrementAndGet", "getAndDecrement" -> -1L
-                        else -> args.getOrNull(1)?.intVal
-                    }
-                    val nv = if (curVal.intVal != null && delta != null) SymVal.intConst(curVal.intVal + delta) else SymVal.INT_UNKNOWN
-                    ctx.updateObj(recv?.objId ?: -1) { it.copy(fields = it.fields + ("\$atomicVal" to nv)) }
-                    return emitOne(if (mn.startsWith("get")) curVal else nv)
-                }
-            }
-        }
-        if (dc == "Ljava/util/concurrent/atomic/AtomicReferenceFieldUpdater;" ||
-            dc == "Ljava/util/concurrent/atomic/AtomicIntegerFieldUpdater;" ||
-            dc == "Ljava/util/concurrent/atomic/AtomicLongFieldUpdater;"
-        ) {
-            val isRef = dc.endsWith("AtomicReferenceFieldUpdater;")
-            val defVal = if (isRef) SymVal.NULL else SymVal.intConst(0L)
-            if (mn == "newUpdater" && isStaticInvoke) {
-                val fieldName = args.lastOrNull()?.let { DomainOps.exactStringOf(it, ctx.heap) }
-                if (fieldName != null) ctx.mayThrow = false
-                val id = allocSiteId()
-                ctx.heap = ctx.heap.put(
-                    id,
-                    HeapObj(concreteClassId = source.classIdOf(dc), stringContent = fieldName)
-                )
-                return emitOne(SymVal.obj(id))
-            }
-            val updater = args.firstOrNull()
-            val fieldName = updater?.objId?.takeIf { it >= 0 }?.let { ctx.heap[it]?.stringContent }
-            val target = args.getOrNull(1)
-            val targetOid = target?.objId ?: -1
-            if (fieldName != null && targetOid >= 0) {
-                if (updater.isDefNonNull && target?.isDefNonNull == true) ctx.mayThrow = false
-                val curVal = ctx.heap[targetOid]?.fields?.get(fieldName) ?: defVal
-                when (mn) {
-                    "get" -> return emitOne(curVal)
-                    "set", "lazySet" -> {
-                        val nv = args.getOrNull(2) ?: defVal
-                        ctx.updateObj(targetOid) { it.copy(fields = it.fields + (fieldName to nv)) }
-                        return emitOne(SymVal.UNKNOWN)
-                    }
-                    "getAndSet" -> {
-                        val nv = args.getOrNull(2) ?: defVal
-                        ctx.updateObj(targetOid) { it.copy(fields = it.fields + (fieldName to nv)) }
-                        return emitOne(curVal)
-                    }
-                    "compareAndSet", "weakCompareAndSet" -> {
-                        val exp = args.getOrNull(2) ?: SymVal.UNKNOWN
-                        val upd = args.getOrNull(3) ?: defVal
-                        val eq = exactAtomicEquals(curVal, exp, isRef)
-                        return when (eq) {
-                            true -> {
-                                ctx.updateObj(targetOid) { it.copy(fields = it.fields + (fieldName to upd)) }
-                                emitOne(SymVal.intConst(1L))
-                            }
-                            false -> emitOne(SymVal.intConst(0L))
-                            null -> {
-                                ctx.updateObj(targetOid) { it.copy(fields = it.fields + (fieldName to upd)) }
-                                emitOne(SymVal.intConst(1L))
-                            }
-                        }
-                    }
-                    "incrementAndGet", "decrementAndGet", "addAndGet", "getAndIncrement", "getAndDecrement", "getAndAdd" -> {
-                        val delta = when (mn) {
-                            "incrementAndGet", "getAndIncrement" -> 1L
-                            "decrementAndGet", "getAndDecrement" -> -1L
-                            else -> args.getOrNull(2)?.intVal
-                        }
-                        val nv = if (curVal.intVal != null && delta != null) SymVal.intConst(curVal.intVal + delta) else SymVal.INT_UNKNOWN
-                        ctx.updateObj(targetOid) { it.copy(fields = it.fields + (fieldName to nv)) }
-                        return emitOne(if (mn.startsWith("get")) curVal else nv)
-                    }
-                }
-            }
-        }
-        if (dc == "Ljava/util/concurrent/atomic/AtomicReferenceArray;" ||
-            dc == "Ljava/util/concurrent/atomic/AtomicIntegerArray;" ||
-            dc == "Ljava/util/concurrent/atomic/AtomicLongArray;"
-        ) {
-            val isRef = dc.endsWith("AtomicReferenceArray;")
-            val defVal = if (isRef) SymVal.NULL else SymVal.intConst(0L)
-            val recv = args.firstOrNull()
-            val recvOid = recv?.objId ?: -1
-            val arrObj = if (recvOid >= 0) ctx.heap[recvOid] else null
-            val idxVal = args.getOrNull(1)?.intVal?.toInt()
-            val idxProvenInBounds = arrObj != null && idxVal != null && arrObj.arrayLength != null && idxVal in 0 until arrObj.arrayLength
-            when (mn) {
-                "<init>" -> {
-                    val a1 = args.getOrNull(1)
-                    val arrLen = when {
-                        a1?.intVal != null -> a1.intVal.toInt().coerceAtLeast(0)
-                        a1 != null && a1.objId >= 0 -> ctx.heap[a1.objId]?.arrayLength
-                        else -> null
-                    }
-                    if (recv?.isDefNonNull == true && arrLen != null && arrLen >= 0) ctx.mayThrow = false
-                    val initElems = if (a1 != null && a1.objId >= 0) ctx.heap[a1.objId]?.arrayElems ?: PersistentIntMap.empty() else PersistentIntMap.empty()
-                    ctx.updateObj(recvOid) { it.copy(arrayLength = arrLen, arrayElems = initElems) }
-                    return emitOne(SymVal.UNKNOWN)
-                }
-                "length" -> {
-                    if (recv?.isDefNonNull == true) ctx.mayThrow = false
-                    val len = arrObj?.arrayLength
-                    return emitOne(if (len != null) SymVal.intConst(len.toLong()) else SymVal.INT_UNKNOWN)
-                }
-                "get" -> {
-                    if (recv?.isDefNonNull == true && idxProvenInBounds) ctx.mayThrow = false
-                    val out = when {
-                        arrObj == null -> if (isRef) SymVal.UNKNOWN else SymVal.INT_UNKNOWN
-                        idxVal != null -> arrObj.arrayElems[idxVal] ?: arrObj.arrayUnknown ?: defVal
-                        else -> arrObj.arrayUnknown ?: if (arrObj.arrayElems.isEmpty()) defVal else SymVal.UNKNOWN
-                    }
-                    return emitOne(out)
-                }
-                "set", "lazySet" -> {
-                    if (recv?.isDefNonNull == true && idxProvenInBounds) ctx.mayThrow = false
-                    val nv = args.getOrNull(2) ?: defVal
-                    ctx.updateObj(recvOid) { obj ->
-                        if (idxVal != null) obj.copy(arrayElems = obj.arrayElems.put(idxVal, nv))
-                        else obj.copy(arrayUnknown = nv)
-                    }
-                    return emitOne(SymVal.UNKNOWN)
-                }
-                "getAndSet" -> {
-                    if (recv?.isDefNonNull == true && idxProvenInBounds) ctx.mayThrow = false
-                    val nv = args.getOrNull(2) ?: defVal
-                    val cur = if (arrObj != null && idxVal != null) arrObj.arrayElems[idxVal] ?: arrObj.arrayUnknown ?: defVal else defVal
-                    ctx.updateObj(recvOid) { o ->
-                        if (idxVal != null) o.copy(arrayElems = o.arrayElems.put(idxVal, nv))
-                        else o.copy(arrayUnknown = nv)
-                    }
-                    return emitOne(cur)
-                }
-                "compareAndSet", "weakCompareAndSet" -> {
-                    if (recv?.isDefNonNull == true && idxProvenInBounds) ctx.mayThrow = false
-                    val exp = args.getOrNull(2) ?: SymVal.UNKNOWN
-                    val upd = args.getOrNull(3) ?: defVal
-                    val cur = if (arrObj != null && idxVal != null) arrObj.arrayElems[idxVal] ?: arrObj.arrayUnknown ?: defVal else SymVal.UNKNOWN
-                    return when (exactAtomicEquals(cur, exp, isRef)) {
-                        true -> {
-                            ctx.updateObj(recvOid) { o ->
-                                if (idxVal != null) o.copy(arrayElems = o.arrayElems.put(idxVal, upd))
-                                else o.copy(arrayUnknown = upd)
-                            }
-                            emitOne(SymVal.intConst(1L))
-                        }
-                        false -> emitOne(SymVal.intConst(0L))
-                        null -> {
-                            ctx.updateObj(recvOid) { o ->
-                                if (idxVal != null) o.copy(arrayElems = o.arrayElems.put(idxVal, upd))
-                                else o.copy(arrayUnknown = upd)
-                            }
-                            emitOne(SymVal.intConst(1L))
-                        }
-                    }
-                }
-                "incrementAndGet", "decrementAndGet", "addAndGet", "getAndIncrement", "getAndDecrement", "getAndAdd" -> {
-                    if (recv?.isDefNonNull == true && idxProvenInBounds) ctx.mayThrow = false
-                    val delta = when (mn) {
-                        "incrementAndGet", "getAndIncrement" -> 1L
-                        "decrementAndGet", "getAndDecrement" -> -1L
-                        else -> args.getOrNull(2)?.intVal
-                    }
-                    val cur = if (arrObj != null && idxVal != null) arrObj.arrayElems[idxVal] ?: arrObj.arrayUnknown ?: defVal else SymVal.INT_UNKNOWN
-                    val nv = if (cur.intVal != null && delta != null) SymVal.intConst(cur.intVal + delta) else SymVal.INT_UNKNOWN
-                    ctx.updateObj(recvOid) { o ->
-                        if (idxVal != null) o.copy(arrayElems = o.arrayElems.put(idxVal, nv))
-                        else o.copy(arrayUnknown = nv)
-                    }
-                    return emitOne(if (mn.startsWith("get")) cur else nv)
-                }
-            }
-        }
-        if (dc == "Ljava/lang/ThreadLocal;") {
-            val recv = args.firstOrNull()
-            when (mn) {
-                "<init>" -> {
-                    ctx.mayThrow = false
-                    return emitOne(SymVal.UNKNOWN)
-                }
-                "set" -> {
-                    ctx.mayThrow = false
-                    val v = args.getOrNull(1) ?: SymVal.NULL
-                    ctx.updateObj(recv?.objId ?: -1) { it.copy(fields = it.fields + ("\$tl" to v)) }
-                    return emitOne(SymVal.UNKNOWN)
-                }
-                "remove" -> {
-                    ctx.mayThrow = false
-                    ctx.updateObj(recv?.objId ?: -1) { it.copy(fields = it.fields - "\$tl") }
-                    return emitOne(SymVal.UNKNOWN)
-                }
-                "get" -> {
-                    ctx.mayThrow = false
-                    val recvObj = recv?.let { if (it.objId >= 0) ctx.heap[it.objId] else null }
-                    if (recvObj != null) {
-                        val fv = recvObj.fields["\$tl"]
-                        if (fv != null) return emitOne(fv)
-                        val initTargets = resolveDexTargetsOnReceiver(recv, "initialValue", ctx.heap)
-                        if (initTargets.isNotEmpty()) {
-                            return ModelOutcome.DispatchDex(initTargets, listOf(recv), ctx.heap, ctx.statics, ctx.crypto)
-                        }
-                        return emitOne(SymVal.NULL)
-                    }
-                    return emitOne(SymVal.UNKNOWN)
-                }
-            }
-        }
-        if (dc == "Ljava/util/concurrent/locks/LockSupport;") {
-            ctx.mayThrow = false
-            return emitOne(if (mn == "getBlocker") SymVal.NULL else SymVal.UNKNOWN)
-        }
-        if (dc == "Landroid/os/Looper;") {
-            val isBgRoot = source.methodMeta(rootMethodId).name in BACKGROUND_ROOT_METHODS
-            when (mn) {
-                "getMainLooper" -> {
-                    ctx.mayThrow = false
-                    val existing = ctx.statics[SYNTH_MAIN_LOOPER_FID]
-                    if (existing != null && existing.objId >= 0 && existing.objId in ctx.heap) {
-                        return emitOne(existing)
-                    }
-                    val id = allocSiteId()
-                    ctx.heap = ctx.heap.put(id, HeapObj(concreteClassId = source.classIdOf("Landroid/os/Looper;")))
-                    val v = SymVal.obj(id)
-                    ctx.statics = ctx.statics.put(SYNTH_MAIN_LOOPER_FID, v)
-                    return emitOne(v)
-                }
-                "myLooper" -> {
-                    ctx.mayThrow = false
-                    if (!isBgRoot) {
-                        val existing = ctx.statics[SYNTH_MAIN_LOOPER_FID]
-                        if (existing != null && existing.objId >= 0 && existing.objId in ctx.heap) {
-                            return emitOne(existing)
-                        }
-                        val id = allocSiteId()
-                        ctx.heap = ctx.heap.put(id, HeapObj(concreteClassId = source.classIdOf("Landroid/os/Looper;")))
-                        val v = SymVal.obj(id)
-                        ctx.statics = ctx.statics.put(SYNTH_MAIN_LOOPER_FID, v)
-                        return emitOne(v)
-                    }
-                    return emitOne(SymVal.UNKNOWN)
-                }
-                "getThread" -> {
-                    ctx.mayThrow = false
-                    val recv = args.firstOrNull()
-                    val mainLooper = ctx.statics[SYNTH_MAIN_LOOPER_FID]
-                    if (mainLooper != null && recv != null && recv.objId == mainLooper.objId) {
-                        val existing = ctx.statics[SYNTH_MAIN_THREAD_FID]
-                        if (existing != null && existing.objId >= 0 && existing.objId in ctx.heap) {
-                            return emitOne(existing)
-                        }
-                        val id = allocSiteId()
-                        ctx.heap = ctx.heap.put(id, HeapObj(concreteClassId = source.classIdOf("Ljava/lang/Thread;")))
-                        val v = SymVal.obj(id)
-                        ctx.statics = ctx.statics.put(SYNTH_MAIN_THREAD_FID, v)
-                        return emitOne(v)
-                    }
-                    val id = allocSiteId()
-                    ctx.heap = ctx.heap.put(id, HeapObj(concreteClassId = source.classIdOf("Ljava/lang/Thread;")))
-                    return emitOne(SymVal.obj(id))
-                }
-                "isCurrentThread" -> {
-                    ctx.mayThrow = false
-                    val recv = args.firstOrNull()
-                    val mainLooper = ctx.statics[SYNTH_MAIN_LOOPER_FID]
-                    if (mainLooper != null && recv != null && recv.objId == mainLooper.objId) {
-                        return emitOne(SymVal.intConst(if (isBgRoot) 0L else 1L))
-                    }
-                    return emitOne(SymVal.INT_UNKNOWN)
-                }
-            }
-        }
-        if (dc == "Ljava/lang/Thread;" && mn == "currentThread") {
-            ctx.mayThrow = false
-            val isBgRoot = source.methodMeta(rootMethodId).name in BACKGROUND_ROOT_METHODS
-            if (!isBgRoot) {
-                val existing = ctx.statics[SYNTH_MAIN_THREAD_FID]
-                if (existing != null && existing.objId >= 0 && existing.objId in ctx.heap) {
-                    return emitOne(existing)
-                }
-                val id = allocSiteId()
-                ctx.heap = ctx.heap.put(id, HeapObj(concreteClassId = source.classIdOf("Ljava/lang/Thread;")))
-                val v = SymVal.obj(id)
-                ctx.statics = ctx.statics.put(SYNTH_MAIN_THREAD_FID, v)
-                return emitOne(v)
-            }
-            val id = allocSiteId()
-            ctx.heap = ctx.heap.put(id, HeapObj(concreteClassId = source.classIdOf("Ljava/lang/Thread;")))
-            return emitOne(SymVal.obj(id))
-        }
-        if (dc == "Ljava/lang/Thread;" && mn == "getStackTrace") {
-            ctx.mayThrow = false
-            val id = allocSiteId()
-            ctx.heap = ctx.heap.put(
-                id,
-                HeapObj(concreteClassId = source.classIdOf("[Ljava/lang/StackTraceElement;"), arrayLength = 0)
-            )
-            return emitOne(SymVal.obj(id))
-        }
-        if (dc == "Ljava/lang/Thread;" && (mn == "interrupted" || mn == "isInterrupted")) {
-            ctx.mayThrow = false
-            return emitOne(SymVal.intConst(0L))
-        }
-        if (dc == "Ljava/lang/Thread;" && mn == "<init>") {
-            ctx.mayThrow = false
-            val recv = args.firstOrNull()
-            val target = args.getOrNull(1)
-            if (recv != null && target != null && target.objId >= 0) {
-                ctx.updateObj(recv.objId) { it.copy(fields = it.fields + ("\$target" to target)) }
-            }
-            return emitOne(SymVal.UNKNOWN)
-        }
-        if (dc == "Ljava/lang/Thread;" &&
-            (mn == "setDaemon" || mn == "setName" || mn == "setPriority" || mn == "setContextClassLoader" ||
-                mn == "setUncaughtExceptionHandler" || mn == "getName" || mn == "getId" ||
-                mn == "getContextClassLoader" || mn == "isDaemon" || mn == "isAlive")
-        ) {
-            ctx.mayThrow = false
-            return emitOne(
-                when (mn) {
-                    "getName" -> SymVal.strConst("Thread")
-                    "getId" -> SymVal.intConst(1L)
-                    "isDaemon", "isAlive" -> SymVal.BOOL_UNKNOWN
-                    else -> SymVal.UNKNOWN
-                }
-            )
-        }
-        if ((dc == "Ljava/lang/Thread;" && mn == "start") ||
-            (dc == "Ljava/util/concurrent/Executor;" && mn == "execute") ||
-            (dc == "Ljava/util/concurrent/ExecutorService;" && (mn == "execute" || mn == "submit")) ||
-            (dc == "Ljava/util/Timer;" && (mn == "schedule" || mn == "scheduleAtFixedRate")) ||
-            ((dc == "Landroid/os/Handler;" || dc == "Landroid/view/View;" || dc == "Landroid/app/Activity;") &&
-                (mn == "post" || mn == "postDelayed" || mn == "postAtFrontOfQueue" || mn == "runOnUiThread"))
-        ) {
-            val candidate = if (dc == "Ljava/lang/Thread;") {
-                val r = args.firstOrNull()
-                val tgt = r?.let { if (it.objId >= 0) ctx.heap[it.objId]?.fields?.get("\$target") else null }
-                tgt ?: r
-            } else {
-                args.getOrNull(1)
-            }
-            val targets = resolveDexTargetsOnReceiver(candidate, "run", ctx.heap)
-            if (targets.isNotEmpty() && candidate != null) {
-                val isAsyncThread = dc == "Ljava/lang/Thread;" || dc == "Ljava/util/concurrent/Executor;" || dc == "Ljava/util/concurrent/ExecutorService;"
-                return ModelOutcome.DispatchDex(targets, listOf(candidate), ctx.heap, ctx.statics, ctx.crypto, isThreadStart = isAsyncThread)
-            }
-            return emitOne(SymVal.UNKNOWN)
-        }
-        if (dc == "Landroid/os/AsyncTask;" && (mn == "execute" || mn == "executeOnExecutor")) {
-            val recv = args.firstOrNull()
-            val targets = resolveDexTargetsOnReceiver(recv, "doInBackground", ctx.heap)
-            if (targets.isNotEmpty() && recv != null) {
-                val callArgs = ArrayList<SymVal>(2)
-                callArgs.add(recv)
-                args.lastOrNull()?.takeIf { it != recv }?.let { callArgs.add(it) }
-                return ModelOutcome.DispatchDex(targets, callArgs, ctx.heap, ctx.statics, ctx.crypto)
-            }
-            return emitOne(SymVal.UNKNOWN)
-        }
-        if (dc == "Landroid/os/Handler;" && (mn == "sendMessage" || mn == "sendMessageDelayed" || mn == "dispatchMessage")) {
-            val recv = args.firstOrNull()
-            val msg = args.getOrNull(1) ?: SymVal.UNKNOWN
-            if (msg.objId >= 0) {
-                ctx.updateObj(msg.objId) { it.copy(flags = it.flags or ObjFlags.CARRY_FIELDS) }
-            }
-            val hcid = recv?.let { if (it.objId >= 0) ctx.heap[it.objId]?.concreteClassId ?: -1 else -1 } ?: -1
-            if (hcid >= 0 && source.isDefinedInDex(hcid)) {
-                ctx.published.add(ChannelStore.handlerMsgKey(hcid) to msg)
-                val targets = source.findMethodsByName(hcid, "handleMessage")
-                if (targets.isNotEmpty() && recv != null) {
-                    return ModelOutcome.DispatchDex(targets, listOf(recv, msg), ctx.heap, ctx.statics, ctx.crypto, publishedChannels = ctx.published)
-                }
-            }
-            return emitOne(SymVal.intConst(1L))
-        }
-        if (dc == "Landroid/os/Handler;") {
-            when (mn) {
-                "<init>" -> {
-                    ctx.mayThrow = false
-                    val recv = args.firstOrNull()
-                    val looperArg = if (params.firstOrNull() == "Landroid/os/Looper;") args.getOrNull(1) else null
-                    if (recv != null && recv.objId >= 0 && looperArg != null) {
-                        ctx.updateObj(recv.objId) { it.copy(fields = it.fields + ("\$looper" to looperArg)) }
-                    }
-                    return emitOne(SymVal.UNKNOWN)
-                }
-                "getLooper" -> {
-                    ctx.mayThrow = false
-                    val recv = args.firstOrNull()
-                    val stored = recv?.objId?.takeIf { it >= 0 }?.let { ctx.heap[it]?.fields?.get("\$looper") }
-                    if (stored != null) return emitOne(stored)
-                    val isBgRoot = source.methodMeta(rootMethodId).name in BACKGROUND_ROOT_METHODS
-                    if (!isBgRoot) {
-                        val existing = ctx.statics[SYNTH_MAIN_LOOPER_FID]
-                        if (existing != null && existing.objId >= 0 && existing.objId in ctx.heap) {
-                            return emitOne(existing)
-                        }
-                        val id = allocSiteId()
-                        ctx.heap = ctx.heap.put(id, HeapObj(concreteClassId = source.classIdOf("Landroid/os/Looper;")))
-                        val v = SymVal.obj(id)
-                        ctx.statics = ctx.statics.put(SYNTH_MAIN_LOOPER_FID, v)
-                        return emitOne(v)
-                    }
-                    return emitOne(SymVal.UNKNOWN)
-                }
-            }
-        }
-        if (dc == "Landroid/os/Messenger;") {
-            when (mn) {
-                "<init>" -> {
-                    val hArg = args.getOrNull(1)
-                    val isHandlerCtor = params.firstOrNull() == "Landroid/os/Handler;"
-                    val hcid = hArg?.let { if (it.objId >= 0) ctx.heap[it.objId]?.concreteClassId ?: -1 else -1 } ?: -1
-                    if (hcid >= 0 && (isHandlerCtor || source.isSubclassOf(hcid, "Landroid/os/Handler;"))) {
-                        val owners = enclosingOwnerClassIds(callerClassId, rootClassId)
-                        for (ownerId in owners) {
-                            channels.recordMessengerHandler(ownerId, hcid)
-                            ctx.channelBridges.add(ChannelStore.messengerServiceKey(ownerId) to ChannelStore.messengerKey(hcid))
-                        }
-                        ctx.updateObj(args[0].objId) { it.copy(fields = it.fields + ("\$handler" to hArg!!)) }
-                    }
-                    return emitOne(SymVal.UNKNOWN)
-                }
-                "getBinder" -> {
-                    val recv = args.firstOrNull()
-                    return emitOne(recv ?: SymVal.UNKNOWN)
-                }
-                "send" -> {
-                    val msg = args.getOrNull(1) ?: SymVal.UNKNOWN
-                    if (msg.objId >= 0) {
-                        ctx.updateObj(msg.objId) { it.copy(flags = it.flags or ObjFlags.CARRY_FIELDS) }
-                    }
-                    val recv = args.firstOrNull()
-                    val hArg = recv?.let { if (it.objId >= 0) ctx.heap[it.objId]?.fields?.get("\$handler") else null }
-                    val hcid = hArg?.let { if (it.objId >= 0) ctx.heap[it.objId]?.concreteClassId ?: -1 else -1 } ?: -1
-                    if (hcid >= 0) {
-                        ctx.published.add(ChannelStore.messengerKey(hcid) to msg)
-                    }
-                    val owners = enclosingOwnerClassIds(callerClassId, rootClassId)
-                    for (ownerId in owners) {
-                        ctx.published.add(ChannelStore.messengerCallerKey(ownerId) to msg)
-                        for (svcId in channels.boundServicesFor(ownerId)) {
-                            ctx.published.add(ChannelStore.messengerServiceKey(svcId) to msg)
-                            for (hid in channels.messengerHandlersFor(svcId)) {
-                                ctx.published.add(ChannelStore.messengerKey(hid) to msg)
-                            }
-                        }
-                    }
-                    return emitOne(SymVal.UNKNOWN)
-                }
-            }
-        }
-
-        if (dc == "Landroid/os/IBinder;" && mn == "queryLocalInterface" && args.size >= 2) {
-            val ifaceName = DomainOps.stringOf(args[1], ctx.heap)
-            if (!ifaceName.isNullOrEmpty()) {
-                val ifaceCid = source.classIdOf(DexBytecodeSource.javaToSmali(ifaceName))
-                if (ifaceCid >= 0 && source.isDefinedInDex(ifaceCid)) {
-                    val implVals = ArrayList<SymVal>(2)
-                    for (cid in source.dexClassIds) {
-                        val meta = source.classMeta(cid)
-                        if ((meta.accessFlags and 0x0600) != 0) continue
-                        if (!source.isSubclassOfId(cid, ifaceCid)) continue
-                        if (!source.isSubclassOf(cid, "Landroid/os/Binder;")) continue
-                        val oid = allocSiteId()
-                        var fields = emptyMap<String, SymVal>()
-                        val this0Fid = meta.fieldIds.firstOrNull {
-                            val fm = source.fieldMeta(it)
-                            !fm.isStatic && fm.name == "this\$0" && source.isDefinedInDex(fm.typeId)
-                        }
-                        if (this0Fid != null) {
-                            val outerCid = source.fieldMeta(this0Fid).typeId
-                            val outerOid = allocSiteId()
-                            ctx.heap = ctx.heap.put(outerOid, HeapObj(concreteClassId = outerCid))
-                            fields = mapOf("this\$0" to SymVal.obj(outerOid))
-                        }
-                        ctx.heap = ctx.heap.put(oid, HeapObj(concreteClassId = cid, fields = fields))
-                        implVals.add(SymVal.obj(oid))
-                    }
-                    if (implVals.isNotEmpty()) return emitMany(implVals)
-                }
-            }
-            return emitOne(SymVal.NULL)
-        }
-
-        if (dc == "Landroid/location/LocationManager;") {
-            if (mn == "getLastKnownLocation") {
-                val locCid = if (locationClassId >= 0) locationClassId else source.classIdOf("Landroid/location/Location;")
-                val oid = allocSiteId()
-                ctx.heap = ctx.heap.put(oid, HeapObj(concreteClassId = locCid))
-                return emitOne(SymVal.obj(oid))
-            }
-            if (mn == "requestLocationUpdates" || mn == "requestSingleUpdate") {
-                if (args.firstOrNull()?.isDefNonNull == true) ctx.mayThrow = false
-                for (i in 1 until args.size) {
-                    val pDesc = params.getOrNull(i - 1) ?: continue
-                    if (pDesc == "Landroid/location/LocationListener;") {
-                        val listener = args[i]
-                        if (!listener.isDefNull && listener.objId >= 0) {
-                            val lcid = ctx.heap[listener.objId]?.concreteClassId ?: -1
-                            if (lcid >= 0 && source.isDefinedInDex(lcid)) {
-                                ctx.registeredCallbacks.add(ModelOutcome.RegisteredCallback(lcid, listener.objId, "onLocationChanged"))
-                            }
-                        }
-                    }
-                }
-                return emitOne(SymVal.UNKNOWN)
-            }
-        }
+        modelConcurrencyAndCallbacks(
+            callerClassId, rootMethodId, rootClassId,
+            dc, mn, params, retDesc, isStaticInvoke, args, ctx, allocSiteId, ::emitOne, ::emitMany
+        )?.let { return it }
 
         // ==================== 8. Android Intent & Bundle ====================
         if (dc == "Landroid/content/Intent;") {
@@ -2356,7 +1948,7 @@ class RuntimeModels(
         }
 
         // ==================== 12. File / Streams / Environment ====================
-        if (dc == "Ljava/io/File;" || dc == "Landroid/os/Environment;" || dc == "Landroidx/core/content/FileProvider;" || dc == "Landroid/support/v4/content/FileProvider;") {
+        if (dc == "Ljava/io/File;" || dc == "Landroid/os/Environment;") {
             val res = modelFileApis(dc, mn, args, ctx, allocSiteId)
             if (res != null) return emitOne(res)
         }
@@ -2383,319 +1975,7 @@ class RuntimeModels(
         if (cryptoRes != null) return emitOne(cryptoRes)
 
         // ==================== 17. Streams / Formatter / JSON / Apache HTTP / Throwable / Network / File IO ====================
-        if (dc == "Ljava/io/ByteArrayOutputStream;") {
-            val recv = args.firstOrNull()
-            when (mn) {
-                "write" -> {
-                    val data = args.getOrNull(1)
-                    val t = DomainOps.combinedTaint(data, ctx.heap)
-                    val tags = DomainOps.combinedSourceTags(data, ctx.heap)
-                    val s = DomainOps.stringOf(data, ctx.heap)
-                    ctx.updateObj(recv?.objId ?: -1) {
-                        it.copy(stringContent = s ?: it.stringContent, taint = it.taint or t, sourceTags = it.sourceTags + tags)
-                    }
-                    return emitOne(SymVal.UNKNOWN)
-                }
-                "toByteArray" -> {
-                    val id = allocSiteId()
-                    val t = DomainOps.combinedTaint(recv, ctx.heap)
-                    val tags = DomainOps.combinedSourceTags(recv, ctx.heap)
-                    ctx.heap = ctx.heap.put(id, HeapObj(source.classIdOf("[B"), taint = t, sourceTags = tags, stringContent = DomainOps.stringOf(recv, ctx.heap)))
-                    return emitOne(SymVal.obj(id, t).copy(sourceTags = tags))
-                }
-                "toString" -> {
-                    val s = DomainOps.stringOf(recv, ctx.heap)
-                    val t = DomainOps.combinedTaint(recv, ctx.heap)
-                    val tags = DomainOps.combinedSourceTags(recv, ctx.heap)
-                    return emitOne(if (s != null) SymVal.strConst(s, t).copy(sourceTags = tags) else SymVal(nullness = Nullness.NON_NULL, taint = t, sourceTags = tags))
-                }
-            }
-        }
-        if (dc == "Ljava/util/Formatter;") {
-            val recv = args.firstOrNull()
-            when (mn) {
-                "<init>" -> {
-                    val app = args.getOrNull(1)
-                    if (app != null) ctx.updateObj(recv?.objId ?: -1) { it.copy(fields = it.fields + ("\$appendable" to app)) }
-                    return emitOne(SymVal.UNKNOWN)
-                }
-                "format" -> {
-                    var t = 0L
-                    val tags = LinkedHashSet<String>()
-                    for (k in 1 until args.size) {
-                        t = t or DomainOps.combinedTaint(args[k], ctx.heap)
-                        tags.addAll(DomainOps.combinedSourceTags(args[k], ctx.heap))
-                    }
-                    if (recv != null && recv.objId >= 0) {
-                        ctx.updateObj(recv.objId) { it.copy(taint = it.taint or t, sourceTags = it.sourceTags + tags) }
-                        val appObj = ctx.heap[recv.objId]?.fields?.get("\$appendable")
-                        if (appObj != null && appObj.objId >= 0) {
-                            ctx.updateObj(appObj.objId) { it.copy(taint = it.taint or t, sourceTags = it.sourceTags + tags) }
-                        }
-                    }
-                    return emitOne(recv ?: SymVal.UNKNOWN)
-                }
-                "toString" -> return emitOne(
-                    SymVal(nullness = Nullness.NON_NULL, taint = DomainOps.combinedTaint(recv, ctx.heap), sourceTags = DomainOps.combinedSourceTags(recv, ctx.heap))
-                )
-            }
-        }
-        if ((dc == "Ljava/net/Socket;" || dc == "Ljavax/net/ssl/SSLSocket;") && mn == "getOutputStream") {
-            val id = allocSiteId()
-            ctx.heap = ctx.heap.put(id, HeapObj(source.classIdOf("Ljava/io/OutputStream;"), flags = ObjFlags.FILE_EXTERNAL))
-            return emitOne(SymVal.obj(id))
-        }
-        if (dc == "Lorg/json/JSONObject;" || dc == "Lorg/json/JSONArray;") {
-            val recv = args.firstOrNull()
-            when {
-                mn == "<init>" && args.size >= 2 -> {
-                    val t = DomainOps.combinedTaint(args[1], ctx.heap)
-                    val tags = DomainOps.combinedSourceTags(args[1], ctx.heap)
-                    ctx.updateObj(recv?.objId ?: -1) { it.copy(taint = it.taint or t, sourceTags = it.sourceTags + tags) }
-                    return emitOne(SymVal.UNKNOWN)
-                }
-                (mn == "put" || mn == "putOpt" || mn == "accumulate") && args.size >= 2 -> {
-                    val v = args.last()
-                    val t = DomainOps.combinedTaint(v, ctx.heap)
-                    val tags = DomainOps.combinedSourceTags(v, ctx.heap)
-                    val key = if (dc.endsWith("JSONObject;") && args.size >= 3) DomainOps.stringOf(args[1], ctx.heap) else null
-                    ctx.updateObj(recv?.objId ?: -1) { obj ->
-                        val m = if (key != null) obj.mapEntries + (key to v) else obj.mapEntries
-                        obj.copy(mapEntries = m, taint = obj.taint or t, sourceTags = obj.sourceTags + tags)
-                    }
-                    return emitOne(recv ?: SymVal.UNKNOWN)
-                }
-                (mn.startsWith("get") || mn.startsWith("opt")) && args.size >= 2 -> {
-                    val key = DomainOps.stringOf(args[1], ctx.heap)
-                    val obj = recv?.let { if (it.objId >= 0) ctx.heap[it.objId] else null }
-                    val mv = if (key != null) obj?.mapEntries?.get(key) else null
-                    return emitOne(mv ?: SymVal(taint = obj?.taint ?: 0L, sourceTags = obj?.sourceTags.orEmpty()))
-                }
-                mn == "toString" -> return emitOne(
-                    SymVal(nullness = Nullness.NON_NULL, taint = DomainOps.combinedTaint(recv, ctx.heap), sourceTags = DomainOps.combinedSourceTags(recv, ctx.heap))
-                )
-            }
-        }
-        if (dc.startsWith("Lorg/apache/http/")) {
-            val recv = args.firstOrNull()
-            when {
-                dc == "Lorg/apache/http/message/BasicNameValuePair;" && mn == "<init>" && args.size >= 3 -> {
-                    val t = DomainOps.combinedTaint(args[1], ctx.heap) or DomainOps.combinedTaint(args[2], ctx.heap)
-                    val tags = DomainOps.combinedSourceTags(args[1], ctx.heap) + DomainOps.combinedSourceTags(args[2], ctx.heap)
-                    ctx.updateObj(recv?.objId ?: -1) {
-                        it.copy(
-                            fields = it.fields + ("\$name" to args[1]) + ("\$value" to args[2]),
-                            taint = it.taint or t,
-                            sourceTags = it.sourceTags + tags
-                        )
-                    }
-                    return emitOne(SymVal.UNKNOWN)
-                }
-                (dc == "Lorg/apache/http/NameValuePair;" || dc == "Lorg/apache/http/message/BasicNameValuePair;") &&
-                    (mn == "getName" || mn == "getValue") -> {
-                    val key = if (mn == "getName") "\$name" else "\$value"
-                    val obj = recv?.let { if (it.objId >= 0) ctx.heap[it.objId] else null }
-                    val stored = obj?.fields?.get(key)
-                    if (stored != null) return emitOne(stored)
-                    val t = DomainOps.combinedTaint(recv, ctx.heap)
-                    val tags = DomainOps.combinedSourceTags(recv, ctx.heap)
-                    return emitOne(if (t != 0L) SymVal(taint = t, sourceTags = tags) else SymVal.UNKNOWN)
-                }
-                (dc == "Lorg/apache/http/client/entity/UrlEncodedFormEntity;" ||
-                    dc == "Lorg/apache/http/entity/StringEntity;" ||
-                    dc == "Lorg/apache/http/entity/ByteArrayEntity;") && mn == "<init>" && args.size >= 2 -> {
-                    val src = args[1]
-                    val t = DomainOps.combinedTaint(src, ctx.heap)
-                    val tags = DomainOps.combinedSourceTags(src, ctx.heap)
-                    ctx.updateObj(recv?.objId ?: -1) { it.copy(taint = it.taint or t, sourceTags = it.sourceTags + tags) }
-                    return emitOne(SymVal.UNKNOWN)
-                }
-                (dc.endsWith("HttpPost;") || dc.endsWith("HttpGet;") || dc.endsWith("HttpPut;") ||
-                    dc.endsWith("HttpDelete;") || dc.endsWith("HttpEntityEnclosingRequestBase;") ||
-                    dc.endsWith("HttpRequestBase;") || dc.endsWith("HttpUriRequest;")) &&
-                    (mn == "<init>" || mn == "setEntity" || mn == "setHeader" || mn == "addHeader" || mn == "setURI") && args.size >= 2 -> {
-                    val arg = args.last()
-                    val t = DomainOps.combinedTaint(arg, ctx.heap)
-                    val tags = DomainOps.combinedSourceTags(arg, ctx.heap)
-                    val urlStr = if (mn == "<init>" || mn == "setURI") DomainOps.stringOf(args[1], ctx.heap) else null
-                    ctx.updateObj(recv?.objId ?: -1) {
-                        it.copy(stringContent = urlStr ?: it.stringContent, taint = it.taint or t, sourceTags = it.sourceTags + tags)
-                    }
-                    return emitOne(SymVal.UNKNOWN)
-                }
-            }
-        }
-        if (dc == "Ljava/lang/Throwable;" || dc == "Ljava/lang/Exception;" || dc == "Ljava/lang/RuntimeException;" ||
-            dc == "Ljava/io/IOException;" || dc == "Ljava/lang/IllegalArgumentException;" ||
-            dc == "Ljava/lang/IllegalStateException;" || dc == "Ljava/lang/NullPointerException;" ||
-            dc == "Ljava/lang/Error;" || dc == "Ljava/lang/SecurityException;"
-        ) {
-            val recv = args.firstOrNull()
-            when (mn) {
-                "<init>" -> {
-                    val msgArg = args.getOrNull(1)
-                    if (msgArg != null) {
-                        val t = DomainOps.combinedTaint(msgArg, ctx.heap)
-                        val tags = DomainOps.combinedSourceTags(msgArg, ctx.heap)
-                        val s = DomainOps.stringOf(msgArg, ctx.heap)
-                        ctx.updateObj(recv?.objId ?: -1) {
-                            it.copy(
-                                fields = it.fields + ("\$msg" to msgArg),
-                                stringContent = s ?: it.stringContent,
-                                taint = it.taint or t,
-                                sourceTags = it.sourceTags + tags
-                            )
-                        }
-                    }
-                    return emitOne(SymVal.UNKNOWN)
-                }
-                "getStackTrace" -> {
-                    val id = allocSiteId()
-                    ctx.heap = ctx.heap.put(
-                        id,
-                        HeapObj(concreteClassId = source.classIdOf("[Ljava/lang/StackTraceElement;"), arrayLength = 0)
-                    )
-                    return emitOne(SymVal.obj(id))
-                }
-                "setStackTrace", "fillInStackTrace" -> {
-                    return emitOne(if (mn == "fillInStackTrace") (recv ?: SymVal.UNKNOWN) else SymVal.UNKNOWN)
-                }
-                "getMessage", "getLocalizedMessage", "toString" -> {
-                    val msgVal = recv?.let { if (it.objId >= 0) ctx.heap[it.objId]?.fields?.get("\$msg") else null }
-                    if (msgVal != null) return emitOne(msgVal)
-                    val s = DomainOps.stringOf(recv, ctx.heap)
-                    val t = DomainOps.combinedTaint(recv, ctx.heap)
-                    val tags = DomainOps.combinedSourceTags(recv, ctx.heap)
-                    return emitOne(if (s != null) SymVal.strConst(s, t).copy(sourceTags = tags) else SymVal(nullness = Nullness.NON_NULL, taint = t, sourceTags = tags))
-                }
-            }
-        }
-        if ((dc == "Landroid/graphics/PointF;" || dc == "Landroid/graphics/Point;") && mn == "<init>" && args.size >= 3) {
-            val t = DomainOps.combinedTaint(args[1], ctx.heap) or DomainOps.combinedTaint(args[2], ctx.heap)
-            val tags = DomainOps.combinedSourceTags(args[1], ctx.heap) + DomainOps.combinedSourceTags(args[2], ctx.heap)
-            ctx.updateObj(args[0].objId) {
-                it.copy(fields = it.fields + ("x" to args[1]) + ("y" to args[2]), taint = it.taint or t, sourceTags = it.sourceTags + tags)
-            }
-            return emitOne(SymVal.UNKNOWN)
-        }
-        if (dc == "Landroid/util/Pair;" && mn == "<init>" && args.size >= 3) {
-            ctx.updateObj(args[0].objId) { it.copy(fields = it.fields + ("first" to args[1]) + ("second" to args[2])) }
-            return emitOne(SymVal.UNKNOWN)
-        }
-        if (isObservableSinkOrApi(dc, mn)) {
-            val ret = when {
-                dc == "Ljava/net/URL;" && mn == "<init>" && args.size >= 2 -> {
-                    val url = DomainOps.stringOf(args[1], ctx.heap)
-                    val t = DomainOps.combinedTaint(args[1], ctx.heap)
-                    val tags = DomainOps.combinedSourceTags(args[1], ctx.heap)
-                    ctx.updateObj(args[0].objId) {
-                        it.copy(stringContent = url ?: it.stringContent, taint = it.taint or t, sourceTags = it.sourceTags + tags)
-                    }
-                    SymVal.UNKNOWN
-                }
-                dc == "Ljava/net/URL;" && mn == "openConnection" -> {
-                    val id = allocSiteId()
-                    val srcObj = args.firstOrNull()?.let { if (it.objId >= 0) ctx.heap[it.objId] else null }
-                    val connObj = HeapObj(
-                        concreteClassId = source.classIdOf("Ljava/net/HttpURLConnection;"),
-                        stringContent = srcObj?.stringContent,
-                        taint = srcObj?.taint ?: 0L,
-                        sourceTags = srcObj?.sourceTags.orEmpty(),
-                        flags = ObjFlags.HTTP_CONNECTION
-                    )
-                    ctx.heap = ctx.heap.put(id, connObj)
-                    SymVal.obj(id, connObj.taint).copy(sourceTags = connObj.sourceTags)
-                }
-                dc == "Ljava/net/URLConnection;" || dc == "Ljava/net/HttpURLConnection;" ||
-                    dc == "Ljavax/net/ssl/HttpsURLConnection;" ||
-                    dc == "Ljava/net/Socket;" || dc == "Ljavax/net/ssl/SSLSocket;" -> {
-                    if (mn == "getOutputStream") {
-                        val id = allocSiteId()
-                        val srcObj = args.firstOrNull()?.let { if (it.objId >= 0) ctx.heap[it.objId] else null }
-                        val osObj = HeapObj(
-                            concreteClassId = source.classIdOf("Ljava/io/OutputStream;"),
-                            stringContent = srcObj?.stringContent,
-                            taint = srcObj?.taint ?: 0L,
-                            flags = ObjFlags.FILE_EXTERNAL
-                        )
-                        ctx.heap = ctx.heap.put(id, osObj)
-                        SymVal.obj(id, osObj.taint)
-                    } else SymVal.UNKNOWN
-                }
-                dc == "Ljava/io/FileOutputStream;" || dc == "Ljava/io/FileWriter;" || dc == "Ljava/io/OutputStreamWriter;" ||
-                    dc == "Ljava/io/BufferedWriter;" || dc == "Ljava/io/Writer;" || dc == "Ljava/io/OutputStream;" ||
-                    dc == "Ljava/io/PrintWriter;" || dc == "Ljava/io/PrintStream;" || dc == "Ljava/io/DataOutputStream;" ||
-                    dc == "Ljava/io/BufferedOutputStream;" -> {
-                    if (mn == "<init>" && args.size >= 2) {
-                        val target = args[1]
-                        val t = DomainOps.combinedTaint(target, ctx.heap)
-                        val pathStr = DomainOps.stringOf(target, ctx.heap)
-                        val targetObj = if (target.objId >= 0) ctx.heap[target.objId] else null
-                        val isExt = ((targetObj?.flags ?: 0) and ObjFlags.FILE_EXTERNAL) != 0 ||
-                            (t and TaintBits.EXTERNAL_STORAGE_PATH) != 0L ||
-                            (pathStr != null && isExternalStoragePath(pathStr))
-                        val appFile = targetObj?.fields?.get("\$appFile")
-                        ctx.updateObj(args[0].objId) { obj ->
-                            val f = if (appFile != null) obj.fields + ("\$appFile" to appFile) else obj.fields
-                            obj.copy(
-                                fields = f,
-                                stringContent = pathStr ?: obj.stringContent,
-                                taint = obj.taint or t,
-                                flags = obj.flags or (if (isExt) ObjFlags.FILE_EXTERNAL else 0)
-                            )
-                        }
-                        SymVal.UNKNOWN
-                    } else if ((mn == "write" || mn == "writeBytes" || mn == "writeUTF" || mn == "writeChars" ||
-                            mn == "print" || mn == "println" || mn == "append") && args.size >= 2
-                    ) {
-                        val recvObj = if (args[0].objId >= 0) ctx.heap[args[0].objId] else null
-                        val appFile = recvObj?.fields?.get("\$appFile")?.strVal
-                        if (appFile != null) {
-                            ctx.published.add(ChannelStore.appFileKey(appFile) to args[1])
-                        }
-                        if (mn == "append") args[0] else SymVal.UNKNOWN
-                    } else SymVal.UNKNOWN
-                }
-                dc == "Ljava/io/FileInputStream;" || dc == "Ljava/io/InputStream;" || dc == "Ljava/io/BufferedInputStream;" ||
-                    dc == "Ljava/io/ByteArrayInputStream;" || dc == "Ljava/io/DataInputStream;" || dc == "Ljava/io/FilterInputStream;" ||
-                    dc == "Ljava/io/PushbackInputStream;" || dc == "Ljava/io/InputStreamReader;" || dc == "Ljava/io/BufferedReader;" ||
-                    dc == "Ljava/io/LineNumberReader;" || dc == "Ljava/io/StringReader;" || dc == "Ljava/io/CharArrayReader;" ||
-                    dc == "Ljava/io/ObjectInputStream;" -> {
-                    if (mn == "<init>" && args.size >= 2) {
-                        val src = args[1]
-                        val t = DomainOps.combinedTaint(src, ctx.heap)
-                        val tags = DomainOps.combinedSourceTags(src, ctx.heap)
-                        val srcObj = if (src.objId >= 0) ctx.heap[src.objId] else null
-                        val isExt = ((srcObj?.flags ?: 0) and ObjFlags.FILE_EXTERNAL) != 0
-                        val extraBits = if (isExt) TaintBits.EXTERNAL_STORAGE_DATA else 0L
-                        ctx.updateObj(args[0].objId) { obj ->
-                            obj.copy(
-                                taint = obj.taint or t or extraBits,
-                                sourceTags = obj.sourceTags + tags,
-                                flags = obj.flags or (if (isExt) ObjFlags.FILE_EXTERNAL else 0)
-                            )
-                        }
-                    } else if (mn == "readLine" || mn == "read" || mn == "readUTF") {
-                        val src = args.firstOrNull()
-                        val st = DomainOps.combinedTaint(src, ctx.heap)
-                        val sTags = DomainOps.combinedSourceTags(src, ctx.heap)
-                        val bufArg = args.getOrNull(1)
-                        if (bufArg != null && bufArg.objId >= 0 && st != 0L) {
-                            ctx.updateObj(bufArg.objId) { bObj ->
-                                bObj.copy(
-                                    taint = (bObj.taint and TaintBits.BYTE_ZERO_INIT.inv()) or st,
-                                    sourceTags = bObj.sourceTags + sTags
-                                )
-                            }
-                        }
-                        return emitOne(SymVal(nullness = if (mn == "read") Nullness.NON_NULL else Nullness.MAYBE_NULL, taint = st, sourceTags = sTags))
-                    }
-                    SymVal.UNKNOWN
-                }
-                else -> SymVal.UNKNOWN
-            }
-            return emitOne(ret)
-        }
+        modelStreamsAndNetwork(dc, mn, params, args, ctx, allocSiteId, ::emitOne)?.let { return it }
 
         // ==================== 18. ComponentName / IntentFilter / Message / PreferenceManager / TextUtils / Objects / URI ====================
         if (dc == "Landroid/content/ComponentName;" && mn == "<init>" && args.size >= 3) {
@@ -2836,7 +2116,11 @@ class RuntimeModels(
         }
         if (dc == "Ljava/util/Objects;") {
             when (mn) {
-                "requireNonNull" -> return emitOne((args.getOrNull(0) ?: SymVal.UNKNOWN).copy(nullness = Nullness.NON_NULL))
+                "requireNonNull" -> {
+                    val a0 = args.getOrNull(0)
+                    if (a0?.isDefNonNull == true) ctx.mayThrow = false
+                    return emitOne((a0 ?: SymVal.UNKNOWN).copy(nullness = Nullness.NON_NULL))
+                }
                 "equals" -> {
                     val a0 = args.getOrNull(0)
                     val a1 = args.getOrNull(1)
@@ -2856,14 +2140,215 @@ class RuntimeModels(
                 }
             }
         }
-        if (dc == "Ljava/net/URI;" && mn == "create") {
-            val a0 = args.getOrNull(0)
+        if (dc == "Ljava/net/URL;" && (mn == "toURI" || mn == "getPath" || mn == "getFile" || mn == "toExternalForm" ||
+                mn == "toString" || mn == "getProtocol" || mn == "getHost" || mn == "getPort" || mn == "getQuery")
+        ) {
+            val a0 = args.firstOrNull()
             val s = DomainOps.stringOf(a0, ctx.heap)
             val t = DomainOps.combinedTaint(a0, ctx.heap)
             val tags = DomainOps.combinedSourceTags(a0, ctx.heap)
-            val id = allocSiteId()
-            ctx.heap = ctx.heap.put(id, HeapObj(source.classIdOf(dc), stringContent = s, taint = t, sourceTags = tags))
-            return emitOne(SymVal.obj(id, t).copy(strVal = s, sourceTags = tags))
+            if (mn == "toURI") {
+                val id = allocSiteId()
+                ctx.heap = ctx.heap.put(id, HeapObj(source.classIdOf("Ljava/net/URI;"), stringContent = s, taint = t, sourceTags = tags))
+                if (s != null) ctx.mayThrow = false
+                return emitOne(SymVal.obj(id, t).copy(strVal = s, sourceTags = tags))
+            }
+            if (mn == "getPort") {
+                val port = s?.let { runCatching { java.net.URI(it).port }.getOrNull() }
+                ctx.mayThrow = false
+                return emitOne(if (port != null) SymVal.intConst(port.toLong()) else SymVal.INT_UNKNOWN)
+            }
+            val parsed = s?.let {
+                runCatching {
+                    val u = java.net.URI(it)
+                    when (mn) {
+                        "getPath" -> u.path
+                        "getFile" -> if (u.rawQuery != null) "${u.rawPath}?${u.rawQuery}" else u.rawPath
+                        "getProtocol" -> u.scheme
+                        "getHost" -> u.host
+                        "getQuery" -> u.rawQuery
+                        else -> it
+                    }
+                }.getOrNull()
+            }
+            if (parsed != null) {
+                ctx.mayThrow = false
+                return emitOne(SymVal.strConst(parsed, t).copy(sourceTags = tags))
+            }
+            return emitOne(SymVal(nullness = if (mn == "getQuery") Nullness.MAYBE_NULL else Nullness.NON_NULL, taint = t, sourceTags = tags))
+        }
+        if (dc == "Ljava/net/URI;") {
+            when (mn) {
+                "<init>" -> {
+                    val recv = args.firstOrNull()
+                    if (recv != null && recv.objId >= 0) {
+                        var t = 0L
+                        val tags = LinkedHashSet<String>()
+                        for (k in 1 until args.size) {
+                            t = t or DomainOps.combinedTaint(args[k], ctx.heap)
+                            tags.addAll(DomainOps.combinedSourceTags(args[k], ctx.heap))
+                        }
+                        fun buildUri(getter: (SymVal?) -> String?): String? = when (args.size) {
+                            2 -> getter(args[1])
+                            4 -> {
+                                val sc = getter(args[1])
+                                val ssp = getter(args[2])
+                                val fr = getter(args[3])
+                                if (sc != null && ssp != null) "$sc:$ssp${if (fr != null) "#$fr" else ""}" else null
+                            }
+                            5 -> {
+                                val sc = getter(args[1])
+                                val h = getter(args[2])
+                                val p = getter(args[3])
+                                val fr = getter(args[4])
+                                if (sc != null && p != null) "$sc://${h.orEmpty()}$p${if (fr != null) "#$fr" else ""}" else null
+                            }
+                            6 -> {
+                                val sc = getter(args[1])
+                                val au = getter(args[2])
+                                val p = getter(args[3])
+                                val q = getter(args[4])
+                                val fr = getter(args[5])
+                                if (sc != null && p != null) "$sc://${au.orEmpty()}$p${if (q != null) "?$q" else ""}${if (fr != null) "#$fr" else ""}" else null
+                            }
+                            else -> null
+                        }
+                        val uriStr = buildUri { DomainOps.stringOf(it, ctx.heap) }
+                        val uriTmpl = if (uriStr == null) buildUri { DomainOps.stringOrTemplateOf(it, ctx.heap) } else null
+                        ctx.updateOrCreateObj(recv.objId, source.classIdOf(dc)) {
+                            val nextFields = if (uriTmpl != null) it.fields + ("\$template" to SymVal.strConst(uriTmpl)) else it.fields
+                            it.copy(
+                                fields = nextFields,
+                                stringContent = uriStr ?: it.stringContent,
+                                taint = it.taint or t,
+                                sourceTags = it.sourceTags + tags
+                            )
+                        }
+                    }
+                    return emitOne(SymVal.UNKNOWN)
+                }
+                "create" -> {
+                    val a0 = args.getOrNull(0)
+                    val s = DomainOps.stringOf(a0, ctx.heap)
+                    val tmpl = if (s == null) DomainOps.stringOrTemplateOf(a0, ctx.heap) else null
+                    val t = DomainOps.combinedTaint(a0, ctx.heap)
+                    val tags = DomainOps.combinedSourceTags(a0, ctx.heap)
+                    val id = allocSiteId()
+                    ctx.heap = ctx.heap.put(
+                        id,
+                        HeapObj(
+                            concreteClassId = source.classIdOf(dc),
+                            fields = if (tmpl != null) mapOf("\$template" to SymVal.strConst(tmpl)) else emptyMap(),
+                            stringContent = s,
+                            taint = t,
+                            sourceTags = tags
+                        )
+                    )
+                    return emitOne(SymVal.obj(id, t).copy(strVal = s, sourceTags = tags))
+                }
+                "resolve" -> {
+                    val base = DomainOps.stringOf(args.getOrNull(0), ctx.heap)
+                    val rel = DomainOps.stringOf(args.getOrNull(1), ctx.heap)
+                    val t = DomainOps.combinedTaint(args.getOrNull(0), ctx.heap) or DomainOps.combinedTaint(args.getOrNull(1), ctx.heap)
+                    val tags = DomainOps.combinedSourceTags(args.getOrNull(0), ctx.heap) + DomainOps.combinedSourceTags(args.getOrNull(1), ctx.heap)
+                    val resolved = if (base != null && rel != null) {
+                        runCatching { URI(base).resolve(rel).toString() }.getOrNull()
+                    } else null
+                    val tmpl = if (resolved == null) {
+                        val bT = DomainOps.stringOrTemplateOf(args.getOrNull(0), ctx.heap)
+                        val rT = DomainOps.stringOrTemplateOf(args.getOrNull(1), ctx.heap)
+                        if (bT != null && rT != null) {
+                            if (rT.startsWith("http://") || rT.startsWith("https://")) rT
+                            else "${bT.trimEnd('/')}/${rT.trimStart('/')}"
+                        } else null
+                    } else null
+                    val id = allocSiteId()
+                    ctx.heap = ctx.heap.put(
+                        id,
+                        HeapObj(
+                            concreteClassId = source.classIdOf(dc),
+                            fields = if (tmpl != null) mapOf("\$template" to SymVal.strConst(tmpl)) else emptyMap(),
+                            stringContent = resolved,
+                            taint = t,
+                            sourceTags = tags
+                        )
+                    )
+                    return emitOne(SymVal.obj(id, t).copy(strVal = resolved, sourceTags = tags))
+                }
+                "toURL" -> {
+                    val a0 = args.firstOrNull()
+                    val s = DomainOps.stringOf(a0, ctx.heap)
+                    val tmpl = if (s == null) DomainOps.stringOrTemplateOf(a0, ctx.heap) else null
+                    val t = DomainOps.combinedTaint(a0, ctx.heap)
+                    val tags = DomainOps.combinedSourceTags(a0, ctx.heap)
+                    val id = allocSiteId()
+                    ctx.heap = ctx.heap.put(
+                        id,
+                        HeapObj(
+                            concreteClassId = source.classIdOf("Ljava/net/URL;"),
+                            fields = if (tmpl != null) mapOf("\$template" to SymVal.strConst(tmpl)) else emptyMap(),
+                            stringContent = s,
+                            taint = t,
+                            sourceTags = tags
+                        )
+                    )
+                    return emitOne(SymVal.obj(id, t).copy(strVal = s, sourceTags = tags))
+                }
+                "getPort" -> {
+                    ctx.mayThrow = false
+                    val s = DomainOps.stringOf(args.firstOrNull(), ctx.heap)
+                    val port = s?.let { runCatching { URI(it).port }.getOrNull() }
+                    return emitOne(if (port != null) SymVal.intConst(port.toLong()) else SymVal.INT_UNKNOWN)
+                }
+                "toString", "toASCIIString" -> {
+                    ctx.mayThrow = false
+                    val a0 = args.firstOrNull()
+                    val s = DomainOps.stringOf(a0, ctx.heap)
+                    val t = DomainOps.combinedTaint(a0, ctx.heap)
+                    val tags = DomainOps.combinedSourceTags(a0, ctx.heap)
+                    return emitOne(if (s != null) SymVal.strConst(s, t).copy(sourceTags = tags) else SymVal(nullness = Nullness.NON_NULL, taint = t, sourceTags = tags))
+                }
+                "getPath", "getRawPath", "getHost", "getScheme", "getQuery", "getRawQuery" -> {
+                    ctx.mayThrow = false
+                    val a0 = args.firstOrNull()
+                    val s = DomainOps.stringOf(a0, ctx.heap)
+                    val t = DomainOps.combinedTaint(a0, ctx.heap)
+                    val tags = DomainOps.combinedSourceTags(a0, ctx.heap)
+                    val part = s?.let {
+                        runCatching {
+                            val u = java.net.URI(it)
+                            when (mn) {
+                                "getPath" -> u.path
+                                "getRawPath" -> u.rawPath
+                                "getHost" -> u.host
+                                "getScheme" -> u.scheme
+                                "getQuery" -> u.query
+                                "getRawQuery" -> u.rawQuery
+                                else -> null
+                            }
+                        }.getOrNull()
+                    }
+                    if (part != null) return emitOne(SymVal.strConst(part, t).copy(sourceTags = tags))
+                    return emitOne(SymVal(nullness = Nullness.MAYBE_NULL, taint = t, sourceTags = tags))
+                }
+            }
+        }
+        if (dc == "Landroid/content/res/AssetManager;" && mn == "open" && args.size >= 2) {
+            val name = DomainOps.stringOf(args[1], ctx.heap)
+            val content = name?.let { resources.resolveBundledTextResource("assets/${it.removePrefix("/")}") }
+            if (content != null) {
+                val id = allocSiteId()
+                ctx.heap = ctx.heap.put(
+                    id,
+                    HeapObj(
+                        concreteClassId = source.classIdOf("Ljava/io/ByteArrayInputStream;"),
+                        stringContent = content,
+                        taint = TaintBits.BYTE_CONSTANT
+                    )
+                )
+                ctx.mayThrow = false
+                return emitOne(SymVal.obj(id, TaintBits.BYTE_CONSTANT))
+            }
         }
         if (dc == "Landroid/os/Parcel;") {
             val recv = args.firstOrNull()
@@ -2959,6 +2444,1782 @@ class RuntimeModels(
         return null
     }
 
+    private fun modelConcurrencyAndCallbacks(
+        callerClassId: Int,
+        rootMethodId: Int,
+        rootClassId: Int,
+        dc: String,
+        mn: String,
+        params: Array<String>,
+        retDesc: String,
+        isStaticInvoke: Boolean,
+        args: List<SymVal>,
+        ctx: CallCtx,
+        allocSiteId: () -> Int,
+        emitOne: (SymVal) -> ModelOutcome,
+        emitMany: (List<SymVal>) -> ModelOutcome
+    ): ModelOutcome? {
+        if (dc == "Ljava/lang/ref/Reference;" ||
+            dc == "Ljava/lang/ref/WeakReference;" ||
+            dc == "Ljava/lang/ref/SoftReference;" ||
+            dc == "Ljava/lang/ref/PhantomReference;"
+        ) {
+            val recv = args.firstOrNull()
+            ctx.mayThrow = recv?.isDefNonNull != true
+            when (mn) {
+                "<init>" -> {
+                    val referent = args.getOrNull(1) ?: SymVal.NULL
+                    ctx.updateObj(recv?.objId ?: -1) { it.copy(fields = it.fields + ("\$referent" to referent)) }
+                    return emitOne(SymVal.UNKNOWN)
+                }
+                "get" -> {
+                    val ref = recv?.objId?.takeIf { it >= 0 }?.let { ctx.heap[it]?.fields?.get("\$referent") }
+                    return emitOne(ref ?: SymVal.NULL)
+                }
+                "clear" -> {
+                    ctx.updateObj(recv?.objId ?: -1) { it.copy(fields = it.fields + ("\$referent" to SymVal.NULL)) }
+                    return emitOne(SymVal.UNKNOWN)
+                }
+            }
+        }
+        if (dc == "Ljava/util/concurrent/atomic/AtomicReference;" ||
+            dc == "Ljava/util/concurrent/atomic/AtomicInteger;" ||
+            dc == "Ljava/util/concurrent/atomic/AtomicLong;" ||
+            dc == "Ljava/util/concurrent/atomic/AtomicBoolean;"
+        ) {
+            val isRef = dc.endsWith("AtomicReference;")
+            val defVal = if (isRef) SymVal.NULL else SymVal.intConst(0L)
+            val recv = args.firstOrNull()
+            ctx.mayThrow = recv?.isDefNonNull != true
+            val curVal = recv?.objId?.takeIf { it >= 0 }?.let { ctx.heap[it]?.fields?.get("\$atomicVal") } ?: defVal
+            when (mn) {
+                "<init>" -> {
+                    val initV = args.getOrNull(1) ?: defVal
+                    ctx.updateObj(recv?.objId ?: -1) { it.copy(fields = it.fields + ("\$atomicVal" to initV)) }
+                    return emitOne(SymVal.UNKNOWN)
+                }
+                "get" -> return emitOne(curVal)
+                "set", "lazySet" -> {
+                    val nv = args.getOrNull(1) ?: defVal
+                    ctx.updateObj(recv?.objId ?: -1) { it.copy(fields = it.fields + ("\$atomicVal" to nv)) }
+                    return emitOne(SymVal.UNKNOWN)
+                }
+                "getAndSet" -> {
+                    val nv = args.getOrNull(1) ?: defVal
+                    ctx.updateObj(recv?.objId ?: -1) { it.copy(fields = it.fields + ("\$atomicVal" to nv)) }
+                    return emitOne(curVal)
+                }
+                "compareAndSet", "weakCompareAndSet" -> {
+                    val exp = args.getOrNull(1) ?: SymVal.UNKNOWN
+                    val upd = args.getOrNull(2) ?: defVal
+                    val eq = exactAtomicEquals(curVal, exp, isRef)
+                    return when (eq) {
+                        true -> {
+                            ctx.updateObj(recv?.objId ?: -1) { it.copy(fields = it.fields + ("\$atomicVal" to upd)) }
+                            emitOne(SymVal.intConst(1L))
+                        }
+                        false -> emitOne(SymVal.intConst(0L))
+                        null -> {
+                            ctx.updateObj(recv?.objId ?: -1) { it.copy(fields = it.fields + ("\$atomicVal" to upd)) }
+                            emitOne(SymVal.intConst(1L))
+                        }
+                    }
+                }
+                "incrementAndGet", "decrementAndGet", "addAndGet", "getAndIncrement", "getAndDecrement", "getAndAdd" -> {
+                    val delta = when (mn) {
+                        "incrementAndGet", "getAndIncrement" -> 1L
+                        "decrementAndGet", "getAndDecrement" -> -1L
+                        else -> args.getOrNull(1)?.intVal
+                    }
+                    val nv = if (curVal.intVal != null && delta != null) SymVal.intConst(curVal.intVal + delta) else SymVal.INT_UNKNOWN
+                    ctx.updateObj(recv?.objId ?: -1) { it.copy(fields = it.fields + ("\$atomicVal" to nv)) }
+                    return emitOne(if (mn.startsWith("get")) curVal else nv)
+                }
+            }
+        }
+        if (dc == "Ljava/util/concurrent/atomic/AtomicReferenceFieldUpdater;" ||
+            dc == "Ljava/util/concurrent/atomic/AtomicIntegerFieldUpdater;" ||
+            dc == "Ljava/util/concurrent/atomic/AtomicLongFieldUpdater;"
+        ) {
+            val isRef = dc.endsWith("AtomicReferenceFieldUpdater;")
+            val defVal = if (isRef) SymVal.NULL else SymVal.intConst(0L)
+            if (mn == "newUpdater" && isStaticInvoke) {
+                val fieldName = args.lastOrNull()?.let { DomainOps.exactStringOf(it, ctx.heap) }
+                if (fieldName != null) ctx.mayThrow = false
+                val id = allocSiteId()
+                ctx.heap = ctx.heap.put(
+                    id,
+                    HeapObj(concreteClassId = source.classIdOf(dc), stringContent = fieldName)
+                )
+                return emitOne(SymVal.obj(id))
+            }
+            val updater = args.firstOrNull()
+            val fieldName = updater?.objId?.takeIf { it >= 0 }?.let { ctx.heap[it]?.stringContent }
+            val target = args.getOrNull(1)
+            val targetOid = target?.objId ?: -1
+            if (fieldName != null && targetOid >= 0) {
+                if (updater.isDefNonNull && target?.isDefNonNull == true) ctx.mayThrow = false
+                val curVal = ctx.heap[targetOid]?.fields?.get(fieldName) ?: defVal
+                when (mn) {
+                    "get" -> return emitOne(curVal)
+                    "set", "lazySet" -> {
+                        val nv = args.getOrNull(2) ?: defVal
+                        ctx.updateObj(targetOid) { it.copy(fields = it.fields + (fieldName to nv)) }
+                        return emitOne(SymVal.UNKNOWN)
+                    }
+                    "getAndSet" -> {
+                        val nv = args.getOrNull(2) ?: defVal
+                        ctx.updateObj(targetOid) { it.copy(fields = it.fields + (fieldName to nv)) }
+                        return emitOne(curVal)
+                    }
+                    "compareAndSet", "weakCompareAndSet" -> {
+                        val exp = args.getOrNull(2) ?: SymVal.UNKNOWN
+                        val upd = args.getOrNull(3) ?: defVal
+                        val eq = exactAtomicEquals(curVal, exp, isRef)
+                        return when (eq) {
+                            true -> {
+                                ctx.updateObj(targetOid) { it.copy(fields = it.fields + (fieldName to upd)) }
+                                emitOne(SymVal.intConst(1L))
+                            }
+                            false -> emitOne(SymVal.intConst(0L))
+                            null -> {
+                                ctx.updateObj(targetOid) { it.copy(fields = it.fields + (fieldName to upd)) }
+                                emitOne(SymVal.intConst(1L))
+                            }
+                        }
+                    }
+                    "incrementAndGet", "decrementAndGet", "addAndGet", "getAndIncrement", "getAndDecrement", "getAndAdd" -> {
+                        val delta = when (mn) {
+                            "incrementAndGet", "getAndIncrement" -> 1L
+                            "decrementAndGet", "getAndDecrement" -> -1L
+                            else -> args.getOrNull(2)?.intVal
+                        }
+                        val nv = if (curVal.intVal != null && delta != null) SymVal.intConst(curVal.intVal + delta) else SymVal.INT_UNKNOWN
+                        ctx.updateObj(targetOid) { it.copy(fields = it.fields + (fieldName to nv)) }
+                        return emitOne(if (mn.startsWith("get")) curVal else nv)
+                    }
+                }
+            }
+        }
+        if (dc == "Ljava/util/concurrent/atomic/AtomicReferenceArray;" ||
+            dc == "Ljava/util/concurrent/atomic/AtomicIntegerArray;" ||
+            dc == "Ljava/util/concurrent/atomic/AtomicLongArray;"
+        ) {
+            val isRef = dc.endsWith("AtomicReferenceArray;")
+            val defVal = if (isRef) SymVal.NULL else SymVal.intConst(0L)
+            val recv = args.firstOrNull()
+            val recvOid = recv?.objId ?: -1
+            val arrObj = if (recvOid >= 0) ctx.heap[recvOid] else null
+            val idxVal = args.getOrNull(1)?.intVal?.toInt()
+            val idxProvenInBounds = arrObj != null && idxVal != null && arrObj.arrayLength != null && idxVal in 0 until arrObj.arrayLength
+            when (mn) {
+                "<init>" -> {
+                    val a1 = args.getOrNull(1)
+                    val arrLen = when {
+                        a1?.intVal != null -> a1.intVal.toInt().coerceAtLeast(0)
+                        a1 != null && a1.objId >= 0 -> ctx.heap[a1.objId]?.arrayLength
+                        else -> null
+                    }
+                    if (recv?.isDefNonNull == true && arrLen != null && arrLen >= 0) ctx.mayThrow = false
+                    val initElems = if (a1 != null && a1.objId >= 0) ctx.heap[a1.objId]?.arrayElems ?: PersistentIntMap.empty() else PersistentIntMap.empty()
+                    ctx.updateObj(recvOid) { it.copy(arrayLength = arrLen, arrayElems = initElems) }
+                    return emitOne(SymVal.UNKNOWN)
+                }
+                "length" -> {
+                    if (recv?.isDefNonNull == true) ctx.mayThrow = false
+                    val len = arrObj?.arrayLength
+                    return emitOne(if (len != null) SymVal.intConst(len.toLong()) else SymVal.NON_NEG_INT)
+                }
+                "get" -> {
+                    if (recv?.isDefNonNull == true && idxProvenInBounds) ctx.mayThrow = false
+                    val out = when {
+                        arrObj == null -> if (isRef) SymVal.UNKNOWN else SymVal.INT_UNKNOWN
+                        idxVal != null -> arrObj.arrayElems[idxVal] ?: arrObj.arrayUnknown ?: defVal
+                        else -> arrObj.arrayUnknown ?: if (arrObj.arrayElems.isEmpty()) defVal else SymVal.UNKNOWN
+                    }
+                    return emitOne(out)
+                }
+                "set", "lazySet" -> {
+                    if (recv?.isDefNonNull == true && idxProvenInBounds) ctx.mayThrow = false
+                    val nv = args.getOrNull(2) ?: defVal
+                    ctx.updateObj(recvOid) { obj ->
+                        if (idxVal != null) obj.copy(arrayElems = obj.arrayElems.put(idxVal, nv))
+                        else obj.copy(arrayUnknown = nv)
+                    }
+                    return emitOne(SymVal.UNKNOWN)
+                }
+                "getAndSet" -> {
+                    if (recv?.isDefNonNull == true && idxProvenInBounds) ctx.mayThrow = false
+                    val nv = args.getOrNull(2) ?: defVal
+                    val cur = if (arrObj != null && idxVal != null) arrObj.arrayElems[idxVal] ?: arrObj.arrayUnknown ?: defVal else defVal
+                    ctx.updateObj(recvOid) { o ->
+                        if (idxVal != null) o.copy(arrayElems = o.arrayElems.put(idxVal, nv))
+                        else o.copy(arrayUnknown = nv)
+                    }
+                    return emitOne(cur)
+                }
+                "compareAndSet", "weakCompareAndSet" -> {
+                    if (recv?.isDefNonNull == true && idxProvenInBounds) ctx.mayThrow = false
+                    val exp = args.getOrNull(2) ?: SymVal.UNKNOWN
+                    val upd = args.getOrNull(3) ?: defVal
+                    val cur = if (arrObj != null && idxVal != null) arrObj.arrayElems[idxVal] ?: arrObj.arrayUnknown ?: defVal else SymVal.UNKNOWN
+                    return when (exactAtomicEquals(cur, exp, isRef)) {
+                        true -> {
+                            ctx.updateObj(recvOid) { o ->
+                                if (idxVal != null) o.copy(arrayElems = o.arrayElems.put(idxVal, upd))
+                                else o.copy(arrayUnknown = upd)
+                            }
+                            emitOne(SymVal.intConst(1L))
+                        }
+                        false -> emitOne(SymVal.intConst(0L))
+                        null -> {
+                            ctx.updateObj(recvOid) { o ->
+                                if (idxVal != null) o.copy(arrayElems = o.arrayElems.put(idxVal, upd))
+                                else o.copy(arrayUnknown = upd)
+                            }
+                            emitOne(SymVal.intConst(1L))
+                        }
+                    }
+                }
+                "incrementAndGet", "decrementAndGet", "addAndGet", "getAndIncrement", "getAndDecrement", "getAndAdd" -> {
+                    if (recv?.isDefNonNull == true && idxProvenInBounds) ctx.mayThrow = false
+                    val delta = when (mn) {
+                        "incrementAndGet", "getAndIncrement" -> 1L
+                        "decrementAndGet", "getAndDecrement" -> -1L
+                        else -> args.getOrNull(2)?.intVal
+                    }
+                    val cur = if (arrObj != null && idxVal != null) arrObj.arrayElems[idxVal] ?: arrObj.arrayUnknown ?: defVal else SymVal.INT_UNKNOWN
+                    val nv = if (cur.intVal != null && delta != null) SymVal.intConst(cur.intVal + delta) else SymVal.INT_UNKNOWN
+                    ctx.updateObj(recvOid) { o ->
+                        if (idxVal != null) o.copy(arrayElems = o.arrayElems.put(idxVal, nv))
+                        else o.copy(arrayUnknown = nv)
+                    }
+                    return emitOne(if (mn.startsWith("get")) cur else nv)
+                }
+            }
+        }
+        if (dc == "Ljava/lang/ThreadLocal;") {
+            val recv = args.firstOrNull()
+            when (mn) {
+                "<init>" -> {
+                    ctx.mayThrow = false
+                    return emitOne(SymVal.UNKNOWN)
+                }
+                "set" -> {
+                    ctx.mayThrow = false
+                    val v = args.getOrNull(1) ?: SymVal.NULL
+                    ctx.updateObj(recv?.objId ?: -1) { it.copy(fields = it.fields + ("\$tl" to v)) }
+                    return emitOne(SymVal.UNKNOWN)
+                }
+                "remove" -> {
+                    ctx.mayThrow = false
+                    ctx.updateObj(recv?.objId ?: -1) { it.copy(fields = it.fields - "\$tl") }
+                    return emitOne(SymVal.UNKNOWN)
+                }
+                "get" -> {
+                    ctx.mayThrow = false
+                    val recvObj = recv?.let { if (it.objId >= 0) ctx.heap[it.objId] else null }
+                    if (recvObj != null) {
+                        val fv = recvObj.fields["\$tl"]
+                        if (fv != null) return emitOne(fv)
+                        val initTargets = resolveDexTargetsOnReceiver(recv, "initialValue", ctx.heap)
+                        if (initTargets.isNotEmpty()) {
+                            return ModelOutcome.DispatchDex(initTargets, listOf(recv), ctx.heap, ctx.statics, ctx.crypto)
+                        }
+                        return emitOne(SymVal.NULL)
+                    }
+                    return emitOne(SymVal.UNKNOWN)
+                }
+            }
+        }
+        if (dc == "Ljava/util/concurrent/locks/LockSupport;") {
+            ctx.mayThrow = false
+            return emitOne(if (mn == "getBlocker") SymVal.NULL else SymVal.UNKNOWN)
+        }
+        if (dc == "Ljava/util/concurrent/locks/ReentrantLock;" ||
+            dc == "Ljava/util/concurrent/locks/Lock;" ||
+            dc == "Ljava/util/concurrent/locks/ReentrantReadWriteLock;" ||
+            dc == "Ljava/util/concurrent/locks/ReentrantReadWriteLock\$ReadLock;" ||
+            dc == "Ljava/util/concurrent/locks/ReentrantReadWriteLock\$WriteLock;" ||
+            dc == "Ljava/util/concurrent/locks/ReadWriteLock;" ||
+            dc == "Ljava/util/concurrent/locks/Condition;"
+        ) {
+            val recv = args.firstOrNull()
+            if (recv == null || recv.isDefNonNull) ctx.mayThrow = false
+            return when (mn) {
+                "<init>", "lock", "lockInterruptibly", "unlock",
+                "signal", "signalAll", "awaitUninterruptibly" -> emitOne(SymVal.UNKNOWN)
+                "await" -> emitOne(if (retDesc == "Z") SymVal.intConst(0L) else SymVal.UNKNOWN)
+                "tryLock", "isHeldByCurrentThread" -> emitOne(SymVal.intConst(1L))
+                "awaitUntil", "isLocked", "isFair", "hasQueuedThreads" -> emitOne(SymVal.intConst(0L))
+                "awaitNanos" -> emitOne(SymVal.intConst(0L))
+                "getHoldCount" -> emitOne(SymVal.intConst(1L))
+                "newCondition" -> {
+                    val id = allocSiteId()
+                    ctx.heap = ctx.heap.put(id, HeapObj(source.internClassId("Ljava/util/concurrent/locks/Condition;")))
+                    emitOne(SymVal.obj(id))
+                }
+                "readLock" -> {
+                    val id = allocSiteId()
+                    ctx.heap = ctx.heap.put(id, HeapObj(source.internClassId("Ljava/util/concurrent/locks/ReentrantReadWriteLock\$ReadLock;")))
+                    emitOne(SymVal.obj(id))
+                }
+                "writeLock" -> {
+                    val id = allocSiteId()
+                    ctx.heap = ctx.heap.put(id, HeapObj(source.internClassId("Ljava/util/concurrent/locks/ReentrantReadWriteLock\$WriteLock;")))
+                    emitOne(SymVal.obj(id))
+                }
+                else -> emitOne(SymVal.UNKNOWN)
+            }
+        }
+        if (dc == "Ljava/util/concurrent/TimeUnit;") {
+            val recv = args.firstOrNull()
+            val recvUnit = recv?.objId?.takeIf { it >= 0 }?.let { oid ->
+                ctx.heap[oid]?.fields?.get("\$enumName")?.strVal?.let {
+                    runCatching { java.util.concurrent.TimeUnit.valueOf(it) }.getOrNull()
+                }
+            }
+            val dur = args.getOrNull(1)?.intVal
+            when (mn) {
+                "toNanos", "toMicros", "toMillis", "toSeconds", "toMinutes", "toHours", "toDays" -> {
+                    if (recv?.isDefNonNull == true) ctx.mayThrow = false
+                    if (recvUnit != null && dur != null) {
+                        val out = when (mn) {
+                            "toNanos" -> recvUnit.toNanos(dur)
+                            "toMicros" -> recvUnit.toMicros(dur)
+                            "toMillis" -> recvUnit.toMillis(dur)
+                            "toSeconds" -> recvUnit.toSeconds(dur)
+                            "toMinutes" -> recvUnit.toMinutes(dur)
+                            "toHours" -> recvUnit.toHours(dur)
+                            else -> recvUnit.toDays(dur)
+                        }
+                        return emitOne(SymVal.intConst(out))
+                    }
+                    return emitOne(SymVal.INT_UNKNOWN)
+                }
+                "convert" -> {
+                    val srcUnit = args.getOrNull(2)?.objId?.takeIf { it >= 0 }?.let { oid ->
+                        ctx.heap[oid]?.fields?.get("\$enumName")?.strVal?.let {
+                            runCatching { java.util.concurrent.TimeUnit.valueOf(it) }.getOrNull()
+                        }
+                    }
+                    if (recv?.isDefNonNull == true && args.getOrNull(2)?.isDefNonNull == true) ctx.mayThrow = false
+                    if (recvUnit != null && dur != null && srcUnit != null) {
+                        return emitOne(SymVal.intConst(recvUnit.convert(dur, srcUnit)))
+                    }
+                    return emitOne(SymVal.INT_UNKNOWN)
+                }
+                "sleep", "timedWait", "timedJoin" -> {
+                    if (recv?.isDefNonNull == true) ctx.mayThrow = false
+                    return emitOne(SymVal.UNKNOWN)
+                }
+                "name", "toString" -> {
+                    if (recv?.isDefNonNull == true) ctx.mayThrow = false
+                    val nm = recv?.objId?.takeIf { it >= 0 }?.let { ctx.heap[it]?.fields?.get("\$enumName") }
+                    return emitOne(nm ?: SymVal.NON_NULL_UNKNOWN)
+                }
+                "ordinal" -> {
+                    if (recv?.isDefNonNull == true) ctx.mayThrow = false
+                    val ord = recv?.objId?.takeIf { it >= 0 }?.let { ctx.heap[it]?.fields?.get("\$enumOrdinal") }
+                    return emitOne(ord ?: SymVal.INT_UNKNOWN)
+                }
+            }
+        }
+        if (dc == "Landroid/os/Looper;") {
+            val isBgRoot = source.methodMeta(rootMethodId).name in BACKGROUND_ROOT_METHODS
+            when (mn) {
+                "getMainLooper" -> {
+                    ctx.mayThrow = false
+                    val existing = ctx.statics[SYNTH_MAIN_LOOPER_FID]
+                    if (existing != null && existing.objId >= 0 && existing.objId in ctx.heap) {
+                        return emitOne(existing)
+                    }
+                    val id = allocSiteId()
+                    ctx.heap = ctx.heap.put(id, HeapObj(concreteClassId = source.classIdOf("Landroid/os/Looper;")))
+                    val v = SymVal.obj(id)
+                    ctx.statics = ctx.statics.put(SYNTH_MAIN_LOOPER_FID, v)
+                    return emitOne(v)
+                }
+                "myLooper" -> {
+                    ctx.mayThrow = false
+                    if (!isBgRoot) {
+                        val existing = ctx.statics[SYNTH_MAIN_LOOPER_FID]
+                        if (existing != null && existing.objId >= 0 && existing.objId in ctx.heap) {
+                            return emitOne(existing)
+                        }
+                        val id = allocSiteId()
+                        ctx.heap = ctx.heap.put(id, HeapObj(concreteClassId = source.classIdOf("Landroid/os/Looper;")))
+                        val v = SymVal.obj(id)
+                        ctx.statics = ctx.statics.put(SYNTH_MAIN_LOOPER_FID, v)
+                        return emitOne(v)
+                    }
+                    return emitOne(SymVal.UNKNOWN)
+                }
+                "getThread" -> {
+                    ctx.mayThrow = false
+                    val recv = args.firstOrNull()
+                    val mainLooper = ctx.statics[SYNTH_MAIN_LOOPER_FID]
+                    if (mainLooper != null && recv != null && recv.objId == mainLooper.objId) {
+                        val existing = ctx.statics[SYNTH_MAIN_THREAD_FID]
+                        if (existing != null && existing.objId >= 0 && existing.objId in ctx.heap) {
+                            return emitOne(existing)
+                        }
+                        val id = allocSiteId()
+                        ctx.heap = ctx.heap.put(id, HeapObj(concreteClassId = source.classIdOf("Ljava/lang/Thread;")))
+                        val v = SymVal.obj(id)
+                        ctx.statics = ctx.statics.put(SYNTH_MAIN_THREAD_FID, v)
+                        return emitOne(v)
+                    }
+                    val id = allocSiteId()
+                    ctx.heap = ctx.heap.put(id, HeapObj(concreteClassId = source.classIdOf("Ljava/lang/Thread;")))
+                    return emitOne(SymVal.obj(id))
+                }
+                "isCurrentThread" -> {
+                    ctx.mayThrow = false
+                    val recv = args.firstOrNull()
+                    val mainLooper = ctx.statics[SYNTH_MAIN_LOOPER_FID]
+                    if (mainLooper != null && recv != null && recv.objId == mainLooper.objId) {
+                        return emitOne(SymVal.intConst(if (isBgRoot) 0L else 1L))
+                    }
+                    return emitOne(SymVal.INT_UNKNOWN)
+                }
+            }
+        }
+        if (dc == "Ljava/lang/Thread;" && mn == "currentThread") {
+            ctx.mayThrow = false
+            val isBgRoot = source.methodMeta(rootMethodId).name in BACKGROUND_ROOT_METHODS
+            if (!isBgRoot) {
+                val existing = ctx.statics[SYNTH_MAIN_THREAD_FID]
+                if (existing != null && existing.objId >= 0 && existing.objId in ctx.heap) {
+                    return emitOne(existing)
+                }
+                val id = allocSiteId()
+                ctx.heap = ctx.heap.put(id, HeapObj(concreteClassId = source.classIdOf("Ljava/lang/Thread;")))
+                val v = SymVal.obj(id)
+                ctx.statics = ctx.statics.put(SYNTH_MAIN_THREAD_FID, v)
+                return emitOne(v)
+            }
+            val id = allocSiteId()
+            ctx.heap = ctx.heap.put(id, HeapObj(concreteClassId = source.classIdOf("Ljava/lang/Thread;")))
+            return emitOne(SymVal.obj(id))
+        }
+        if (dc == "Ljava/lang/Thread;" && mn == "getStackTrace") {
+            ctx.mayThrow = false
+            val id = allocSiteId()
+            ctx.heap = ctx.heap.put(
+                id,
+                HeapObj(concreteClassId = source.classIdOf("[Ljava/lang/StackTraceElement;"), arrayLength = 0)
+            )
+            return emitOne(SymVal.obj(id))
+        }
+        if (dc == "Ljava/lang/Thread;" && (mn == "interrupted" || mn == "isInterrupted")) {
+            ctx.mayThrow = false
+            return emitOne(SymVal.intConst(0L))
+        }
+        if (dc == "Ljava/lang/Thread;" && mn == "<init>") {
+            ctx.mayThrow = false
+            val recv = args.firstOrNull()
+            val target = args.getOrNull(1)
+            if (recv != null && target != null && target.objId >= 0) {
+                ctx.updateObj(recv.objId) { it.copy(fields = it.fields + ("\$target" to target)) }
+            }
+            return emitOne(SymVal.UNKNOWN)
+        }
+        if (dc == "Ljava/lang/Thread;" && mn == "join") {
+            ctx.mayThrow = false
+            val recv = args.firstOrNull()
+            val tObj = recv?.objId?.takeIf { it >= 0 }?.let { ctx.heap[it] }
+            if (recv != null && tObj != null &&
+                tObj.fields["\$started"]?.intVal == 1L &&
+                tObj.fields["\$joined"]?.intVal != 1L
+            ) {
+                val candidate = tObj.fields["\$target"] ?: recv
+                val targets = resolveDexTargetsOnReceiver(candidate, "run", ctx.heap)
+                if (targets.isNotEmpty()) {
+                    ctx.updateObj(recv.objId) { it.copy(fields = it.fields + ("\$joined" to SymVal.intConst(1L))) }
+                    return ModelOutcome.DispatchDex(targets, listOf(candidate), ctx.heap, ctx.statics, ctx.crypto, isThreadStart = false)
+                }
+            }
+            return emitOne(SymVal.UNKNOWN)
+        }
+        if (dc == "Ljava/lang/Thread;" &&
+            (mn == "setDaemon" || mn == "setName" || mn == "setPriority" || mn == "setContextClassLoader" ||
+                mn == "setUncaughtExceptionHandler" || mn == "getName" || mn == "getId" ||
+                mn == "getContextClassLoader" || mn == "isDaemon" || mn == "isAlive" ||
+                mn == "sleep" || mn == "yield")
+        ) {
+            ctx.mayThrow = false
+            return emitOne(
+                when (mn) {
+                    "getName" -> SymVal.strConst("Thread")
+                    "getId" -> SymVal.intConst(1L)
+                    "isDaemon", "isAlive" -> SymVal.BOOL_UNKNOWN
+                    else -> SymVal.UNKNOWN
+                }
+            )
+        }
+        if (dc == "Ljava/util/concurrent/FutureTask;") {
+            val recv = args.firstOrNull()
+            when (mn) {
+                "<init>" -> {
+                    ctx.mayThrow = false
+                    val task = args.getOrNull(1)
+                    if (recv != null && recv.objId >= 0 && task != null && task.objId >= 0) {
+                        ctx.updateObj(recv.objId) { it.copy(fields = it.fields + ("\$task" to task)) }
+                    }
+                    return emitOne(SymVal.UNKNOWN)
+                }
+                "run", "runAndReset" -> {
+                    val task = recv?.let { if (it.objId >= 0) ctx.heap[it.objId]?.fields?.get("\$task") else null }
+                    if (task != null) {
+                        val callTargets = resolveDexTargetsOnReceiver(task, "call", ctx.heap)
+                        val targets = if (callTargets.isNotEmpty()) callTargets else resolveDexTargetsOnReceiver(task, "run", ctx.heap)
+                        if (targets.isNotEmpty()) {
+                            return ModelOutcome.DispatchDex(targets, listOf(task), ctx.heap, ctx.statics, ctx.crypto)
+                        }
+                    }
+                    return emitOne(SymVal.UNKNOWN)
+                }
+            }
+        }
+        if ((dc == "Ljava/lang/Thread;" && mn == "start") ||
+            (dc == "Ljava/lang/Runtime;" && mn == "addShutdownHook") ||
+            (dc in EXECUTOR_CLASSES && (mn == "execute" || mn == "submit" || mn == "schedule" || mn == "scheduleAtFixedRate" || mn == "scheduleWithFixedDelay")) ||
+            (dc == "Ljava/util/concurrent/CompletableFuture;" && (mn == "runAsync" || mn == "supplyAsync")) ||
+            (dc == "Ljava/util/Timer;" && (mn == "schedule" || mn == "scheduleAtFixedRate")) ||
+            (dc == "Landroid/os/AsyncTask;" && isStaticInvoke && mn == "execute") ||
+            ((dc == "Landroid/os/Handler;" || dc == "Landroid/view/View;" || dc == "Landroid/app/Activity;") &&
+                (mn == "post" || mn == "postDelayed" || mn == "postAtFrontOfQueue" || mn == "postOnAnimation" ||
+                    mn == "postOnAnimationDelayed" || mn == "runOnUiThread"))
+        ) {
+            if (dc == "Ljava/lang/Thread;" && mn == "start") {
+                val r = args.firstOrNull()
+                if (r != null && r.objId >= 0) {
+                    ctx.updateObj(r.objId) { it.copy(fields = it.fields + ("\$started" to SymVal.intConst(1L))) }
+                }
+            }
+            val candidate = when {
+                dc == "Ljava/lang/Thread;" -> {
+                    val r = args.firstOrNull()
+                    val tgt = r?.let { if (it.objId >= 0) ctx.heap[it.objId]?.fields?.get("\$target") else null }
+                    tgt ?: r
+                }
+                dc == "Ljava/lang/Runtime;" && mn == "addShutdownHook" -> {
+                    val r = args.getOrNull(1)
+                    val tgt = r?.let { if (it.objId >= 0) ctx.heap[it.objId]?.fields?.get("\$target") else null }
+                    tgt ?: r
+                }
+                dc == "Ljava/util/concurrent/CompletableFuture;" || (dc == "Landroid/os/AsyncTask;" && isStaticInvoke) ->
+                    args.firstOrNull()
+                else -> args.getOrNull(1)
+            }
+            val methodToDispatch = when {
+                dc == "Ljava/util/concurrent/CompletableFuture;" && mn == "supplyAsync" -> "get"
+                else -> "run"
+            }
+            val targets = if (candidate != null) {
+                val primary = resolveDexTargetsOnReceiver(candidate, methodToDispatch, ctx.heap)
+                if (primary.isNotEmpty()) primary
+                else if (dc in EXECUTOR_CLASSES && (mn == "submit" || mn == "schedule")) {
+                    resolveDexTargetsOnReceiver(candidate, "call", ctx.heap)
+                } else EMPTY_INTS
+            } else EMPTY_INTS
+            if (targets.isNotEmpty() && candidate != null) {
+                val isAsyncThread = dc == "Ljava/lang/Thread;" || dc == "Ljava/lang/Runtime;" ||
+                    dc in EXECUTOR_CLASSES || dc == "Ljava/util/concurrent/CompletableFuture;" ||
+                    (dc == "Landroid/os/AsyncTask;" && isStaticInvoke)
+                return ModelOutcome.DispatchDex(targets, listOf(candidate), ctx.heap, ctx.statics, ctx.crypto, isThreadStart = isAsyncThread)
+            }
+            return emitOne(SymVal.UNKNOWN)
+        }
+        if (dc == "Landroid/os/AsyncTask;" && !isStaticInvoke && (mn == "execute" || mn == "executeOnExecutor")) {
+            val recv = args.firstOrNull()
+            val targets = resolveDexTargetsOnReceiver(recv, "doInBackground", ctx.heap)
+            if (targets.isNotEmpty() && recv != null) {
+                val callArgs = ArrayList<SymVal>(2)
+                callArgs.add(recv)
+                args.lastOrNull()?.takeIf { it != recv }?.let { callArgs.add(it) }
+                return ModelOutcome.DispatchDex(targets, callArgs, ctx.heap, ctx.statics, ctx.crypto)
+            }
+            return emitOne(SymVal.UNKNOWN)
+        }
+        if (dc == "Landroid/os/Handler;" && (mn == "sendMessage" || mn == "sendMessageDelayed" || mn == "dispatchMessage")) {
+            val recv = args.firstOrNull()
+            val msg = args.getOrNull(1) ?: SymVal.UNKNOWN
+            if (msg.objId >= 0) {
+                ctx.updateObj(msg.objId) { it.copy(flags = it.flags or ObjFlags.CARRY_FIELDS) }
+            }
+            val hcid = recv?.let { if (it.objId >= 0) ctx.heap[it.objId]?.concreteClassId ?: -1 else -1 } ?: -1
+            if (hcid >= 0 && source.isDefinedInDex(hcid)) {
+                ctx.published.add(ChannelStore.handlerMsgKey(hcid) to msg)
+                val targets = source.findMethodsByName(hcid, "handleMessage")
+                if (targets.isNotEmpty() && recv != null) {
+                    return ModelOutcome.DispatchDex(targets, listOf(recv, msg), ctx.heap, ctx.statics, ctx.crypto, publishedChannels = ctx.published)
+                }
+            }
+            return emitOne(SymVal.intConst(1L))
+        }
+        if (dc == "Landroid/os/Handler;") {
+            when (mn) {
+                "<init>" -> {
+                    ctx.mayThrow = false
+                    val recv = args.firstOrNull()
+                    val looperArg = if (params.firstOrNull() == "Landroid/os/Looper;") args.getOrNull(1) else null
+                    if (recv != null && recv.objId >= 0 && looperArg != null) {
+                        ctx.updateObj(recv.objId) { it.copy(fields = it.fields + ("\$looper" to looperArg)) }
+                    }
+                    return emitOne(SymVal.UNKNOWN)
+                }
+                "getLooper" -> {
+                    ctx.mayThrow = false
+                    val recv = args.firstOrNull()
+                    val stored = recv?.objId?.takeIf { it >= 0 }?.let { ctx.heap[it]?.fields?.get("\$looper") }
+                    if (stored != null) return emitOne(stored)
+                    val isBgRoot = source.methodMeta(rootMethodId).name in BACKGROUND_ROOT_METHODS
+                    if (!isBgRoot) {
+                        val existing = ctx.statics[SYNTH_MAIN_LOOPER_FID]
+                        if (existing != null && existing.objId >= 0 && existing.objId in ctx.heap) {
+                            return emitOne(existing)
+                        }
+                        val id = allocSiteId()
+                        ctx.heap = ctx.heap.put(id, HeapObj(concreteClassId = source.classIdOf("Landroid/os/Looper;")))
+                        val v = SymVal.obj(id)
+                        ctx.statics = ctx.statics.put(SYNTH_MAIN_LOOPER_FID, v)
+                        return emitOne(v)
+                    }
+                    return emitOne(SymVal.UNKNOWN)
+                }
+            }
+        }
+        if (dc == "Landroid/os/Messenger;") {
+            when (mn) {
+                "<init>" -> {
+                    val hArg = args.getOrNull(1)
+                    val isHandlerCtor = params.firstOrNull() == "Landroid/os/Handler;"
+                    val hcid = hArg?.let { if (it.objId >= 0) ctx.heap[it.objId]?.concreteClassId ?: -1 else -1 } ?: -1
+                    if (hcid >= 0 && (isHandlerCtor || source.isSubclassOf(hcid, "Landroid/os/Handler;"))) {
+                        val owners = enclosingOwnerClassIds(callerClassId, rootClassId)
+                        for (ownerId in owners) {
+                            channels.recordMessengerHandler(ownerId, hcid)
+                            ctx.channelBridges.add(ChannelStore.messengerServiceKey(ownerId) to ChannelStore.messengerKey(hcid))
+                        }
+                        ctx.updateObj(args[0].objId) { it.copy(fields = it.fields + ("\$handler" to hArg!!)) }
+                    }
+                    return emitOne(SymVal.UNKNOWN)
+                }
+                "getBinder" -> {
+                    val recv = args.firstOrNull()
+                    return emitOne(recv ?: SymVal.UNKNOWN)
+                }
+                "send" -> {
+                    val msg = args.getOrNull(1) ?: SymVal.UNKNOWN
+                    if (msg.objId >= 0) {
+                        ctx.updateObj(msg.objId) { it.copy(flags = it.flags or ObjFlags.CARRY_FIELDS) }
+                    }
+                    val recv = args.firstOrNull()
+                    val hArg = recv?.let { if (it.objId >= 0) ctx.heap[it.objId]?.fields?.get("\$handler") else null }
+                    val hcid = hArg?.let { if (it.objId >= 0) ctx.heap[it.objId]?.concreteClassId ?: -1 else -1 } ?: -1
+                    if (hcid >= 0) {
+                        ctx.published.add(ChannelStore.messengerKey(hcid) to msg)
+                    }
+                    val owners = enclosingOwnerClassIds(callerClassId, rootClassId)
+                    for (ownerId in owners) {
+                        ctx.published.add(ChannelStore.messengerCallerKey(ownerId) to msg)
+                        for (svcId in channels.boundServicesFor(ownerId)) {
+                            ctx.published.add(ChannelStore.messengerServiceKey(svcId) to msg)
+                            for (hid in channels.messengerHandlersFor(svcId)) {
+                                ctx.published.add(ChannelStore.messengerKey(hid) to msg)
+                            }
+                        }
+                    }
+                    return emitOne(SymVal.UNKNOWN)
+                }
+            }
+        }
+
+        if (dc == "Landroid/os/IBinder;" && mn == "queryLocalInterface" && args.size >= 2) {
+            val ifaceName = DomainOps.stringOf(args[1], ctx.heap)
+            if (!ifaceName.isNullOrEmpty()) {
+                val ifaceCid = source.classIdOf(DexBytecodeSource.javaToSmali(ifaceName))
+                if (ifaceCid >= 0 && source.isDefinedInDex(ifaceCid)) {
+                    val implVals = ArrayList<SymVal>(2)
+                    for (cid in source.dexClassIds) {
+                        val meta = source.classMeta(cid)
+                        if ((meta.accessFlags and 0x0600) != 0) continue
+                        if (!source.isSubclassOfId(cid, ifaceCid)) continue
+                        if (!source.isSubclassOf(cid, "Landroid/os/Binder;")) continue
+                        val oid = allocSiteId()
+                        var fields = emptyMap<String, SymVal>()
+                        val this0Fid = meta.fieldIds.firstOrNull {
+                            val fm = source.fieldMeta(it)
+                            !fm.isStatic && fm.name == "this\$0" && source.isDefinedInDex(fm.typeId)
+                        }
+                        if (this0Fid != null) {
+                            val outerCid = source.fieldMeta(this0Fid).typeId
+                            val outerOid = allocSiteId()
+                            ctx.heap = ctx.heap.put(outerOid, HeapObj(concreteClassId = outerCid))
+                            fields = mapOf("this\$0" to SymVal.obj(outerOid))
+                        }
+                        ctx.heap = ctx.heap.put(oid, HeapObj(concreteClassId = cid, fields = fields))
+                        implVals.add(SymVal.obj(oid))
+                    }
+                    if (implVals.isNotEmpty()) return emitMany(implVals)
+                }
+            }
+            return emitOne(SymVal.NULL)
+        }
+
+        if (dc == "Landroid/location/LocationManager;") {
+            if (mn == "getLastKnownLocation") {
+                val locCid = if (locationClassId >= 0) locationClassId else source.classIdOf("Landroid/location/Location;")
+                val oid = allocSiteId()
+                ctx.heap = ctx.heap.put(oid, HeapObj(concreteClassId = locCid))
+                return emitOne(SymVal.obj(oid))
+            }
+            if (mn == "requestLocationUpdates" || mn == "requestSingleUpdate") {
+                if (args.firstOrNull()?.isDefNonNull == true) ctx.mayThrow = false
+                for (i in 1 until args.size) {
+                    val pDesc = params.getOrNull(i - 1) ?: continue
+                    if (pDesc == "Landroid/location/LocationListener;") {
+                        val listener = args[i]
+                        if (!listener.isDefNull && listener.objId >= 0) {
+                            val lcid = ctx.heap[listener.objId]?.concreteClassId ?: -1
+                            if (lcid >= 0 && source.isDefinedInDex(lcid)) {
+                                ctx.registeredCallbacks.add(ModelOutcome.RegisteredCallback(lcid, listener.objId, "onLocationChanged"))
+                            }
+                        }
+                    }
+                }
+                return emitOne(SymVal.UNKNOWN)
+            }
+        }
+
+        return null
+    }
+
+    private fun modelStreamsAndNetwork(
+        dc: String,
+        mn: String,
+        params: Array<String>,
+        args: List<SymVal>,
+        ctx: CallCtx,
+        allocSiteId: () -> Int,
+        emitOne: (SymVal) -> ModelOutcome
+    ): ModelOutcome? {
+        if (dc == "Landroid/util/Log;") {
+            ctx.mayThrow = false
+            return when (mn) {
+                "isLoggable" -> {
+                    val level = args.getOrNull(1)?.intVal
+                    emitOne(SymVal.intConst(if (level != null && level >= 4L) 1L else 0L))
+                }
+                "v", "d", "i", "w", "e", "wtf", "println" -> emitOne(SymVal.intConst(0L))
+                "getStackTraceString" -> emitOne(SymVal.strConst(""))
+                else -> emitOne(SymVal.UNKNOWN)
+            }
+        }
+        if (dc == "Ljava/util/logging/Logger;") {
+            ctx.mayThrow = false
+            return when (mn) {
+                "getLogger", "getAnonymousLogger", "getGlobal" -> {
+                    val id = allocSiteId()
+                    ctx.heap = ctx.heap.put(id, HeapObj(source.internClassId(dc)))
+                    emitOne(SymVal.obj(id))
+                }
+                "isLoggable" -> emitOne(SymVal.intConst(0L))
+                "getLevel", "getParent" -> emitOne(SymVal.NULL)
+                "getName" -> emitOne(SymVal.NON_NULL_UNKNOWN)
+                else -> emitOne(SymVal.UNKNOWN)
+            }
+        }
+        if (dc == "Ljava/util/regex/Pattern;") {
+            when (mn) {
+                "compile" -> {
+                    val regexStr = DomainOps.exactStringOf(args.getOrNull(0), ctx.heap)
+                    val flags = args.getOrNull(1)?.intVal?.toInt() ?: 0
+                    val id = allocSiteId()
+                    val fields = HashMap<String, SymVal>(2)
+                    if (regexStr != null) {
+                        val compiled = runCatching { java.util.regex.Pattern.compile(regexStr, flags) }.getOrNull()
+                        if (compiled != null) ctx.mayThrow = false
+                        fields["\$regex"] = SymVal.strConst(regexStr)
+                    }
+                    fields["\$flags"] = SymVal.intConst(flags.toLong())
+                    ctx.heap = ctx.heap.put(id, HeapObj(source.internClassId(dc), fields = fields, stringContent = regexStr))
+                    return emitOne(SymVal.obj(id))
+                }
+                "pattern", "toString" -> {
+                    if (args.firstOrNull()?.isDefNonNull == true) ctx.mayThrow = false
+                    val r = args.firstOrNull()?.objId?.takeIf { it >= 0 }?.let { ctx.heap[it]?.fields?.get("\$regex") }
+                    return emitOne(r ?: SymVal.NON_NULL_UNKNOWN)
+                }
+                "flags" -> {
+                    if (args.firstOrNull()?.isDefNonNull == true) ctx.mayThrow = false
+                    val f = args.firstOrNull()?.objId?.takeIf { it >= 0 }?.let { ctx.heap[it]?.fields?.get("\$flags") }
+                    return emitOne(f ?: SymVal.INT_UNKNOWN)
+                }
+                "matcher" -> {
+                    val recv = args.firstOrNull()
+                    val inputVal = args.getOrNull(1)
+                    if (recv?.isDefNonNull == true && inputVal?.isDefNonNull == true) ctx.mayThrow = false
+                    val patObj = recv?.objId?.takeIf { it >= 0 }?.let { ctx.heap[it] }
+                    val fields = HashMap<String, SymVal>(4)
+                    patObj?.fields?.get("\$regex")?.let { fields["\$regex"] = it }
+                    patObj?.fields?.get("\$flags")?.let { fields["\$flags"] = it }
+                    if (inputVal != null) fields["\$input"] = inputVal
+                    fields["\$findPos"] = SymVal.intConst(0L)
+                    val id = allocSiteId()
+                    ctx.heap = ctx.heap.put(
+                        id,
+                        HeapObj(
+                            concreteClassId = source.internClassId("Ljava/util/regex/Matcher;"),
+                            fields = fields,
+                            taint = DomainOps.combinedTaint(inputVal, ctx.heap),
+                            sourceTags = DomainOps.combinedSourceTags(inputVal, ctx.heap)
+                        )
+                    )
+                    return emitOne(SymVal.obj(id))
+                }
+                "matches" -> {
+                    val regexStr = DomainOps.exactStringOf(args.getOrNull(0), ctx.heap)
+                    val inputStr = DomainOps.exactStringOf(args.getOrNull(1), ctx.heap)
+                    if (regexStr != null && inputStr != null && regexStr.length <= 1024 && inputStr.length <= 8192) {
+                        val m = runCatching { java.util.regex.Pattern.matches(regexStr, inputStr) }.getOrNull()
+                        if (m != null) {
+                            ctx.mayThrow = false
+                            return emitOne(SymVal.intConst(if (m) 1L else 0L))
+                        }
+                    }
+                    return emitOne(SymVal.BOOL_UNKNOWN)
+                }
+                "split" -> {
+                    val recv = args.firstOrNull()
+                    val inputVal = args.getOrNull(1)
+                    val patObj = recv?.objId?.takeIf { it >= 0 }?.let { ctx.heap[it] }
+                    val regexStr = patObj?.fields?.get("\$regex")?.strVal
+                    val flags = patObj?.fields?.get("\$flags")?.intVal?.toInt() ?: 0
+                    val inputStr = DomainOps.exactStringOf(inputVal, ctx.heap)
+                    val limit = args.getOrNull(2)?.intVal?.toInt() ?: 0
+                    val t = DomainOps.combinedTaint(inputVal, ctx.heap)
+                    val tags = DomainOps.combinedSourceTags(inputVal, ctx.heap)
+                    val id = allocSiteId()
+                    var elems = PersistentIntMap.empty<SymVal>()
+                    var len: Int? = null
+                    if (regexStr != null && inputStr != null && regexStr.length <= 1024 && inputStr.length <= 8192) {
+                        val parts = runCatching { java.util.regex.Pattern.compile(regexStr, flags).split(inputStr, limit) }.getOrNull()
+                        if (parts != null) {
+                            ctx.mayThrow = false
+                            len = parts.size
+                            for (k in parts.indices) elems = elems.put(k, SymVal.strConst(parts[k], t).copy(sourceTags = tags))
+                        }
+                    }
+                    ctx.heap = ctx.heap.put(
+                        id,
+                        HeapObj(
+                            concreteClassId = source.classIdOf("[Ljava/lang/String;"),
+                            arrayElems = elems,
+                            arrayUnknown = if (len == null) SymVal(nullness = Nullness.NON_NULL, taint = t, sourceTags = tags) else null,
+                            arrayLength = len,
+                            taint = t,
+                            sourceTags = tags,
+                            flags = if (len != null) ObjFlags.FRESH_LOCAL_NEW else 0
+                        )
+                    )
+                    return emitOne(SymVal.obj(id, t).copy(sourceTags = tags))
+                }
+            }
+        }
+        if (dc == "Ljava/util/regex/Matcher;") {
+            val recv = args.firstOrNull()
+            val mObj = recv?.objId?.takeIf { it >= 0 }?.let { ctx.heap[it] }
+            val regexStr = mObj?.fields?.get("\$regex")?.strVal
+            val flags = mObj?.fields?.get("\$flags")?.intVal?.toInt() ?: 0
+            val inputVal = mObj?.fields?.get("\$input")
+            val inputStr = DomainOps.exactStringOf(inputVal, ctx.heap)
+            val t = DomainOps.combinedTaint(inputVal, ctx.heap) or (mObj?.taint ?: 0L)
+            val tags = DomainOps.combinedSourceTags(inputVal, ctx.heap) + (mObj?.sourceTags.orEmpty())
+            when (mn) {
+                "matches", "find", "lookingAt" -> {
+                    if (recv?.isDefNonNull == true && (mn != "find" || args.size == 1)) ctx.mayThrow = false
+                    if (regexStr != null && inputStr != null && regexStr.length <= 1024 && inputStr.length <= 8192) {
+                        val explicitStart = if (mn == "find" && args.size >= 2) args[1].intVal?.toInt() else null
+                        val startPos = explicitStart ?: mObj.fields["\$findPos"]?.intVal?.toInt() ?: 0
+                        val outcome = runCatching {
+                            val m = java.util.regex.Pattern.compile(regexStr, flags).matcher(inputStr)
+                            val ok = when (mn) {
+                                "matches" -> m.matches()
+                                "lookingAt" -> m.lookingAt()
+                                else -> if (startPos in 0..inputStr.length) m.find(startPos) else false
+                            }
+                            if (ok) {
+                                val groups = ArrayList<SymVal>(m.groupCount() + 1)
+                                for (g in 0..m.groupCount()) {
+                                    val gs = m.group(g)
+                                    groups.add(if (gs != null) SymVal.strConst(gs, t).copy(sourceTags = tags) else SymVal.NULL)
+                                }
+                                Triple(true, groups, m.end())
+                            } else {
+                                Triple(false, emptyList<SymVal>(), inputStr.length + 1)
+                            }
+                        }.getOrNull()
+                        if (outcome != null && recv.objId >= 0) {
+                            ctx.mayThrow = false
+                            val (ok, groups, nextPos) = outcome
+                            ctx.updateObj(recv.objId) { o ->
+                                o.copy(
+                                    listEntries = groups,
+                                    listUnknown = null,
+                                    fields = o.fields + ("\$findPos" to SymVal.intConst(nextPos.toLong())) + ("\$matched" to SymVal.intConst(if (ok) 1L else 0L))
+                                )
+                            }
+                            return emitOne(SymVal.intConst(if (ok) 1L else 0L))
+                        }
+                    }
+                    return emitOne(SymVal.BOOL_UNKNOWN)
+                }
+                "group" -> {
+                    val idx = if (params.size == 1 && params[0] == "I") args.getOrNull(1)?.intVal?.toInt() else 0
+                    if (mObj != null && mObj.fields["\$matched"]?.intVal == 1L && idx != null && idx in mObj.listEntries.indices) {
+                        ctx.mayThrow = false
+                        return emitOne(mObj.listEntries[idx])
+                    }
+                    return emitOne(SymVal(nullness = Nullness.MAYBE_NULL, taint = t, sourceTags = tags))
+                }
+                "groupCount" -> {
+                    if (recv?.isDefNonNull == true) ctx.mayThrow = false
+                    if (mObj != null && mObj.listEntries.isNotEmpty()) {
+                        return emitOne(SymVal.intConst((mObj.listEntries.size - 1).toLong()))
+                    }
+                    return emitOne(SymVal.NON_NEG_INT)
+                }
+                "replaceAll", "replaceFirst" -> {
+                    val repArg = args.getOrNull(1)
+                    val repStr = DomainOps.exactStringOf(repArg, ctx.heap)
+                    val outTaint = t or DomainOps.combinedTaint(repArg, ctx.heap)
+                    val outTags = tags + DomainOps.combinedSourceTags(repArg, ctx.heap)
+                    if (regexStr != null && inputStr != null && repStr != null && regexStr.length <= 1024 && inputStr.length <= 8192) {
+                        val replaced = runCatching {
+                            val m = java.util.regex.Pattern.compile(regexStr, flags).matcher(inputStr)
+                            if (mn == "replaceAll") m.replaceAll(repStr) else m.replaceFirst(repStr)
+                        }.getOrNull()
+                        if (replaced != null) {
+                            ctx.mayThrow = false
+                            return emitOne(SymVal.strConst(replaced, outTaint).copy(sourceTags = outTags))
+                        }
+                    }
+                    return emitOne(SymVal(nullness = Nullness.NON_NULL, taint = outTaint, sourceTags = outTags))
+                }
+                "reset" -> {
+                    if (recv?.isDefNonNull == true) ctx.mayThrow = false
+                    if (recv != null && recv.objId >= 0) {
+                        val newInput = if (args.size >= 2) args[1] else null
+                        ctx.updateObj(recv.objId) { o ->
+                            var f = o.fields + ("\$findPos" to SymVal.intConst(0L)) + ("\$matched" to SymVal.intConst(0L))
+                            if (newInput != null) f = f + ("\$input" to newInput)
+                            o.copy(fields = f, listEntries = emptyList())
+                        }
+                    }
+                    return emitOne(recv ?: SymVal.NON_NULL_UNKNOWN)
+                }
+            }
+        }
+        if (dc == "Landroid/content/pm/PackageManager\$PackageInfoFlags;") {
+            if (mn == "of") {
+                ctx.mayThrow = false
+                val id = allocSiteId()
+                ctx.heap = ctx.heap.put(
+                    id,
+                    HeapObj(source.internClassId(dc), fields = mapOf("\$val" to (args.getOrNull(0) ?: SymVal.intConst(0L))))
+                )
+                return emitOne(SymVal.obj(id))
+            }
+        }
+        if (dc == "Landroid/content/pm/PackageManager;") {
+            when (mn) {
+                "getPackageInfo" -> {
+                    val pkgArg = DomainOps.stringOf(args.getOrNull(1), ctx.heap)
+                    val selfPkg = resources.manifest.packageName
+                    val isSelf = pkgArg == null || pkgArg == selfPkg
+                    if (isSelf) {
+                        ctx.mayThrow = false
+                        val id = allocSiteId()
+                        val fields = HashMap<String, SymVal>(4)
+                        if (selfPkg.isNotEmpty()) fields["packageName"] = SymVal.strConst(selfPkg)
+                        resources.appVersionName?.let { fields["versionName"] = SymVal.strConst(it) }
+                        resources.appVersionCode?.let { fields["versionCode"] = SymVal.intConst(it) }
+                        ctx.heap = ctx.heap.put(
+                            id,
+                            HeapObj(
+                                concreteClassId = source.internClassId("Landroid/content/pm/PackageInfo;"),
+                                fields = fields,
+                                flags = ObjFlags.FRESH_LOCAL_NEW
+                            )
+                        )
+                        return emitOne(SymVal.obj(id))
+                    }
+                }
+            }
+        }
+        if (dc == "Ljava/io/ByteArrayOutputStream;") {
+            val recv = args.firstOrNull()
+            when (mn) {
+                "<init>" -> {
+                    if (params.isEmpty()) ctx.mayThrow = false
+                    return emitOne(SymVal.UNKNOWN)
+                }
+                "write" -> {
+                    val data = args.getOrNull(1)
+                    val t = DomainOps.combinedTaint(data, ctx.heap)
+                    val tags = DomainOps.combinedSourceTags(data, ctx.heap)
+                    val s = DomainOps.stringOf(data, ctx.heap)
+                    ctx.updateObj(recv?.objId ?: -1) {
+                        it.copy(stringContent = s ?: it.stringContent, taint = it.taint or t, sourceTags = it.sourceTags + tags)
+                    }
+                    return emitOne(SymVal.UNKNOWN)
+                }
+                "toByteArray" -> {
+                    if (recv?.isDefNonNull == true) ctx.mayThrow = false
+                    val id = allocSiteId()
+                    val recvObj = recv?.let { if (it.objId >= 0) ctx.heap[it.objId] else null }
+                    val serVal = recvObj?.fields?.get("\$serialized")
+                    val t = DomainOps.combinedTaint(recv, ctx.heap)
+                    val tags = DomainOps.combinedSourceTags(recv, ctx.heap)
+                    ctx.heap = ctx.heap.put(
+                        id,
+                        HeapObj(
+                            source.classIdOf("[B"),
+                            fields = if (serVal != null) mapOf("\$serialized" to serVal) else emptyMap(),
+                            taint = t,
+                            sourceTags = tags,
+                            stringContent = DomainOps.stringOf(recv, ctx.heap)
+                        )
+                    )
+                    return emitOne(SymVal.obj(id, t).copy(sourceTags = tags))
+                }
+                "toString" -> {
+                    val s = DomainOps.stringOf(recv, ctx.heap)
+                    val t = DomainOps.combinedTaint(recv, ctx.heap)
+                    val tags = DomainOps.combinedSourceTags(recv, ctx.heap)
+                    return emitOne(if (s != null) SymVal.strConst(s, t).copy(sourceTags = tags) else SymVal(nullness = Nullness.NON_NULL, taint = t, sourceTags = tags))
+                }
+            }
+        }
+        if (dc == "Ljava/util/Formatter;") {
+            val recv = args.firstOrNull()
+            when (mn) {
+                "<init>" -> {
+                    val app = args.getOrNull(1)
+                    if (app != null) ctx.updateObj(recv?.objId ?: -1) { it.copy(fields = it.fields + ("\$appendable" to app)) }
+                    return emitOne(SymVal.UNKNOWN)
+                }
+                "format" -> {
+                    var t = 0L
+                    val tags = LinkedHashSet<String>()
+                    for (k in 1 until args.size) {
+                        t = t or DomainOps.combinedTaint(args[k], ctx.heap)
+                        tags.addAll(DomainOps.combinedSourceTags(args[k], ctx.heap))
+                    }
+                    if (recv != null && recv.objId >= 0) {
+                        ctx.updateObj(recv.objId) { it.copy(taint = it.taint or t, sourceTags = it.sourceTags + tags) }
+                        val appObj = ctx.heap[recv.objId]?.fields?.get("\$appendable")
+                        if (appObj != null && appObj.objId >= 0) {
+                            ctx.updateObj(appObj.objId) { it.copy(taint = it.taint or t, sourceTags = it.sourceTags + tags) }
+                        }
+                    }
+                    return emitOne(recv ?: SymVal.UNKNOWN)
+                }
+                "toString" -> return emitOne(
+                    SymVal(nullness = Nullness.NON_NULL, taint = DomainOps.combinedTaint(recv, ctx.heap), sourceTags = DomainOps.combinedSourceTags(recv, ctx.heap))
+                )
+            }
+        }
+        if (dc == "Ljava/net/IDN;") {
+            when (mn) {
+                "toASCII", "toUnicode" -> {
+                    val s = DomainOps.stringOf(args.getOrNull(0), ctx.heap)
+                    val flag = args.getOrNull(1)?.intVal?.toInt() ?: 0
+                    val t = DomainOps.combinedTaint(args.getOrNull(0), ctx.heap)
+                    val tags = DomainOps.combinedSourceTags(args.getOrNull(0), ctx.heap)
+                    if (s != null) {
+                        val converted = try {
+                            if (mn == "toASCII") java.net.IDN.toASCII(s, flag) else java.net.IDN.toUnicode(s, flag)
+                        } catch (_: IllegalArgumentException) {
+                            return ModelOutcome.Throws(source.internClassId("Ljava/lang/IllegalArgumentException;"), ctx.heap, ctx.statics, ctx.crypto)
+                        }
+                        ctx.mayThrow = false
+                        return emitOne(SymVal.strConst(converted, t).copy(sourceTags = tags))
+                    }
+                    return emitOne(SymVal(nullness = Nullness.NON_NULL, taint = t, sourceTags = tags))
+                }
+            }
+        }
+        if (dc == "Ljava/net/InetAddress;") {
+            when (mn) {
+                "getByName", "getAllByName" -> {
+                    val hostArg = args.getOrNull(0)
+                    val hostStr = DomainOps.stringOf(hostArg, ctx.heap)
+                    val addrId = allocSiteId()
+                    val addrFields = if (hostStr != null) mapOf("\$host" to SymVal.strConst(hostStr)) else emptyMap()
+                    ctx.heap = ctx.heap.put(addrId, HeapObj(source.classIdOf("Ljava/net/InetAddress;"), fields = addrFields, stringContent = hostStr))
+                    if (mn == "getByName") {
+                        return emitOne(SymVal.obj(addrId))
+                    }
+                    val arrId = allocSiteId()
+                    ctx.heap = ctx.heap.put(
+                        arrId,
+                        HeapObj(
+                            concreteClassId = source.classIdOf("[Ljava/net/InetAddress;"),
+                            arrayElems = PersistentIntMap.empty<SymVal>().put(0, SymVal.obj(addrId)),
+                            arrayLength = 1,
+                            flags = ObjFlags.FRESH_LOCAL_NEW
+                        )
+                    )
+                    return emitOne(SymVal.obj(arrId))
+                }
+                "getHostName", "getCanonicalHostName", "getHostAddress" -> {
+                    ctx.mayThrow = false
+                    val h = args.firstOrNull()?.objId?.takeIf { it >= 0 }?.let { ctx.heap[it]?.fields?.get("\$host") }
+                    return emitOne(h ?: SymVal.NON_NULL_UNKNOWN)
+                }
+            }
+        }
+        if (dc == "Ljava/net/Proxy;") {
+            when (mn) {
+                "<init>" -> {
+                    val recv = args.firstOrNull()
+                    if (recv != null && recv.objId >= 0) {
+                        val typeArg = args.getOrNull(1)
+                        val addrArg = args.getOrNull(2)
+                        ctx.updateOrCreateObj(recv.objId, source.classIdOf(dc)) { obj ->
+                            var f = obj.fields
+                            if (typeArg != null) f = f + ("\$proxyType" to typeArg)
+                            if (addrArg != null) f = f + ("\$proxyAddr" to addrArg)
+                            obj.copy(fields = f)
+                        }
+                    }
+                    return emitOne(SymVal.UNKNOWN)
+                }
+                "type" -> {
+                    ctx.mayThrow = false
+                    val tVal = args.firstOrNull()?.objId?.takeIf { it >= 0 }?.let { ctx.heap[it]?.fields?.get("\$proxyType") }
+                    if (tVal != null) return emitOne(tVal)
+                    val id = allocSiteId()
+                    ctx.heap = ctx.heap.put(
+                        id,
+                        HeapObj(
+                            concreteClassId = source.internClassId("Ljava/net/Proxy\$Type;"),
+                            fields = mapOf("\$enumName" to SymVal.strConst("DIRECT"), "\$enumOrdinal" to SymVal.intConst(0L)),
+                            stringContent = "DIRECT"
+                        )
+                    )
+                    return emitOne(SymVal.obj(id))
+                }
+                "address" -> {
+                    ctx.mayThrow = false
+                    val aVal = args.firstOrNull()?.objId?.takeIf { it >= 0 }?.let { ctx.heap[it]?.fields?.get("\$proxyAddr") }
+                    return emitOne(aVal ?: SymVal.NULL)
+                }
+            }
+        }
+        if (dc == "Ljava/net/ProxySelector;") {
+            when (mn) {
+                "getDefault" -> {
+                    ctx.mayThrow = false
+                    val id = allocSiteId()
+                    ctx.heap = ctx.heap.put(id, HeapObj(source.internClassId(dc)))
+                    return emitOne(SymVal.obj(id))
+                }
+                "select" -> {
+                    ctx.mayThrow = false
+                    val existingNoProxy = ctx.statics[SYNTH_PROXY_NO_PROXY_FID]
+                    val proxyVal = if (existingNoProxy != null && existingNoProxy.objId >= 0 && existingNoProxy.objId in ctx.heap) {
+                        existingNoProxy
+                    } else {
+                        val existingDirect = ctx.statics[SYNTH_PROXY_TYPE_DIRECT_FID]
+                        val directVal = if (existingDirect != null && existingDirect.objId >= 0 && existingDirect.objId in ctx.heap) {
+                            existingDirect
+                        } else {
+                            val typeId = allocSiteId()
+                            ctx.heap = ctx.heap.put(
+                                typeId,
+                                HeapObj(
+                                    concreteClassId = source.internClassId("Ljava/net/Proxy\$Type;"),
+                                    fields = mapOf("\$enumName" to SymVal.strConst("DIRECT"), "\$enumOrdinal" to SymVal.intConst(0L)),
+                                    stringContent = "DIRECT"
+                                )
+                            )
+                            SymVal.obj(typeId).also { ctx.statics = ctx.statics.put(SYNTH_PROXY_TYPE_DIRECT_FID, it) }
+                        }
+                        val proxyId = allocSiteId()
+                        ctx.heap = ctx.heap.put(
+                            proxyId,
+                            HeapObj(
+                                concreteClassId = source.internClassId("Ljava/net/Proxy;"),
+                                fields = mapOf("\$proxyType" to directVal)
+                            )
+                        )
+                        SymVal.obj(proxyId).also { ctx.statics = ctx.statics.put(SYNTH_PROXY_NO_PROXY_FID, it) }
+                    }
+                    val listId = allocSiteId()
+                    ctx.heap = ctx.heap.put(
+                        listId,
+                        HeapObj(
+                            concreteClassId = source.classIdOf("Ljava/util/List;"),
+                            listEntries = listOf(proxyVal)
+                        )
+                    )
+                    return emitOne(SymVal.obj(listId))
+                }
+            }
+        }
+        if (dc == "Ljava/net/InetSocketAddress;") {
+            val recv = args.firstOrNull()
+            when (mn) {
+                "<init>" -> {
+                    if (recv != null && recv.objId >= 0) {
+                        val host = when (params.firstOrNull()) {
+                            "Ljava/lang/String;" -> DomainOps.stringOf(args.getOrNull(1), ctx.heap)
+                            "Ljava/net/InetAddress;" -> args.getOrNull(1)?.objId?.takeIf { it >= 0 }?.let {
+                                ctx.heap[it]?.fields?.get("\$host")?.strVal ?: ctx.heap[it]?.stringContent
+                            }
+                            else -> null
+                        }
+                        val addrArg = if (params.firstOrNull() == "Ljava/net/InetAddress;") args.getOrNull(1) else null
+                        val port = args.lastOrNull()?.intVal
+                        ctx.updateOrCreateObj(recv.objId, source.classIdOf(dc)) { obj ->
+                            var f = obj.fields
+                            if (host != null) f = f + ("\$host" to SymVal.strConst(host))
+                            if (addrArg != null) f = f + ("\$addr" to addrArg)
+                            if (port != null) f = f + ("\$port" to SymVal.intConst(port))
+                            obj.copy(fields = f)
+                        }
+                        if (port != null && port in 0L..65535L) ctx.mayThrow = false
+                    }
+                    return emitOne(SymVal.UNKNOWN)
+                }
+                "createUnresolved" -> {
+                    val host = DomainOps.stringOf(args.getOrNull(0), ctx.heap)
+                    val port = args.getOrNull(1)?.intVal
+                    val id = allocSiteId()
+                    val f = HashMap<String, SymVal>(2)
+                    if (host != null) f["\$host"] = SymVal.strConst(host)
+                    if (port != null) f["\$port"] = SymVal.intConst(port)
+                    if (host != null && port != null && port in 0L..65535L) ctx.mayThrow = false
+                    ctx.heap = ctx.heap.put(id, HeapObj(source.classIdOf(dc), fields = f))
+                    return emitOne(SymVal.obj(id))
+                }
+                "getHostString", "getHostName" -> {
+                    if (recv?.isDefNonNull == true) ctx.mayThrow = false
+                    val h = recv?.objId?.takeIf { it >= 0 }?.let { ctx.heap[it]?.fields?.get("\$host") }
+                    return emitOne(h ?: SymVal.UNKNOWN)
+                }
+                "getAddress" -> {
+                    if (recv?.isDefNonNull == true) ctx.mayThrow = false
+                    val obj = recv?.objId?.takeIf { it >= 0 }?.let { ctx.heap[it] }
+                    val existing = obj?.fields?.get("\$addr")
+                    if (existing != null) return emitOne(existing)
+                    val h = obj?.fields?.get("\$host")?.strVal
+                    if (h != null) {
+                        val id = allocSiteId()
+                        ctx.heap = ctx.heap.put(
+                            id,
+                            HeapObj(
+                                concreteClassId = source.internClassId("Ljava/net/InetAddress;"),
+                                fields = mapOf("\$host" to SymVal.strConst(h)),
+                                stringContent = h
+                            )
+                        )
+                        return emitOne(SymVal.obj(id))
+                    }
+                    return emitOne(SymVal.NULL)
+                }
+                "getPort" -> {
+                    if (recv?.isDefNonNull == true) ctx.mayThrow = false
+                    val p = recv?.objId?.takeIf { it >= 0 }?.let { ctx.heap[it]?.fields?.get("\$port") }
+                    return emitOne(p ?: SymVal.NON_NEG_INT)
+                }
+                "isUnresolved" -> {
+                    if (recv?.isDefNonNull == true) ctx.mayThrow = false
+                    val obj = recv?.objId?.takeIf { it >= 0 }?.let { ctx.heap[it] }
+                    return emitOne(SymVal.intConst(if (obj?.fields?.containsKey("\$addr") == true) 0L else 1L))
+                }
+            }
+        }
+        if ((dc == "Ljava/net/Socket;" || dc == "Ljavax/net/ssl/SSLSocket;") && (mn == "<init>" || mn == "connect")) {
+            val recv = args.firstOrNull()
+            if (recv != null && recv.objId >= 0) {
+                if (recv.isDefNonNull && (mn == "<init>" || args.getOrNull(1)?.isDefNonNull == true)) {
+                    ctx.mayThrow = false
+                }
+                var host: String? = null
+                var port: Long? = null
+                if (mn == "<init>" && args.size >= 3) {
+                    host = DomainOps.stringOf(args[1], ctx.heap)
+                        ?: args[1].objId.takeIf { it >= 0 }?.let { ctx.heap[it]?.fields?.get("\$host")?.strVal }
+                    port = args[2].intVal
+                } else if (mn == "connect" && args.size >= 2) {
+                    val epObj = args[1].objId.takeIf { it >= 0 }?.let { ctx.heap[it] }
+                    host = epObj?.fields?.get("\$host")?.strVal
+                    port = epObj?.fields?.get("\$port")?.intVal
+                }
+                val isTls = dc == "Ljavax/net/ssl/SSLSocket;"
+                ctx.updateOrCreateObj(recv.objId, source.classIdOf(dc)) { obj ->
+                    var f = obj.fields
+                    if (host != null) f = f + ("\$host" to SymVal.strConst(host))
+                    if (port != null) f = f + ("\$port" to SymVal.intConst(port))
+                    if (isTls) f = f + ("\$isTls" to SymVal.intConst(1L))
+                    obj.copy(fields = f)
+                }
+            }
+            return emitOne(SymVal.UNKNOWN)
+        }
+        if (dc == "Lorg/json/JSONObject;" || dc == "Lorg/json/JSONArray;") {
+            val recv = args.firstOrNull()
+            when {
+                mn == "<init>" && args.size >= 2 -> {
+                    val t = DomainOps.combinedTaint(args[1], ctx.heap)
+                    val tags = DomainOps.combinedSourceTags(args[1], ctx.heap)
+                    ctx.updateObj(recv?.objId ?: -1) { it.copy(taint = it.taint or t, sourceTags = it.sourceTags + tags) }
+                    return emitOne(SymVal.UNKNOWN)
+                }
+                (mn == "put" || mn == "putOpt" || mn == "accumulate") && args.size >= 2 -> {
+                    val v = args.last()
+                    val t = DomainOps.combinedTaint(v, ctx.heap)
+                    val tags = DomainOps.combinedSourceTags(v, ctx.heap)
+                    val key = if (dc.endsWith("JSONObject;") && args.size >= 3) DomainOps.stringOf(args[1], ctx.heap) else null
+                    ctx.updateObj(recv?.objId ?: -1) { obj ->
+                        val m = if (key != null) obj.mapEntries + (key to v) else obj.mapEntries
+                        obj.copy(mapEntries = m, taint = obj.taint or t, sourceTags = obj.sourceTags + tags)
+                    }
+                    return emitOne(recv ?: SymVal.UNKNOWN)
+                }
+                (mn.startsWith("get") || mn.startsWith("opt")) && args.size >= 2 -> {
+                    val key = DomainOps.stringOf(args[1], ctx.heap)
+                    val obj = recv?.let { if (it.objId >= 0) ctx.heap[it.objId] else null }
+                    val mv = if (key != null) obj?.mapEntries?.get(key) else null
+                    return emitOne(mv ?: SymVal(taint = obj?.taint ?: 0L, sourceTags = obj?.sourceTags.orEmpty()))
+                }
+                mn == "toString" -> return emitOne(
+                    SymVal(nullness = Nullness.NON_NULL, taint = DomainOps.combinedTaint(recv, ctx.heap), sourceTags = DomainOps.combinedSourceTags(recv, ctx.heap))
+                )
+            }
+        }
+        if (dc.startsWith("Lorg/apache/http/")) {
+            val recv = args.firstOrNull()
+            when {
+                dc == "Lorg/apache/http/message/BasicNameValuePair;" && mn == "<init>" && args.size >= 3 -> {
+                    val t = DomainOps.combinedTaint(args[1], ctx.heap) or DomainOps.combinedTaint(args[2], ctx.heap)
+                    val tags = DomainOps.combinedSourceTags(args[1], ctx.heap) + DomainOps.combinedSourceTags(args[2], ctx.heap)
+                    ctx.updateObj(recv?.objId ?: -1) {
+                        it.copy(
+                            fields = it.fields + ("\$name" to args[1]) + ("\$value" to args[2]),
+                            taint = it.taint or t,
+                            sourceTags = it.sourceTags + tags
+                        )
+                    }
+                    return emitOne(SymVal.UNKNOWN)
+                }
+                (dc == "Lorg/apache/http/NameValuePair;" || dc == "Lorg/apache/http/message/BasicNameValuePair;") &&
+                    (mn == "getName" || mn == "getValue") -> {
+                    val key = if (mn == "getName") "\$name" else "\$value"
+                    val obj = recv?.let { if (it.objId >= 0) ctx.heap[it.objId] else null }
+                    val stored = obj?.fields?.get(key)
+                    if (stored != null) return emitOne(stored)
+                    val t = DomainOps.combinedTaint(recv, ctx.heap)
+                    val tags = DomainOps.combinedSourceTags(recv, ctx.heap)
+                    return emitOne(if (t != 0L) SymVal(taint = t, sourceTags = tags) else SymVal.UNKNOWN)
+                }
+                (dc == "Lorg/apache/http/client/entity/UrlEncodedFormEntity;" ||
+                    dc == "Lorg/apache/http/entity/StringEntity;" ||
+                    dc == "Lorg/apache/http/entity/ByteArrayEntity;") && mn == "<init>" && args.size >= 2 -> {
+                    val src = args[1]
+                    val t = DomainOps.combinedTaint(src, ctx.heap)
+                    val tags = DomainOps.combinedSourceTags(src, ctx.heap)
+                    ctx.updateObj(recv?.objId ?: -1) { it.copy(taint = it.taint or t, sourceTags = it.sourceTags + tags) }
+                    return emitOne(SymVal.UNKNOWN)
+                }
+                (dc.endsWith("HttpPost;") || dc.endsWith("HttpGet;") || dc.endsWith("HttpPut;") ||
+                    dc.endsWith("HttpDelete;") || dc.endsWith("HttpEntityEnclosingRequestBase;") ||
+                    dc.endsWith("HttpRequestBase;") || dc.endsWith("HttpUriRequest;")) &&
+                    (mn == "<init>" || mn == "setEntity" || mn == "setHeader" || mn == "addHeader" || mn == "setURI") && args.size >= 2 -> {
+                    val arg = args.last()
+                    val t = DomainOps.combinedTaint(arg, ctx.heap)
+                    val tags = DomainOps.combinedSourceTags(arg, ctx.heap)
+                    val urlStr = if (mn == "<init>" || mn == "setURI") DomainOps.stringOf(args[1], ctx.heap) else null
+                    ctx.updateObj(recv?.objId ?: -1) {
+                        it.copy(stringContent = urlStr ?: it.stringContent, taint = it.taint or t, sourceTags = it.sourceTags + tags)
+                    }
+                    return emitOne(SymVal.UNKNOWN)
+                }
+            }
+        }
+        if (dc == "Ljava/lang/Throwable;" || dc.endsWith("Exception;") || dc.endsWith("Error;")) {
+            val recv = args.firstOrNull()
+            when (mn) {
+                "<init>" -> {
+                    ctx.mayThrow = false
+                    val msgArg = args.getOrNull(1)
+                    if (dc == "Ljava/nio/charset/IllegalCharsetNameException;" && msgArg != null) {
+                        val msgSym = if (msgArg.isDefNull) {
+                            SymVal.strConst("null")
+                        } else {
+                            DomainOps.stringOf(msgArg, ctx.heap)?.let { SymVal.strConst(it) } ?: msgArg
+                        }
+                        ctx.updateObj(recv?.objId ?: -1) {
+                            it.copy(
+                                fields = it.fields + ("\$msg" to msgSym),
+                                stringContent = msgSym.strVal ?: it.stringContent
+                            )
+                        }
+                        return emitOne(SymVal.UNKNOWN)
+                    }
+                    if (msgArg != null) {
+                        val t = DomainOps.combinedTaint(msgArg, ctx.heap)
+                        val tags = DomainOps.combinedSourceTags(msgArg, ctx.heap)
+                        val s = DomainOps.stringOf(msgArg, ctx.heap)
+                        ctx.updateObj(recv?.objId ?: -1) {
+                            it.copy(
+                                fields = it.fields + ("\$msg" to msgArg),
+                                stringContent = s ?: it.stringContent,
+                                taint = it.taint or t,
+                                sourceTags = it.sourceTags + tags
+                            )
+                        }
+                    }
+                    return emitOne(SymVal.UNKNOWN)
+                }
+                "getStackTrace" -> {
+                    ctx.mayThrow = false
+                    val id = allocSiteId()
+                    ctx.heap = ctx.heap.put(
+                        id,
+                        HeapObj(concreteClassId = source.classIdOf("[Ljava/lang/StackTraceElement;"), arrayLength = 0)
+                    )
+                    return emitOne(SymVal.obj(id))
+                }
+                "setStackTrace", "fillInStackTrace" -> {
+                    ctx.mayThrow = false
+                    return emitOne(if (mn == "fillInStackTrace") (recv ?: SymVal.UNKNOWN) else SymVal.UNKNOWN)
+                }
+                "getMessage", "getLocalizedMessage", "toString" -> {
+                    ctx.mayThrow = false
+                    val msgVal = recv?.let { if (it.objId >= 0) ctx.heap[it.objId]?.fields?.get("\$msg") else null }
+                    if (msgVal != null) return emitOne(msgVal)
+                    val s = DomainOps.stringOf(recv, ctx.heap)
+                    val t = DomainOps.combinedTaint(recv, ctx.heap)
+                    val tags = DomainOps.combinedSourceTags(recv, ctx.heap)
+                    return emitOne(if (s != null) SymVal.strConst(s, t).copy(sourceTags = tags) else SymVal(nullness = Nullness.NON_NULL, taint = t, sourceTags = tags))
+                }
+            }
+        }
+        if ((dc == "Landroid/graphics/PointF;" || dc == "Landroid/graphics/Point;") && mn == "<init>" && args.size >= 3) {
+            val t = DomainOps.combinedTaint(args[1], ctx.heap) or DomainOps.combinedTaint(args[2], ctx.heap)
+            val tags = DomainOps.combinedSourceTags(args[1], ctx.heap) + DomainOps.combinedSourceTags(args[2], ctx.heap)
+            ctx.updateObj(args[0].objId) {
+                it.copy(fields = it.fields + ("x" to args[1]) + ("y" to args[2]), taint = it.taint or t, sourceTags = it.sourceTags + tags)
+            }
+            return emitOne(SymVal.UNKNOWN)
+        }
+        if (dc == "Landroid/util/Pair;" && mn == "<init>" && args.size >= 3) {
+            ctx.updateObj(args[0].objId) { it.copy(fields = it.fields + ("first" to args[1]) + ("second" to args[2])) }
+            return emitOne(SymVal.UNKNOWN)
+        }
+        if (isObservableSinkOrApi(dc, mn)) {
+            val ret = when {
+                dc == "Ljava/net/URL;" && mn == "<init>" && args.size >= 2 -> {
+                    var t = 0L
+                    val tags = LinkedHashSet<String>()
+                    for (k in 1 until args.size) {
+                        t = t or DomainOps.combinedTaint(args[k], ctx.heap)
+                        tags.addAll(DomainOps.combinedSourceTags(args[k], ctx.heap))
+                    }
+                    fun buildUrl(getter: (SymVal?) -> String?): String? = when {
+                        args.size == 2 -> getter(args[1])
+                        args.size == 3 && params.firstOrNull() == "Ljava/net/URL;" -> {
+                            val base = getter(args[1])
+                            val rel = getter(args[2])
+                            if (base != null && rel != null) {
+                                runCatching { URI(base).resolve(rel).toString() }.getOrNull() ?: "$base$rel"
+                            } else rel ?: base
+                        }
+                        args.size == 4 -> {
+                            val proto = getter(args[1])
+                            val host = getter(args[2])
+                            val file = getter(args[3])
+                            if (proto != null && host != null) "$proto://$host${if (file != null && !file.startsWith("/")) "/$file" else file.orEmpty()}" else null
+                        }
+                        args.size >= 5 -> {
+                            val proto = getter(args[1])
+                            val host = getter(args[2])
+                            val port = args[3].intVal?.toInt()
+                            val file = getter(args[4])
+                            val portPart = if (port != null && port > 0) ":$port" else ""
+                            if (proto != null && host != null) "$proto://$host$portPart${if (file != null && !file.startsWith("/")) "/$file" else file.orEmpty()}" else null
+                        }
+                        else -> getter(args[1])
+                    }
+                    val url = buildUrl { DomainOps.stringOf(it, ctx.heap) }
+                    val urlTmpl = if (url == null) buildUrl { DomainOps.stringOrTemplateOf(it, ctx.heap) } else null
+                    ctx.updateObj(args[0].objId) {
+                        val nextFields = if (urlTmpl != null) it.fields + ("\$template" to SymVal.strConst(urlTmpl)) else it.fields
+                        it.copy(fields = nextFields, stringContent = url ?: it.stringContent, taint = it.taint or t, sourceTags = it.sourceTags + tags)
+                    }
+                    SymVal.UNKNOWN
+                }
+                dc == "Ljava/net/URL;" && mn == "openConnection" -> {
+                    val id = allocSiteId()
+                    val srcObj = args.firstOrNull()?.let { if (it.objId >= 0) ctx.heap[it.objId] else null }
+                    val effectiveUrl = srcObj?.stringContent ?: srcObj?.fields?.get("\$template")?.strVal
+                    val isHttps = effectiveUrl?.startsWith("https://") == true
+                    val connCls = if (isHttps) "Ljavax/net/ssl/HttpsURLConnection;" else "Ljava/net/HttpURLConnection;"
+                    val tmplField = srcObj?.fields?.get("\$template")
+                    val connObj = HeapObj(
+                        concreteClassId = source.classIdOf(connCls),
+                        fields = if (tmplField != null) mapOf("\$template" to tmplField) else emptyMap(),
+                        stringContent = srcObj?.stringContent,
+                        taint = srcObj?.taint ?: 0L,
+                        sourceTags = srcObj?.sourceTags.orEmpty(),
+                        flags = ObjFlags.HTTP_CONNECTION
+                    )
+                    ctx.heap = ctx.heap.put(id, connObj)
+                    SymVal.obj(id, connObj.taint).copy(sourceTags = connObj.sourceTags)
+                }
+                dc == "Ljava/net/URLConnection;" || dc == "Ljava/net/HttpURLConnection;" ||
+                    dc == "Ljavax/net/ssl/HttpsURLConnection;" ||
+                    dc == "Ljava/net/Socket;" || dc == "Ljavax/net/ssl/SSLSocket;" -> {
+                    if (mn == "getOutputStream") {
+                        if (args.firstOrNull()?.isDefNonNull == true) ctx.mayThrow = false
+                        val id = allocSiteId()
+                        val srcObj = args.firstOrNull()?.let { if (it.objId >= 0) ctx.heap[it.objId] else null }
+                        val isSock = dc == "Ljava/net/Socket;" || dc == "Ljavax/net/ssl/SSLSocket;"
+                        val f = HashMap<String, SymVal>(4)
+                        if (isSock) {
+                            f["\$isSocketOut"] = SymVal.intConst(1L)
+                            srcObj?.fields?.get("\$host")?.let { f["\$host"] = it }
+                            srcObj?.fields?.get("\$port")?.let { f["\$port"] = it }
+                            if (dc == "Ljavax/net/ssl/SSLSocket;" || srcObj?.fields?.get("\$isTls")?.intVal == 1L) {
+                                f["\$isTls"] = SymVal.intConst(1L)
+                            }
+                        } else if (args.firstOrNull()?.objId?.let { it >= 0 } == true) {
+                            f["\$httpConn"] = args[0]
+                        }
+                        val osObj = HeapObj(
+                            concreteClassId = source.classIdOf("Ljava/io/OutputStream;"),
+                            fields = f,
+                            stringContent = srcObj?.stringContent,
+                            taint = srcObj?.taint ?: 0L,
+                            flags = ObjFlags.FILE_EXTERNAL
+                        )
+                        ctx.heap = ctx.heap.put(id, osObj)
+                        SymVal.obj(id, osObj.taint)
+                    } else if (mn == "getInputStream") {
+                        if (args.firstOrNull()?.isDefNonNull == true) ctx.mayThrow = false
+                        val id = allocSiteId()
+                        ctx.heap = ctx.heap.put(
+                            id,
+                            HeapObj(
+                                concreteClassId = source.classIdOf("Ljava/io/InputStream;"),
+                                taint = TaintBits.NETWORK_INPUT
+                            )
+                        )
+                        SymVal.obj(id, TaintBits.NETWORK_INPUT)
+                    } else SymVal.UNKNOWN
+                }
+                dc == "Ljava/io/FileOutputStream;" || dc == "Ljava/io/FileWriter;" || dc == "Ljava/io/OutputStreamWriter;" ||
+                    dc == "Ljava/io/BufferedWriter;" || dc == "Ljava/io/Writer;" || dc == "Ljava/io/OutputStream;" ||
+                    dc == "Ljava/io/PrintWriter;" || dc == "Ljava/io/PrintStream;" || dc == "Ljava/io/DataOutputStream;" ||
+                    dc == "Ljava/io/BufferedOutputStream;" || dc == "Ljava/io/ObjectOutputStream;" ||
+                    dc == "Ljava/io/ObjectOutput;" || dc == "Ljava/io/DataOutput;" -> {
+                    if (mn == "flush" || mn == "close") {
+                        if (args.firstOrNull()?.isDefNonNull == true) ctx.mayThrow = false
+                        SymVal.UNKNOWN
+                    } else if (mn == "<init>" && args.size >= 2) {
+                        val target = args[1]
+                        val t = DomainOps.combinedTaint(target, ctx.heap)
+                        val pathStr = DomainOps.stringOf(target, ctx.heap)
+                        val targetObj = if (target.objId >= 0) ctx.heap[target.objId] else null
+                        val isExt = ((targetObj?.flags ?: 0) and ObjFlags.FILE_EXTERNAL) != 0 ||
+                            (t and TaintBits.EXTERNAL_STORAGE_PATH) != 0L ||
+                            (pathStr != null && isExternalStoragePath(pathStr))
+                        val appFile = targetObj?.fields?.get("\$appFile")
+                        ctx.updateObj(args[0].objId) { obj ->
+                            var f = if (appFile != null) obj.fields + ("\$appFile" to appFile) else obj.fields
+                            if (target.objId >= 0) f = f + ("\$wrappedOut" to target)
+                            targetObj?.fields?.get("\$isSocketOut")?.let { f = f + ("\$isSocketOut" to it) }
+                            targetObj?.fields?.get("\$host")?.let { f = f + ("\$host" to it) }
+                            targetObj?.fields?.get("\$port")?.let { f = f + ("\$port" to it) }
+                            targetObj?.fields?.get("\$isTls")?.let { f = f + ("\$isTls" to it) }
+                            targetObj?.fields?.get("\$httpConn")?.let { f = f + ("\$httpConn" to it) }
+                            obj.copy(
+                                fields = f,
+                                stringContent = pathStr ?: obj.stringContent,
+                                taint = obj.taint or t,
+                                flags = obj.flags or (if (isExt) ObjFlags.FILE_EXTERNAL else 0)
+                            )
+                        }
+                        SymVal.UNKNOWN
+                    } else if ((mn == "write" || mn == "writeBytes" || mn == "writeUTF" || mn == "writeChars" ||
+                            mn == "writeObject" || mn == "print" || mn == "println" || mn == "printf" || mn == "format" || mn == "append") &&
+                        (args.size >= 2 || (mn == "println" && args.size == 1))
+                    ) {
+                        val recvObj = if (args[0].objId >= 0) ctx.heap[args[0].objId] else null
+                        if (recvObj != null && (recvObj.fields.containsKey("\$isStdout") || recvObj.fields.containsKey("\$isStderr"))) {
+                            ctx.mayThrow = false
+                            if (mn == "print" || mn == "println" || mn == "printf" || mn == "format") {
+                                val text = if (mn == "printf" || mn == "format") {
+                                    val fmtIdx = if (args.size >= 3 && params.firstOrNull() == "Ljava/util/Locale;") 2 else 1
+                                    val fmtStr = DomainOps.stringOf(args.getOrNull(fmtIdx), ctx.heap)
+                                    val arrArg = args.getOrNull(fmtIdx + 1)
+                                    if (fmtStr != null) formatStringConcrete(fmtStr, arrArg, ctx.heap) ?: fmtStr else "<unknown>"
+                                } else if (args.size == 1) {
+                                    ""
+                                } else {
+                                    val a = args[1]
+                                    val pDesc = params.firstOrNull()
+                                    when (pDesc) {
+                                        "Z" -> a.intVal?.let { if (it != 0L) "true" else "false" } ?: "<unknown>"
+                                        "C" -> a.intVal?.let { it.toInt().toChar().toString() } ?: "<unknown>"
+                                        "B", "S", "I" -> a.intVal?.toInt()?.toString() ?: "<unknown>"
+                                        "J" -> a.intVal?.toString() ?: "<unknown>"
+                                        "F" -> a.intVal?.let { java.lang.Float.intBitsToFloat(it.toInt()).toString() }
+                                            ?: a.fpRange?.takeIf { it.min == it.max && !it.minExclusive && !it.maxExclusive }?.min?.toFloat()?.toString()
+                                            ?: "<unknown>"
+                                        "D" -> a.intVal?.let { java.lang.Double.longBitsToDouble(it).toString() }
+                                            ?: a.fpRange?.takeIf { it.min == it.max && !it.minExclusive && !it.maxExclusive }?.min?.toString()
+                                            ?: "<unknown>"
+                                        else -> if (a.isDefNull) "null" else DomainOps.stringOf(a, ctx.heap) ?: "<unknown>"
+                                    }
+                                }
+                                val chunk = if (mn == "println") "$text\n" else text
+                                val prev = recvObj.fields["\$stdout"]?.strVal ?: ""
+                                if (prev.length < 131_072) {
+                                    ctx.updateObj(args[0].objId) { o ->
+                                        o.copy(fields = o.fields + ("\$stdout" to SymVal.strConst(prev + chunk)))
+                                    }
+                                }
+                            }
+                            return emitOne(if (mn == "append" || mn == "printf" || mn == "format") args[0] else SymVal.UNKNOWN)
+                        }
+                        if (args.size < 2) return emitOne(SymVal.UNKNOWN)
+                        val appFile = recvObj?.fields?.get("\$appFile")?.strVal
+                        if (appFile != null) {
+                            ctx.published.add(ChannelStore.appFileKey(appFile) to args[1])
+                        }
+                        val ws = when {
+                            mn == "write" && params.firstOrNull() == "[B" -> {
+                                val off = if (args.size >= 4) args[2].intVal?.toInt() else 0
+                                val len = if (args.size >= 4) args[3].intVal?.toInt() else null
+                                decodeByteArraySlice(args[1], off, len, ctx.heap)
+                            }
+                            mn == "write" && params.size == 1 && params[0] == "I" ->
+                                args[1].intVal?.let { (it.toInt() and 0xFF).toChar().toString() }
+                            mn == "write" && params.firstOrNull() == "[C" -> {
+                                val off = if (args.size >= 4) args[2].intVal?.toInt() else 0
+                                val len = if (args.size >= 4) args[3].intVal?.toInt() else null
+                                decodeCharArraySlice(args[1], off, len, ctx.heap)
+                            }
+                            else -> DomainOps.stringOrTemplateOf(args[1], ctx.heap)
+                        }
+                        if (recvObj != null && (recvObj.fields.containsKey("\$isSocketOut") || recvObj.fields.containsKey("\$httpConn"))) {
+                            ctx.mayThrow = false
+                            if (ws != null) {
+                                val nl = if (mn == "println") "\r\n" else ""
+                                val chunk = ws + nl
+                                var curId = args[0].objId
+                                val seenIds = HashSet<Int>(4)
+                                while (curId >= 0 && seenIds.add(curId)) {
+                                    val curObj = ctx.heap[curId] ?: break
+                                    val prevBuf = curObj.fields["\$wireBuf"]?.strVal ?: ""
+                                    if (prevBuf.length < 4096) {
+                                        val nextBuf = (prevBuf + chunk).take(4096)
+                                        ctx.updateObj(curId) { o -> o.copy(fields = o.fields + ("\$wireBuf" to SymVal.strConst(nextBuf))) }
+                                    }
+                                    curId = curObj.fields["\$wrappedOut"]?.objId ?: -1
+                                }
+                            }
+                        }
+                        val wrappedOut = recvObj?.fields?.get("\$wrappedOut")
+                        if (wrappedOut != null && wrappedOut.objId >= 0) {
+                            val wt = DomainOps.combinedTaint(args[1], ctx.heap)
+                            val wTags = DomainOps.combinedSourceTags(args[1], ctx.heap)
+                            if (mn == "writeObject" || wt != 0L || wTags.isNotEmpty() || ws != null) {
+                                ctx.updateObj(wrappedOut.objId) { outObj ->
+                                    val nextFields = if (mn == "writeObject") outObj.fields + ("\$serialized" to args[1]) else outObj.fields
+                                    outObj.copy(
+                                        fields = nextFields,
+                                        stringContent = ws ?: outObj.stringContent,
+                                        taint = outObj.taint or wt,
+                                        sourceTags = outObj.sourceTags + wTags
+                                    )
+                                }
+                            }
+                        }
+                        if (mn == "append") args[0] else SymVal.UNKNOWN
+                    } else SymVal.UNKNOWN
+                }
+                dc == "Ljava/io/FileInputStream;" || dc == "Ljava/io/InputStream;" || dc == "Ljava/io/BufferedInputStream;" ||
+                    dc == "Ljava/io/ByteArrayInputStream;" || dc == "Ljava/io/DataInputStream;" || dc == "Ljava/io/FilterInputStream;" ||
+                    dc == "Ljava/io/PushbackInputStream;" || dc == "Ljava/io/InputStreamReader;" || dc == "Ljava/io/BufferedReader;" ||
+                    dc == "Ljava/io/LineNumberReader;" || dc == "Ljava/io/StringReader;" || dc == "Ljava/io/CharArrayReader;" ||
+                    dc == "Ljava/io/ObjectInputStream;" || dc == "Ljava/io/ObjectInput;" || dc == "Ljava/io/DataInput;" -> {
+                    if (mn == "<init>" && args.size >= 2) {
+                        val src = args[1]
+                        if (dc == "Ljava/io/ByteArrayInputStream;" && src.isDefNonNull && params.size == 1) {
+                            ctx.mayThrow = false
+                        }
+                        val t = DomainOps.combinedTaint(src, ctx.heap)
+                        val tags = DomainOps.combinedSourceTags(src, ctx.heap)
+                        val srcObj = if (src.objId >= 0) ctx.heap[src.objId] else null
+                        val serVal = srcObj?.fields?.get("\$serialized")
+                        val isExt = ((srcObj?.flags ?: 0) and ObjFlags.FILE_EXTERNAL) != 0
+                        val extraBits = if (isExt) TaintBits.EXTERNAL_STORAGE_DATA else 0L
+                        ctx.updateObj(args[0].objId) { obj ->
+                            val nextFields = if (serVal != null) obj.fields + ("\$serialized" to serVal) else obj.fields
+                            obj.copy(
+                                fields = nextFields,
+                                stringContent = srcObj?.stringContent ?: obj.stringContent,
+                                taint = obj.taint or t or extraBits,
+                                sourceTags = obj.sourceTags + tags,
+                                flags = obj.flags or (if (isExt) ObjFlags.FILE_EXTERNAL else 0)
+                            )
+                        }
+                    } else if (mn == "readLine" || mn == "read" || mn == "readUTF" || mn == "readObject") {
+                        val src = args.firstOrNull()
+                        val st = DomainOps.combinedTaint(src, ctx.heap)
+                        val sTags = DomainOps.combinedSourceTags(src, ctx.heap)
+                        if (mn == "readObject") {
+                            val srcObj = src?.let { if (it.objId >= 0) ctx.heap[it.objId] else null }
+                            val serVal = srcObj?.fields?.get("\$serialized")
+                            if (serVal != null) {
+                                val combinedT = serVal.taint or st
+                                val combinedTags = if (sTags.isEmpty()) serVal.sourceTags else serVal.sourceTags + sTags
+                                return emitOne(
+                                    if (combinedT == serVal.taint && combinedTags.size == serVal.sourceTags.size) serVal
+                                    else serVal.copy(taint = combinedT, sourceTags = combinedTags)
+                                )
+                            }
+                        }
+                        val bufArg = args.getOrNull(1)
+                        if (bufArg != null && bufArg.objId >= 0 && st != 0L) {
+                            ctx.updateObj(bufArg.objId) { bObj ->
+                                bObj.copy(
+                                    taint = (bObj.taint and TaintBits.BYTE_ZERO_INIT.inv()) or st,
+                                    sourceTags = bObj.sourceTags + sTags
+                                )
+                            }
+                        }
+                        return emitOne(SymVal(nullness = if (mn == "read") Nullness.NON_NULL else Nullness.MAYBE_NULL, taint = st, sourceTags = sTags))
+                    }
+                    SymVal.UNKNOWN
+                }
+                else -> SymVal.UNKNOWN
+            }
+            return emitOne(ret)
+        }
+
+        return null
+    }
+
     private fun isIntReturn(retDesc: String): Boolean =
         retDesc.length == 1 && retDesc[0] in charArrayOf('Z', 'B', 'S', 'C', 'I', 'J')
 
@@ -3035,6 +4296,7 @@ class RuntimeModels(
         callerClassId: Int,
         mn: String,
         isStatic: Boolean,
+        params: Array<String>,
         args: List<SymVal>,
         ctx: CallCtx,
         allocSiteId: () -> Int
@@ -3043,18 +4305,104 @@ class RuntimeModels(
         val a1 = args.getOrNull(1)
         return when (mn) {
             "<init>" -> {
-                if (a0 != null && a1 != null && a0.objId >= 0) {
-                    val s = DomainOps.stringOf(a1, ctx.heap)
-                    val t = DomainOps.combinedTaint(a1, ctx.heap)
-                    val tags = DomainOps.combinedSourceTags(a1, ctx.heap)
-                    ctx.updateObj(a0.objId) {
-                        it.copy(stringContent = s ?: it.stringContent, taint = it.taint or t, sourceTags = it.sourceTags + tags)
+                if (a0 != null && a0.objId >= 0) {
+                    if (params.isEmpty()) {
+                        ctx.mayThrow = false
+                        ctx.updateObj(a0.objId) { it.copy(stringContent = "") }
+                    } else if (a1 != null) {
+                        val p0 = params[0]
+                        val t = DomainOps.combinedTaint(a1, ctx.heap)
+                        val tags = DomainOps.combinedSourceTags(a1, ctx.heap)
+                        var s: String? = null
+                        if (p0 == "[C" && a1.objId >= 0) {
+                            val arrObj = ctx.heap[a1.objId]
+                            val arrLen = arrObj?.arrayLength
+                            val off = if (params.size >= 3 && params[1] == "I") args.getOrNull(2)?.intVal?.toInt() else 0
+                            val cnt = if (params.size >= 3 && params[2] == "I") args.getOrNull(3)?.intVal?.toInt() else arrLen
+                            if (arrObj != null && arrLen != null && off != null && cnt != null &&
+                                off >= 0 && cnt >= 0 && off + cnt <= arrLen && cnt <= 4096
+                            ) {
+                                val chars = CharArray(cnt)
+                                var ok = true
+                                for (k in 0 until cnt) {
+                                    val c = arrObj.arrayElems[off + k]?.intVal?.toInt()
+                                        ?: if ((arrObj.flags and ObjFlags.FRESH_LOCAL_NEW) != 0) 0 else { ok = false; break }
+                                    chars[k] = c.toChar()
+                                }
+                                if (ok) {
+                                    s = String(chars)
+                                    ctx.mayThrow = false
+                                }
+                            }
+                        } else if (p0 == "[I" && params.size == 3 && a1.objId >= 0) {
+                            val arrObj = ctx.heap[a1.objId]
+                            val arrLen = arrObj?.arrayLength
+                            val off = args.getOrNull(2)?.intVal?.toInt()
+                            val cnt = args.getOrNull(3)?.intVal?.toInt()
+                            if (arrObj != null && arrLen != null && off != null && cnt != null &&
+                                off >= 0 && cnt >= 0 && off + cnt <= arrLen && cnt <= 4096
+                            ) {
+                                val cps = IntArray(cnt)
+                                var ok = true
+                                for (k in 0 until cnt) {
+                                    val cp = arrObj.arrayElems[off + k]?.intVal?.toInt() ?: run { ok = false; break }
+                                    cps[k] = cp
+                                }
+                                if (ok) {
+                                    s = runCatching { String(cps, 0, cnt) }.getOrNull()
+                                    if (s != null) ctx.mayThrow = false
+                                }
+                            }
+                        } else if (p0 == "[B") {
+                            val raw = DomainOps.stringOf(a1, ctx.heap)
+                            val charsetArg = args.lastOrNull()?.takeIf { params.lastOrNull() == "Ljava/lang/String;" }
+                            val charsetName = charsetArg?.let { DomainOps.exactStringOf(it, ctx.heap) }
+                            val knownStandardCharset = charsetName == null ||
+                                charsetName.equals("UTF-8", ignoreCase = true) ||
+                                charsetName.equals("US-ASCII", ignoreCase = true) ||
+                                charsetName.equals("ISO-8859-1", ignoreCase = true) ||
+                                charsetName.equals("UTF-16", ignoreCase = true) ||
+                                charsetName.equals("UTF-16BE", ignoreCase = true) ||
+                                charsetName.equals("UTF-16LE", ignoreCase = true)
+                            if (params.size == 1 || (params.size == 2 && params[1] != "I")) {
+                                s = raw
+                                if (raw != null && knownStandardCharset) ctx.mayThrow = false
+                            } else if (params.size >= 3 && params[1] == "I" && params[2] == "I") {
+                                val off = args.getOrNull(2)?.intVal?.toInt()
+                                val cnt = args.getOrNull(3)?.intVal?.toInt()
+                                if (raw != null && off != null && cnt != null && off >= 0 && cnt >= 0 && off + cnt <= raw.length) {
+                                    s = raw.substring(off, off + cnt)
+                                    if (knownStandardCharset) ctx.mayThrow = false
+                                }
+                            } else if (raw != null && knownStandardCharset) {
+                                s = raw
+                                ctx.mayThrow = false
+                            }
+                        } else {
+                            s = DomainOps.stringOf(a1, ctx.heap)
+                            if (s != null) ctx.mayThrow = false
+                        }
+                        ctx.updateObj(a0.objId) {
+                            it.copy(stringContent = s ?: it.stringContent, taint = it.taint or t, sourceTags = it.sourceTags + tags)
+                        }
                     }
                 }
                 SymVal.UNKNOWN
             }
-            "toString" -> a0 ?: SymVal.UNKNOWN
+            "toString" -> {
+                ctx.mayThrow = false
+                a0 ?: SymVal.UNKNOWN
+            }
+            "intern" -> {
+                ctx.mayThrow = false
+                val s = DomainOps.stringOf(a0, ctx.heap)
+                val t = DomainOps.combinedTaint(a0, ctx.heap)
+                val tags = DomainOps.combinedSourceTags(a0, ctx.heap)
+                if (s != null) SymVal.strConst(s, t).copy(sourceTags = tags)
+                else a0 ?: SymVal.NON_NULL_UNKNOWN
+            }
             "valueOf" -> {
+                ctx.mayThrow = false
                 val v = a0 ?: return SymVal.UNKNOWN
                 var t = DomainOps.combinedTaint(v, ctx.heap)
                 var tags = DomainOps.combinedSourceTags(v, ctx.heap)
@@ -3062,22 +4410,40 @@ class RuntimeModels(
                     t = t or TaintBits.SENSITIVE_LOCATION
                     tags = tags + "Location.toString()"
                 }
-                val s = DomainOps.stringOf(v, ctx.heap) ?: v.intVal?.toString()
+                val p0 = params.firstOrNull()
+                val s = when (p0) {
+                    "Z" -> v.intVal?.let { if (it != 0L) "true" else "false" }
+                    "C" -> v.intVal?.let { it.toInt().toChar().toString() }
+                    "I", "B", "S" -> v.intVal?.toInt()?.toString()
+                    "J" -> v.intVal?.toString()
+                    "F" -> v.intVal?.let { java.lang.Float.intBitsToFloat(it.toInt()).toString() }
+                    "D" -> v.intVal?.let { java.lang.Double.longBitsToDouble(it).toString() }
+                    else -> if (v.isDefNull) "null" else DomainOps.stringOf(v, ctx.heap) ?: v.intVal?.toString()
+                }
                 if (s != null) SymVal.strConst(s, t).copy(sourceTags = tags)
                 else SymVal(nullness = Nullness.NON_NULL, taint = t, sourceTags = tags)
             }
             "concat" -> {
+                if (a0?.isDefNonNull == true && a1?.isDefNonNull == true) ctx.mayThrow = false
                 val t = DomainOps.combinedTaint(a0, ctx.heap) or DomainOps.combinedTaint(a1, ctx.heap)
                 val tags = DomainOps.combinedSourceTags(a0, ctx.heap) + DomainOps.combinedSourceTags(a1, ctx.heap)
                 val s0 = DomainOps.stringOf(a0, ctx.heap)
                 val s1 = DomainOps.stringOf(a1, ctx.heap)
                 if (s0 != null && s1 != null) {
+                    ctx.mayThrow = false
                     SymVal.strConst(s0 + s1, t).copy(sourceTags = tags)
                 } else {
                     SymVal(nullness = Nullness.NON_NULL, strVal = s0 ?: s1, taint = t, sourceTags = tags)
                 }
             }
             "substring", "subSequence", "trim", "toLowerCase", "toUpperCase", "replace", "replaceAll", "replaceFirst" -> {
+                if (a0?.isDefNonNull == true) {
+                    when (mn) {
+                        "trim" -> ctx.mayThrow = false
+                        "toLowerCase", "toUpperCase" -> if (params.isEmpty() || a1?.isDefNonNull == true) ctx.mayThrow = false
+                        "replace" -> if (params.firstOrNull() == "C" || (a1?.isDefNonNull == true && args.getOrNull(2)?.isDefNonNull == true)) ctx.mayThrow = false
+                    }
+                }
                 val t = DomainOps.combinedTaint(a0, ctx.heap) or
                     DomainOps.combinedTaint(a1, ctx.heap) or
                     DomainOps.combinedTaint(args.getOrNull(2), ctx.heap)
@@ -3090,10 +4456,21 @@ class RuntimeModels(
                         "toUpperCase" -> s0.uppercase()
                         "substring", "subSequence" -> {
                             val start = a1?.intVal?.toInt()
-                            val end = args.getOrNull(2)?.intVal?.toInt()
+                            val hasEnd = params.size >= 2
+                            val end = if (hasEnd) args.getOrNull(2)?.intVal?.toInt() else null
                             when {
-                                start != null && end != null && start in 0..end && end <= s0.length -> s0.substring(start, end)
-                                start != null && end == null && start in 0..s0.length -> s0.substring(start)
+                                !hasEnd && start != null -> {
+                                    if (start < 0 || start > s0.length) {
+                                        ctx.throwsClassId = source.internClassId("Ljava/lang/StringIndexOutOfBoundsException;")
+                                        null
+                                    } else s0.substring(start)
+                                }
+                                hasEnd && start != null && end != null -> {
+                                    if (start < 0 || end > s0.length || start > end) {
+                                        ctx.throwsClassId = source.internClassId("Ljava/lang/StringIndexOutOfBoundsException;")
+                                        null
+                                    } else s0.substring(start, end)
+                                }
                                 else -> null
                             }
                         }
@@ -3107,11 +4484,89 @@ class RuntimeModels(
                                 if (oldC != null && newC != null) s0.replace(oldC, newC) else null
                             }
                         }
+                        "replaceAll", "replaceFirst" -> {
+                            val rx = DomainOps.exactStringOf(a1, ctx.heap)
+                            val rep = DomainOps.exactStringOf(args.getOrNull(2), ctx.heap)
+                            if (rx != null && rep != null && rx.length <= 1024 && s0.length <= 8192) {
+                                runCatching {
+                                    val m = java.util.regex.Pattern.compile(rx).matcher(s0)
+                                    if (mn == "replaceAll") m.replaceAll(rep) else m.replaceFirst(rep)
+                                }.getOrNull()
+                            } else null
+                        }
                         else -> null
                     }
                 } else null
-                if (transformed != null) SymVal.strConst(transformed, t).copy(sourceTags = tags)
-                else SymVal(nullness = Nullness.NON_NULL, taint = t, sourceTags = tags)
+                if (transformed != null) {
+                    ctx.mayThrow = false
+                    SymVal.strConst(transformed, t).copy(sourceTags = tags)
+                } else {
+                    SymVal(nullness = Nullness.NON_NULL, taint = t, sourceTags = tags)
+                }
+            }
+            "matches" -> {
+                val s0 = DomainOps.exactStringOf(a0, ctx.heap)
+                val rx = DomainOps.exactStringOf(a1, ctx.heap)
+                if (s0 != null && rx != null && rx.length <= 1024 && s0.length <= 8192) {
+                    val ok = runCatching { java.util.regex.Pattern.matches(rx, s0) }.getOrNull()
+                    if (ok != null) {
+                        ctx.mayThrow = false
+                        return SymVal.intConst(if (ok) 1L else 0L)
+                    }
+                }
+                SymVal.BOOL_UNKNOWN
+            }
+            "indexOf", "lastIndexOf" -> {
+                if (a0?.isDefNonNull == true && params.isNotEmpty() && (params[0] == "I" || a1?.isDefNonNull == true)) {
+                    ctx.mayThrow = false
+                }
+                val s0 = DomainOps.exactStringOf(a0, ctx.heap)
+                if (s0 != null && params.isNotEmpty()) {
+                    val p0 = params[0]
+                    val fromIdx = if (params.size >= 2) args.getOrNull(2)?.intVal?.toInt() else null
+                    val hasFrom = params.size >= 2
+                    if (!hasFrom || fromIdx != null) {
+                        if (p0 == "I") {
+                            val ch = a1?.intVal?.toInt()
+                            if (ch != null) {
+                                ctx.mayThrow = false
+                                val res = if (ch < 0 || ch > Character.MAX_CODE_POINT) {
+                                    -1
+                                } else if (ch <= 0xFFFF) {
+                                    val c = ch.toChar()
+                                    when {
+                                        mn == "indexOf" && hasFrom -> s0.indexOf(c, fromIdx!!)
+                                        mn == "indexOf" -> s0.indexOf(c)
+                                        hasFrom -> s0.lastIndexOf(c, fromIdx!!)
+                                        else -> s0.lastIndexOf(c)
+                                    }
+                                } else {
+                                    val pair = String(Character.toChars(ch))
+                                    when {
+                                        mn == "indexOf" && hasFrom -> s0.indexOf(pair, fromIdx!!)
+                                        mn == "indexOf" -> s0.indexOf(pair)
+                                        hasFrom -> s0.lastIndexOf(pair, fromIdx!!)
+                                        else -> s0.lastIndexOf(pair)
+                                    }
+                                }
+                                return SymVal.intConst(res.toLong())
+                            }
+                        } else if (p0 == "Ljava/lang/String;") {
+                            val needle = DomainOps.exactStringOf(a1, ctx.heap)
+                            if (needle != null) {
+                                ctx.mayThrow = false
+                                val res = when {
+                                    mn == "indexOf" && hasFrom -> s0.indexOf(needle, fromIdx!!)
+                                    mn == "indexOf" -> s0.indexOf(needle)
+                                    hasFrom -> s0.lastIndexOf(needle, fromIdx!!)
+                                    else -> s0.lastIndexOf(needle)
+                                }
+                                return SymVal.intConst(res.toLong())
+                            }
+                        }
+                    }
+                }
+                SymVal.INT_UNKNOWN
             }
             "split" -> {
                 val t = DomainOps.combinedTaint(a0, ctx.heap)
@@ -3142,17 +4597,91 @@ class RuntimeModels(
                 val tags = DomainOps.combinedSourceTags(a0, ctx.heap)
                 val s0 = DomainOps.exactStringOf(a0, ctx.heap)
                 val idx = a1?.intVal?.toInt()
-                if (s0 != null && idx != null && idx in s0.indices) {
-                    SymVal.intConst(s0[idx].code.toLong(), t, tags)
+                if (s0 != null && idx != null) {
+                    if (idx in s0.indices) {
+                        ctx.mayThrow = false
+                        SymVal.intConst(s0[idx].code.toLong(), t, tags)
+                    } else {
+                        ctx.throwsClassId = source.internClassId("Ljava/lang/StringIndexOutOfBoundsException;")
+                        SymVal.UNKNOWN
+                    }
                 } else {
                     SymVal(nullness = Nullness.NON_NULL, taint = t, sourceTags = tags)
                 }
             }
-            "getChars" -> {
-                val dst = args.getOrNull(3)
+            "codePointAt", "codePointBefore" -> {
                 val t = DomainOps.combinedTaint(a0, ctx.heap)
                 val tags = DomainOps.combinedSourceTags(a0, ctx.heap)
-                val s0 = DomainOps.stringOf(a0, ctx.heap)
+                val s0 = DomainOps.exactStringOf(a0, ctx.heap)
+                val idx = a1?.intVal?.toInt()
+                if (s0 != null && idx != null) {
+                    val valid = if (mn == "codePointAt") idx in s0.indices else idx in 1..s0.length
+                    if (valid) {
+                        ctx.mayThrow = false
+                        val cp = if (mn == "codePointAt") s0.codePointAt(idx) else s0.codePointBefore(idx)
+                        SymVal.intConst(cp.toLong(), t, tags)
+                    } else {
+                        ctx.throwsClassId = source.internClassId("Ljava/lang/StringIndexOutOfBoundsException;")
+                        SymVal.UNKNOWN
+                    }
+                } else {
+                    SymVal(nullness = Nullness.NON_NULL, intMin = 0L, intMax = Character.MAX_CODE_POINT.toLong(), taint = t, sourceTags = tags)
+                }
+            }
+            "codePointCount" -> {
+                val s0 = DomainOps.exactStringOf(a0, ctx.heap)
+                val beg = a1?.intVal?.toInt()
+                val end = args.getOrNull(2)?.intVal?.toInt()
+                if (s0 != null && beg != null && end != null && beg >= 0 && end <= s0.length && beg <= end) {
+                    ctx.mayThrow = false
+                    SymVal.intConst(s0.codePointCount(beg, end).toLong())
+                } else {
+                    SymVal.NON_NEG_INT
+                }
+            }
+            "getChars" -> {
+                val srcBegin = a1?.intVal?.toInt()
+                val srcEnd = args.getOrNull(2)?.intVal?.toInt()
+                val dst = args.getOrNull(3)
+                val dstBegin = args.getOrNull(4)?.intVal?.toInt()
+                val t = DomainOps.combinedTaint(a0, ctx.heap)
+                val tags = DomainOps.combinedSourceTags(a0, ctx.heap)
+                val s0 = DomainOps.exactStringOf(a0, ctx.heap) ?: DomainOps.stringOf(a0, ctx.heap)
+                if (dst != null && dst.isDefNull) {
+                    ctx.throwsClassId = source.internClassId("Ljava/lang/NullPointerException;")
+                    return SymVal.UNKNOWN
+                }
+                val dstObj = if (dst != null && dst.objId >= 0) ctx.heap[dst.objId] else null
+                if (s0 != null && srcBegin != null && srcEnd != null) {
+                    if (srcBegin < 0 || srcEnd > s0.length || srcBegin > srcEnd) {
+                        ctx.throwsClassId = source.internClassId("Ljava/lang/StringIndexOutOfBoundsException;")
+                        return SymVal.UNKNOWN
+                    }
+                    val count = srcEnd - srcBegin
+                    val dstLen = dstObj?.arrayLength
+                    if (dstBegin != null && (dstBegin < 0 || (dstLen != null && dstBegin + count > dstLen))) {
+                        ctx.throwsClassId = source.internClassId("Ljava/lang/ArrayIndexOutOfBoundsException;")
+                        return SymVal.UNKNOWN
+                    }
+                    if (dst != null && dst.objId >= 0 && dstObj != null && dstBegin != null) {
+                        var elems = dstObj.arrayElems
+                        for (k in 0 until count) {
+                            elems = elems.put(dstBegin + k, SymVal.intConst(s0[srcBegin + k].code.toLong(), t, tags))
+                        }
+                        val origin = if (TaintBits.byteOriginOf(t) == 0L) TaintBits.BYTE_CONSTANT else TaintBits.byteOriginOf(t)
+                        ctx.heap = ctx.heap.put(
+                            dst.objId,
+                            dstObj.copy(
+                                arrayElems = elems,
+                                stringContent = s0.substring(srcBegin, srcEnd),
+                                taint = (dstObj.taint and TaintBits.BYTE_ZERO_INIT.inv()) or t or origin,
+                                sourceTags = dstObj.sourceTags + tags
+                            )
+                        )
+                        if (dstLen != null) ctx.mayThrow = false
+                        return SymVal.UNKNOWN
+                    }
+                }
                 val origin = if (s0 != null && TaintBits.byteOriginOf(t) == 0L) TaintBits.BYTE_CONSTANT else TaintBits.byteOriginOf(t)
                 if (dst != null && dst.objId >= 0) {
                     ctx.updateObj(dst.objId) {
@@ -3177,44 +4706,92 @@ class RuntimeModels(
                 val id = allocSiteId()
                 val arrType = if (mn == "getBytes") "[B" else "[C"
                 var elems = PersistentIntMap.empty<SymVal>()
+                val arrLen: Int?
                 if (s != null) {
-                    for (k in s.indices) elems = elems.put(k, SymVal.intConst(s[k].code.toLong(), t, tags))
+                    if (mn == "getBytes") {
+                        val csArg = args.getOrNull(1)
+                        val csName = DomainOps.stringOf(csArg, ctx.heap)
+                        val cs = if (csName != null) {
+                            runCatching { java.nio.charset.Charset.forName(csName) }.getOrDefault(Charsets.UTF_8)
+                        } else Charsets.UTF_8
+                        val bytes = s.toByteArray(cs)
+                        arrLen = bytes.size
+                        for (k in bytes.indices) elems = elems.put(k, SymVal.intConst(bytes[k].toLong(), t, tags))
+                    } else {
+                        arrLen = s.length
+                        for (k in s.indices) elems = elems.put(k, SymVal.intConst(s[k].code.toLong(), t, tags))
+                    }
+                    if (a0?.isDefNonNull == true && (params.isEmpty() || params[0] == "Ljava/nio/charset/Charset;")) {
+                        ctx.mayThrow = false
+                    }
+                } else {
+                    arrLen = null
                 }
                 val obj = HeapObj(
                     concreteClassId = source.classIdOf(arrType),
                     arrayElems = elems,
-                    arrayLength = s?.length,
+                    arrayLength = arrLen,
                     taint = t or origin,
                     sourceTags = tags,
-                    stringContent = s
+                    stringContent = s,
+                    flags = if (arrLen != null) ObjFlags.FRESH_LOCAL_NEW else 0
                 )
                 ctx.heap = ctx.heap.put(id, obj)
                 SymVal.obj(id, obj.taint).copy(sourceTags = tags)
             }
             "equals", "equalsIgnoreCase" -> {
                 if (a0 != null && a1 != null) {
+                    ctx.mayThrow = false
                     emitEvent(ObserverEvent.StringCompareEvent(callerMethodId, callerClassId, a0, a1))
+                    if (a1.isDefNull) return SymVal.intConst(0L)
                     val s0 = DomainOps.exactStringOf(a0, ctx.heap)
                     val s1 = DomainOps.exactStringOf(a1, ctx.heap)
                     if (s0 != null && s1 != null) {
                         val eq = if (mn == "equals") s0 == s1 else s0.equals(s1, ignoreCase = true)
                         return SymVal.intConst(if (eq) 1L else 0L)
                     }
+                    if (mn == "equals" && a1.objId >= 0) {
+                        val rhsCid = ctx.heap[a1.objId]?.concreteClassId ?: -1
+                        if (rhsCid >= 0 && source.classDescriptor(rhsCid) != "Ljava/lang/String;") {
+                            return SymVal.intConst(0L)
+                        }
+                    }
+                }
+                SymVal.BOOL_UNKNOWN
+            }
+            "compareTo", "compareToIgnoreCase" -> {
+                if (a0 != null && a1 != null) {
+                    if (a1.isDefNonNull) ctx.mayThrow = false
+                    val s0 = DomainOps.exactStringOf(a0, ctx.heap)
+                    val s1 = DomainOps.exactStringOf(a1, ctx.heap)
+                    if (s0 != null && s1 != null) {
+                        val c = if (mn == "compareTo") s0.compareTo(s1) else s0.compareTo(s1, ignoreCase = true)
+                        return SymVal.intConst(c.toLong())
+                    }
                 }
                 SymVal.INT_UNKNOWN
             }
             "startsWith", "endsWith", "contains" -> {
                 if (a0 != null && a1 != null) {
+                    if (a0.isDefNonNull && a1.isDefNonNull) ctx.mayThrow = false
                     emitEvent(ObserverEvent.StringCompareEvent(callerMethodId, callerClassId, a0, a1))
                     val s0 = DomainOps.exactStringOf(a0, ctx.heap)
                     val s1 = DomainOps.exactStringOf(a1, ctx.heap)
                     if (s0 != null && s1 != null) {
-                        val b = when (mn) {
-                            "startsWith" -> s0.startsWith(s1)
+                        ctx.mayThrow = false
+                        val b: Boolean? = when (mn) {
+                            "startsWith" -> {
+                                if (params.size >= 2) {
+                                    val off = args.getOrNull(2)?.intVal?.toInt()
+                                    if (off != null) s0.startsWith(s1, off) else null
+                                } else {
+                                    s0.startsWith(s1)
+                                }
+                            }
                             "endsWith" -> s0.endsWith(s1)
                             else -> s0.contains(s1)
                         }
-                        return SymVal.intConst(if (b) 1L else 0L)
+                        if (b != null) return SymVal.intConst(if (b) 1L else 0L)
                     }
                     if (mn == "startsWith" && a0.objId >= 0) {
                         val canonFileId = ctx.heap[a0.objId]?.fields?.get("\$canonicalOf")?.intVal?.toInt()
@@ -3228,12 +4805,31 @@ class RuntimeModels(
                 SymVal.BOOL_UNKNOWN
             }
             "regionMatches" -> {
+                val isFiveArg = params.size >= 5 || args.size >= 6
+                val ignoreCaseVal = if (isFiveArg) args.getOrNull(1)?.intVal else 0L
+                val tOff = args.getOrNull(if (isFiveArg) 2 else 1)?.intVal
+                val other = args.getOrNull(if (isFiveArg) 3 else 2)
+                val oOff = args.getOrNull(if (isFiveArg) 4 else 3)?.intVal
+                val len = args.getOrNull(if (isFiveArg) 5 else 4)?.intVal
+                if (other?.isDefNull == true) {
+                    ctx.throwsClassId = source.internClassId("Ljava/lang/NullPointerException;")
+                    return SymVal.UNKNOWN
+                }
+                if (a0?.isDefNonNull == true && other?.isDefNonNull == true) ctx.mayThrow = false
+                val s0 = DomainOps.exactStringOf(a0, ctx.heap)
+                val sOther = DomainOps.exactStringOf(other, ctx.heap)
+                if (s0 != null && sOther != null && ignoreCaseVal != null && tOff != null && oOff != null && len != null) {
+                    val matched = s0.regionMatches(
+                        thisOffset = tOff.toInt(),
+                        other = sOther,
+                        otherOffset = oOff.toInt(),
+                        length = len.toInt(),
+                        ignoreCase = ignoreCaseVal != 0L
+                    )
+                    return SymVal.intConst(if (matched) 1L else 0L)
+                }
                 if (a0 != null && a0.objId >= 0) {
                     val canonFileId = ctx.heap[a0.objId]?.fields?.get("\$canonicalOf")?.intVal?.toInt()
-                    val isFiveArg = args.size >= 6
-                    val tOff = args.getOrNull(if (isFiveArg) 2 else 1)?.intVal
-                    val other = args.getOrNull(if (isFiveArg) 3 else 2)
-                    val oOff = args.getOrNull(if (isFiveArg) 4 else 3)?.intVal
                     if (canonFileId != null && canonFileId >= 0 &&
                         tOff == 0L && oOff == 0L && other != null &&
                         !TaintBits.hasAttackerInput(DomainOps.combinedTaint(other, ctx.heap))
@@ -3254,30 +4850,661 @@ class RuntimeModels(
                     tags.addAll(DomainOps.combinedSourceTags(arrArg, ctx.heap))
                 }
                 val fmtStr = DomainOps.stringOf(fmtVal, ctx.heap)
-                SymVal(nullness = Nullness.NON_NULL, strVal = fmtStr, taint = t, sourceTags = tags)
+                val formatted = if (fmtStr != null) formatStringConcrete(fmtStr, arrArg, ctx.heap) else null
+                if (formatted != null) ctx.mayThrow = false
+                SymVal(nullness = Nullness.NON_NULL, strVal = formatted ?: fmtStr, taint = t, sourceTags = tags)
             }
             "isEmpty", "length" -> {
+                ctx.mayThrow = false
                 val s = DomainOps.exactStringOf(a0, ctx.heap)
                 if (s != null) {
                     SymVal.intConst(if (mn == "isEmpty") (if (s.isEmpty()) 1L else 0L) else s.length.toLong())
-                } else SymVal.INT_UNKNOWN
+                } else if (mn == "isEmpty") SymVal.BOOL_UNKNOWN else SymVal.NON_NEG_INT
             }
             else -> null
         }
     }
 
-    private fun modelStringBuilder(dc: String, mn: String, params: Array<String>, args: List<SymVal>, ctx: CallCtx): SymVal? {
+    private fun formatStringConcrete(fmtStr: String, arrArg: SymVal?, heap: PersistentIntMap<HeapObj>): String? {
+        val arrObj = if (arrArg != null && arrArg.objId >= 0) heap[arrArg.objId] else null
+        val len = arrObj?.arrayLength ?: return null
+        if (len < 0 || len > 32) return null
+        val javaArgs = arrayOfNulls<Any?>(len)
+        for (k in 0 until len) {
+            val ev = arrObj.arrayElems[k] ?: return null
+            javaArgs[k] = when {
+                ev.isDefNull -> null
+                ev.strVal != null -> ev.strVal
+                ev.objId >= 0 -> {
+                    val obj = heap[ev.objId] ?: return null
+                    val desc = if (obj.concreteClassId >= 0) source.classDescriptor(obj.concreteClassId) else ""
+                    val bv = obj.fields["\$val"]
+                    when {
+                        bv?.intVal != null && desc == "Ljava/lang/Integer;" -> bv.intVal.toInt()
+                        bv?.intVal != null && desc == "Ljava/lang/Long;" -> bv.intVal
+                        bv?.intVal != null && desc == "Ljava/lang/Short;" -> bv.intVal.toInt().toShort()
+                        bv?.intVal != null && desc == "Ljava/lang/Byte;" -> bv.intVal.toInt().toByte()
+                        bv?.intVal != null && desc == "Ljava/lang/Character;" -> bv.intVal.toInt().toChar()
+                        bv?.intVal != null && desc == "Ljava/lang/Boolean;" -> bv.intVal != 0L
+                        bv?.intVal != null && desc == "Ljava/lang/Float;" -> java.lang.Float.intBitsToFloat(bv.intVal.toInt())
+                        bv?.intVal != null && desc == "Ljava/lang/Double;" -> java.lang.Double.longBitsToDouble(bv.intVal)
+                        obj.stringContent != null -> obj.stringContent
+                        else -> return null
+                    }
+                }
+                ev.intVal != null -> ev.intVal
+                else -> return null
+            }
+        }
+        return try {
+            String.format(java.util.Locale.US, fmtStr, *javaArgs)
+        } catch (_: java.util.IllegalFormatException) {
+            null
+        }
+    }
+
+
+    private fun modelBoxedMathArraySystem(
+        dc: String,
+        mn: String,
+        isStaticInvoke: Boolean,
+        params: Array<String>,
+        args: List<SymVal>,
+        ctx: CallCtx,
+        allocSiteId: () -> Int,
+        emitOne: (SymVal) -> ModelOutcome
+    ): ModelOutcome? {
+        if (dc in BOXED_CLASSES) {
+            if (mn == "<init>" && args.size >= 2) {
+                val v = args[1]
+                val t = DomainOps.combinedTaint(v, ctx.heap)
+                ctx.updateObj(args[0].objId) { it.copy(fields = it.fields + ("\$val" to v), taint = it.taint or t) }
+                return emitOne(SymVal.UNKNOWN)
+            }
+            if (mn == "valueOf" && args.isNotEmpty()) {
+                val arg = args[0]
+                if (dc == "Ljava/lang/String;") return emitOne(arg)
+                val p0 = params.firstOrNull()
+                val innerVal = if (p0 == "Ljava/lang/String;") {
+                    val s = DomainOps.exactStringOf(arg, ctx.heap)
+                    val t = DomainOps.combinedTaint(arg, ctx.heap)
+                    val tags = DomainOps.combinedSourceTags(arg, ctx.heap)
+                    val parsed = when (dc) {
+                        "Ljava/lang/Boolean;" -> s?.let { if (it.equals("true", ignoreCase = true)) 1L else 0L }
+                        "Ljava/lang/Integer;", "Ljava/lang/Long;", "Ljava/lang/Short;", "Ljava/lang/Byte;" -> s?.toLongOrNull()
+                        else -> null
+                    }
+                    if (parsed != null) SymVal.intConst(parsed, t, tags)
+                    else SymVal(nullness = Nullness.NON_NULL, taint = t, sourceTags = tags)
+                } else {
+                    arg.copy(nullness = Nullness.NON_NULL)
+                }
+                val id = allocSiteId()
+                val t = DomainOps.combinedTaint(innerVal, ctx.heap)
+                val tags = DomainOps.combinedSourceTags(innerVal, ctx.heap)
+                ctx.heap = ctx.heap.put(
+                    id,
+                    HeapObj(
+                        concreteClassId = source.classIdOf(dc),
+                        fields = mapOf("\$val" to innerVal),
+                        taint = t,
+                        sourceTags = tags,
+                        flags = ObjFlags.FRESH_LOCAL_NEW
+                    )
+                )
+                ctx.mayThrow = p0 == "Ljava/lang/String;" && dc != "Ljava/lang/Boolean;"
+                return emitOne(SymVal.obj(id, t).copy(sourceTags = tags).withExtraProvenance(arg.extraKeyTag, arg.extraOwnerClassId))
+            }
+            if (mn == "equals" && args.size >= 2) {
+                ctx.mayThrow = false
+                val eq = evalExactEquals(args[0], args[1], ctx.heap, nullSafe = false)
+                return emitOne(if (eq != null) SymVal.intConst(if (eq) 1L else 0L) else SymVal.BOOL_UNKNOWN)
+            }
+            if (mn == "compare" && args.size >= 2) {
+                ctx.mayThrow = false
+                val i0 = args[0].intVal
+                val i1 = args[1].intVal
+                if (i0 != null && i1 != null) {
+                    val c = when (dc) {
+                        "Ljava/lang/Float;" -> java.lang.Float.compare(java.lang.Float.intBitsToFloat(i0.toInt()), java.lang.Float.intBitsToFloat(i1.toInt()))
+                        "Ljava/lang/Double;" -> java.lang.Double.compare(java.lang.Double.longBitsToDouble(i0), java.lang.Double.longBitsToDouble(i1))
+                        "Ljava/lang/Integer;" -> Integer.compare(i0.toInt(), i1.toInt())
+                        "Ljava/lang/Long;" -> java.lang.Long.compare(i0, i1)
+                        "Ljava/lang/Short;" -> java.lang.Short.compare(i0.toInt().toShort(), i1.toInt().toShort())
+                        "Ljava/lang/Byte;" -> java.lang.Byte.compare(i0.toInt().toByte(), i1.toInt().toByte())
+                        "Ljava/lang/Character;" -> Character.compare(i0.toInt().toChar(), i1.toInt().toChar())
+                        "Ljava/lang/Boolean;" -> java.lang.Boolean.compare(i0 != 0L, i1 != 0L)
+                        else -> i0.compareTo(i1)
+                    }
+                    return emitOne(SymVal.intConst(c.toLong()))
+                }
+                return emitOne(SymVal.INT_UNKNOWN)
+            }
+            if ((dc == "Ljava/lang/Float;" || dc == "Ljava/lang/Double;") && args.isNotEmpty()) {
+                val a0 = args[0]
+                val bits = a0.intVal ?: a0.objId.takeIf { it >= 0 }?.let { ctx.heap[it]?.fields?.get("\$val")?.intVal }
+                when (mn) {
+                    "floatToIntBits" -> {
+                        ctx.mayThrow = false
+                        if (bits != null) {
+                            return emitOne(SymVal.intConst(java.lang.Float.floatToIntBits(java.lang.Float.intBitsToFloat(bits.toInt())).toLong(), a0.taint, a0.sourceTags))
+                        }
+                        return emitOne(SymVal.INT_UNKNOWN)
+                    }
+                    "floatToRawIntBits", "intBitsToFloat" -> {
+                        ctx.mayThrow = false
+                        if (bits != null) return emitOne(SymVal.intConst(bits.toInt().toLong(), a0.taint, a0.sourceTags))
+                        return emitOne(SymVal.INT_UNKNOWN)
+                    }
+                    "doubleToLongBits" -> {
+                        ctx.mayThrow = false
+                        if (bits != null) {
+                            return emitOne(SymVal.intConst(java.lang.Double.doubleToLongBits(java.lang.Double.longBitsToDouble(bits)), a0.taint, a0.sourceTags))
+                        }
+                        return emitOne(SymVal.INT_UNKNOWN)
+                    }
+                    "doubleToRawLongBits", "longBitsToDouble" -> {
+                        ctx.mayThrow = false
+                        if (bits != null) return emitOne(SymVal.intConst(bits, a0.taint, a0.sourceTags))
+                        return emitOne(SymVal.INT_UNKNOWN)
+                    }
+                    "isNaN" -> {
+                        ctx.mayThrow = false
+                        if (bits != null) {
+                            val nan = if (dc == "Ljava/lang/Float;") java.lang.Float.intBitsToFloat(bits.toInt()).isNaN() else java.lang.Double.longBitsToDouble(bits).isNaN()
+                            return emitOne(SymVal.intConst(if (nan) 1L else 0L))
+                        }
+                        return emitOne(SymVal.BOOL_UNKNOWN)
+                    }
+                    "isInfinite" -> {
+                        ctx.mayThrow = false
+                        if (bits != null) {
+                            val inf = if (dc == "Ljava/lang/Float;") java.lang.Float.intBitsToFloat(bits.toInt()).isInfinite() else java.lang.Double.longBitsToDouble(bits).isInfinite()
+                            return emitOne(SymVal.intConst(if (inf) 1L else 0L))
+                        }
+                        return emitOne(SymVal.BOOL_UNKNOWN)
+                    }
+                }
+            }
+            if ((dc == "Ljava/lang/Integer;" || dc == "Ljava/lang/Long;") && isStaticInvoke && args.isNotEmpty()) {
+                val isLong = dc == "Ljava/lang/Long;"
+                val a0 = args[0]
+                val v0 = a0.intVal
+                val v1 = args.getOrNull(1)?.intVal
+                val bitRes: Long? = when (mn) {
+                    "highestOneBit" -> v0?.let { if (isLong) java.lang.Long.highestOneBit(it) else Integer.highestOneBit(it.toInt()).toLong() }
+                    "lowestOneBit" -> v0?.let { if (isLong) java.lang.Long.lowestOneBit(it) else Integer.lowestOneBit(it.toInt()).toLong() }
+                    "numberOfLeadingZeros" -> v0?.let { (if (isLong) java.lang.Long.numberOfLeadingZeros(it) else Integer.numberOfLeadingZeros(it.toInt())).toLong() }
+                    "numberOfTrailingZeros" -> v0?.let { (if (isLong) java.lang.Long.numberOfTrailingZeros(it) else Integer.numberOfTrailingZeros(it.toInt())).toLong() }
+                    "bitCount" -> v0?.let { (if (isLong) java.lang.Long.bitCount(it) else Integer.bitCount(it.toInt())).toLong() }
+                    "signum" -> v0?.let { (if (isLong) java.lang.Long.signum(it) else Integer.signum(it.toInt())).toLong() }
+                    "reverse" -> v0?.let { if (isLong) java.lang.Long.reverse(it) else Integer.reverse(it.toInt()).toLong() }
+                    "reverseBytes" -> v0?.let { if (isLong) java.lang.Long.reverseBytes(it) else Integer.reverseBytes(it.toInt()).toLong() }
+                    "rotateLeft" -> if (v0 != null && v1 != null) (if (isLong) java.lang.Long.rotateLeft(v0, v1.toInt()) else Integer.rotateLeft(v0.toInt(), v1.toInt()).toLong()) else null
+                    "rotateRight" -> if (v0 != null && v1 != null) (if (isLong) java.lang.Long.rotateRight(v0, v1.toInt()) else Integer.rotateRight(v0.toInt(), v1.toInt()).toLong()) else null
+                    "compareUnsigned" -> if (v0 != null && v1 != null) (if (isLong) java.lang.Long.compareUnsigned(v0, v1) else Integer.compareUnsigned(v0.toInt(), v1.toInt())).toLong() else null
+                    "toUnsignedLong" -> if (!isLong && v0 != null) Integer.toUnsignedLong(v0.toInt()) else null
+                    "sum" -> if (v0 != null && v1 != null) (if (isLong) v0 + v1 else (v0.toInt() + v1.toInt()).toLong()) else null
+                    "max" -> if (v0 != null && v1 != null) (if (isLong) maxOf(v0, v1) else maxOf(v0.toInt(), v1.toInt()).toLong()) else null
+                    "min" -> if (v0 != null && v1 != null) (if (isLong) minOf(v0, v1) else minOf(v0.toInt(), v1.toInt()).toLong()) else null
+                    else -> null
+                }
+                if (mn in setOf(
+                        "highestOneBit", "lowestOneBit", "numberOfLeadingZeros", "numberOfTrailingZeros",
+                        "bitCount", "signum", "reverse", "reverseBytes", "rotateLeft", "rotateRight",
+                        "compareUnsigned", "toUnsignedLong", "sum", "max", "min"
+                    )
+                ) {
+                    ctx.mayThrow = false
+                    val t = a0.taint or (args.getOrNull(1)?.taint ?: 0L)
+                    return emitOne(if (bitRes != null) SymVal.intConst(bitRes, t, a0.sourceTags) else SymVal.INT_UNKNOWN.withTaint(t, a0.sourceTags))
+                }
+            }
+            if (mn == "compareTo" && args.size >= 2) {
+                val i0 = args[0].intVal ?: args[0].objId.takeIf { it >= 0 }?.let { ctx.heap[it]?.fields?.get("\$val")?.intVal }
+                val i1 = args[1].intVal ?: args[1].objId.takeIf { it >= 0 }?.let { ctx.heap[it]?.fields?.get("\$val")?.intVal }
+                if (i0 != null && i1 != null) {
+                    val c = when (dc) {
+                        "Ljava/lang/Float;" -> java.lang.Float.compare(java.lang.Float.intBitsToFloat(i0.toInt()), java.lang.Float.intBitsToFloat(i1.toInt()))
+                        "Ljava/lang/Double;" -> java.lang.Double.compare(java.lang.Double.longBitsToDouble(i0), java.lang.Double.longBitsToDouble(i1))
+                        else -> i0.compareTo(i1)
+                    }
+                    return emitOne(SymVal.intConst(c.toLong()))
+                }
+                return emitOne(SymVal.INT_UNKNOWN)
+            }
+            if (mn in UNBOX_METHODS && args.isNotEmpty()) {
+                val a0 = args[0]
+                val fv = if (a0.objId >= 0) ctx.heap[a0.objId]?.fields?.get("\$val") else null
+                return emitOne(fv ?: a0)
+            }
+            if (mn == "toHexString" || mn == "toOctalString" || mn == "toBinaryString") {
+                ctx.mayThrow = false
+                val v = args.firstOrNull()
+                val iv = v?.intVal
+                val s = if (iv != null) {
+                    when {
+                        dc == "Ljava/lang/Integer;" && mn == "toHexString" -> Integer.toHexString(iv.toInt())
+                        dc == "Ljava/lang/Integer;" && mn == "toOctalString" -> Integer.toOctalString(iv.toInt())
+                        dc == "Ljava/lang/Integer;" && mn == "toBinaryString" -> Integer.toBinaryString(iv.toInt())
+                        dc == "Ljava/lang/Long;" && mn == "toHexString" -> java.lang.Long.toHexString(iv)
+                        dc == "Ljava/lang/Long;" && mn == "toOctalString" -> java.lang.Long.toOctalString(iv)
+                        dc == "Ljava/lang/Long;" && mn == "toBinaryString" -> java.lang.Long.toBinaryString(iv)
+                        else -> null
+                    }
+                } else null
+                val t = DomainOps.combinedTaint(v, ctx.heap)
+                val tags = DomainOps.combinedSourceTags(v, ctx.heap)
+                return emitOne(if (s != null) SymVal.strConst(s, t).copy(sourceTags = tags) else SymVal(nullness = Nullness.NON_NULL, taint = t, sourceTags = tags))
+            }
+            if (mn == "toString" && args.isNotEmpty()) {
+                ctx.mayThrow = false
+                val v = args[0]
+                val fv = if (v.objId >= 0) ctx.heap[v.objId]?.fields?.get("\$val") else null
+                val eff = fv ?: v
+                val radix = if (isStaticInvoke && params.size == 2 && params[1] == "I") args.getOrNull(1)?.intVal?.toInt() else null
+                val s = eff.intVal?.let { iv ->
+                    when {
+                        dc == "Ljava/lang/Integer;" && radix != null -> Integer.toString(iv.toInt(), radix)
+                        dc == "Ljava/lang/Long;" && radix != null -> java.lang.Long.toString(iv, radix)
+                        dc == "Ljava/lang/Float;" -> java.lang.Float.intBitsToFloat(iv.toInt()).toString()
+                        dc == "Ljava/lang/Double;" -> java.lang.Double.longBitsToDouble(iv).toString()
+                        dc == "Ljava/lang/Boolean;" -> if (iv != 0L) "true" else "false"
+                        dc == "Ljava/lang/Character;" -> iv.toInt().toChar().toString()
+                        dc == "Ljava/lang/Integer;" || dc == "Ljava/lang/Short;" || dc == "Ljava/lang/Byte;" -> iv.toInt().toString()
+                        else -> iv.toString()
+                    }
+                } ?: DomainOps.stringOf(eff, ctx.heap)
+                val out = if (s != null) SymVal.strConst(s, eff.taint).copy(sourceTags = eff.sourceTags)
+                else SymVal(nullness = Nullness.NON_NULL, taint = eff.taint, sourceTags = eff.sourceTags)
+                return emitOne(out.withExtraProvenance(eff.extraKeyTag, eff.extraOwnerClassId))
+            }
+            if (mn == "parseInt" || mn == "parseLong" || mn == "parseShort" || mn == "parseByte" ||
+                mn == "parseBoolean" || mn == "parseFloat" || mn == "parseDouble"
+            ) {
+                val a0 = args.getOrNull(0)
+                val s = DomainOps.exactStringOf(a0, ctx.heap)
+                val t = DomainOps.combinedTaint(a0, ctx.heap)
+                val tags = DomainOps.combinedSourceTags(a0, ctx.heap)
+                val parsed = when (mn) {
+                    "parseBoolean" -> s?.let { if (it.equals("true", ignoreCase = true)) 1L else 0L }
+                    "parseInt", "parseLong", "parseShort", "parseByte" -> s?.toLongOrNull()
+                    "parseFloat" -> s?.toFloatOrNull()?.let { java.lang.Float.floatToRawIntBits(it).toLong() }
+                    "parseDouble" -> s?.toDoubleOrNull()?.let { java.lang.Double.doubleToRawLongBits(it) }
+                    else -> null
+                }
+                val base = if (parsed != null) {
+                    SymVal.intConst(parsed, t, tags)
+                } else {
+                    SymVal(nullness = Nullness.NON_NULL, taint = t, sourceTags = tags)
+                }
+                return emitOne(base.withExtraProvenance(a0?.extraKeyTag, a0?.extraOwnerClassId ?: -1))
+            }
+            if (dc == "Ljava/lang/Character;" && isStaticInvoke && args.isNotEmpty()) {
+                val a0 = args[0]
+                val cp = a0.intVal?.toInt()
+                when (mn) {
+                    "isLetter", "isDigit", "isLetterOrDigit", "isAlphabetic",
+                    "isWhitespace", "isSpaceChar", "isUpperCase", "isLowerCase", "isTitleCase",
+                    "isJavaIdentifierStart", "isJavaIdentifierPart",
+                    "isUnicodeIdentifierStart", "isUnicodeIdentifierPart", "isIdentifierIgnorable" -> {
+                        ctx.mayThrow = false
+                        if (cp != null) {
+                            val b = when (mn) {
+                                "isLetter" -> Character.isLetter(cp)
+                                "isDigit" -> Character.isDigit(cp)
+                                "isLetterOrDigit" -> Character.isLetterOrDigit(cp)
+                                "isAlphabetic" -> Character.isAlphabetic(cp)
+                                "isWhitespace" -> Character.isWhitespace(cp)
+                                "isSpaceChar" -> Character.isSpaceChar(cp)
+                                "isUpperCase" -> Character.isUpperCase(cp)
+                                "isLowerCase" -> Character.isLowerCase(cp)
+                                "isTitleCase" -> Character.isTitleCase(cp)
+                                "isJavaIdentifierStart" -> Character.isJavaIdentifierStart(cp)
+                                "isJavaIdentifierPart" -> Character.isJavaIdentifierPart(cp)
+                                "isUnicodeIdentifierStart" -> Character.isUnicodeIdentifierStart(cp)
+                                "isUnicodeIdentifierPart" -> Character.isUnicodeIdentifierPart(cp)
+                                "isIdentifierIgnorable" -> Character.isIdentifierIgnorable(cp)
+                                else -> false
+                            }
+                            return emitOne(SymVal.intConst(if (b) 1L else 0L, a0.taint, a0.sourceTags))
+                        }
+                        return emitOne(SymVal.BOOL_UNKNOWN.withTaint(a0.taint, a0.sourceTags))
+                    }
+                    "toLowerCase", "toUpperCase" -> {
+                        ctx.mayThrow = false
+                        if (cp != null) {
+                            val converted = if (mn == "toLowerCase") Character.toLowerCase(cp) else Character.toUpperCase(cp)
+                            return emitOne(SymVal.intConst(converted.toLong(), a0.taint, a0.sourceTags))
+                        }
+                        return emitOne(SymVal(nullness = Nullness.NON_NULL, intMin = 0L, intMax = 65535L, taint = a0.taint, sourceTags = a0.sourceTags))
+                    }
+                    "charCount" -> {
+                        ctx.mayThrow = false
+                        if (cp != null) {
+                            return emitOne(SymVal.intConst(Character.charCount(cp).toLong(), a0.taint, a0.sourceTags))
+                        }
+                        return emitOne(SymVal.intRange(1L, 2L, a0.taint, a0.sourceTags))
+                    }
+                    "digit" -> {
+                        ctx.mayThrow = false
+                        val radix = args.getOrNull(1)?.intVal?.toInt()
+                        if (cp != null && radix != null) {
+                            return emitOne(SymVal.intConst(Character.digit(cp, radix).toLong(), a0.taint, a0.sourceTags))
+                        }
+                        return emitOne(SymVal.INT_UNKNOWN)
+                    }
+                    "forDigit" -> {
+                        ctx.mayThrow = false
+                        val radix = args.getOrNull(1)?.intVal?.toInt()
+                        if (cp != null && radix != null) {
+                            return emitOne(SymVal.intConst(Character.forDigit(cp, radix).code.toLong(), a0.taint, a0.sourceTags))
+                        }
+                        return emitOne(SymVal.NON_NEG_INT)
+                    }
+                    "isISOControl", "isSurrogate", "isHighSurrogate", "isLowSurrogate", "isDefined" -> {
+                        ctx.mayThrow = false
+                        if (cp != null) {
+                            val b = when (mn) {
+                                "isISOControl" -> Character.isISOControl(cp)
+                                "isSurrogate" -> Character.isSurrogate(cp.toChar())
+                                "isHighSurrogate" -> Character.isHighSurrogate(cp.toChar())
+                                "isLowSurrogate" -> Character.isLowSurrogate(cp.toChar())
+                                else -> Character.isDefined(cp)
+                            }
+                            return emitOne(SymVal.intConst(if (b) 1L else 0L, a0.taint, a0.sourceTags))
+                        }
+                        return emitOne(SymVal.BOOL_UNKNOWN)
+                    }
+                    "toCodePoint" -> {
+                        ctx.mayThrow = false
+                        val low = args.getOrNull(1)?.intVal?.toInt()
+                        if (cp != null && low != null) {
+                            return emitOne(SymVal.intConst(Character.toCodePoint(cp.toChar(), low.toChar()).toLong()))
+                        }
+                        return emitOne(SymVal.NON_NEG_INT)
+                    }
+                }
+            }
+        }
+        if ((dc == "Ljava/lang/Math;" || dc == "Ljava/lang/StrictMath;") && args.isNotEmpty()) {
+            ctx.mayThrow = false
+            val p0 = params.firstOrNull()
+            val a0 = args[0]
+            val a1 = args.getOrNull(1)
+            val v0 = a0.intVal
+            val v1 = a1?.intVal
+            val res: SymVal? = when (mn) {
+                "abs" -> v0?.let {
+                    val outBits = when (p0) {
+                        "I" -> kotlin.math.abs(it.toInt()).toLong()
+                        "J" -> kotlin.math.abs(it)
+                        "F" -> java.lang.Float.floatToRawIntBits(kotlin.math.abs(java.lang.Float.intBitsToFloat(it.toInt()))).toLong()
+                        "D" -> java.lang.Double.doubleToRawLongBits(kotlin.math.abs(java.lang.Double.longBitsToDouble(it)))
+                        else -> null
+                    }
+                    outBits?.let { b -> SymVal.intConst(b, a0.taint, a0.sourceTags) }
+                }
+                "min", "max" -> if (v0 != null && v1 != null) {
+                    val isMin = mn == "min"
+                    val outBits = when (p0) {
+                        "I" -> (if (isMin) kotlin.math.min(v0.toInt(), v1.toInt()) else kotlin.math.max(v0.toInt(), v1.toInt())).toLong()
+                        "J" -> if (isMin) kotlin.math.min(v0, v1) else kotlin.math.max(v0, v1)
+                        "F" -> {
+                            val f0 = java.lang.Float.intBitsToFloat(v0.toInt())
+                            val f1 = java.lang.Float.intBitsToFloat(v1.toInt())
+                            java.lang.Float.floatToRawIntBits(if (isMin) Math.min(f0, f1) else Math.max(f0, f1)).toLong()
+                        }
+                        "D" -> {
+                            val d0 = java.lang.Double.longBitsToDouble(v0)
+                            val d1 = java.lang.Double.longBitsToDouble(v1)
+                            java.lang.Double.doubleToRawLongBits(if (isMin) Math.min(d0, d1) else Math.max(d0, d1))
+                        }
+                        else -> null
+                    }
+                    outBits?.let { b -> SymVal.intConst(b, a0.taint or (a1?.taint ?: 0L)) }
+                } else null
+                "sqrt", "floor", "ceil", "sin", "cos", "tan" -> v0?.takeIf { p0 == "D" }?.let {
+                    val d = java.lang.Double.longBitsToDouble(it)
+                    val out = when (mn) {
+                        "sqrt" -> kotlin.math.sqrt(d)
+                        "floor" -> kotlin.math.floor(d)
+                        "ceil" -> kotlin.math.ceil(d)
+                        "sin" -> kotlin.math.sin(d)
+                        "cos" -> kotlin.math.cos(d)
+                        else -> kotlin.math.tan(d)
+                    }
+                    SymVal.intConst(java.lang.Double.doubleToRawLongBits(out), a0.taint, a0.sourceTags)
+                }
+                "pow" -> if (p0 == "D" && v0 != null && v1 != null) {
+                    SymVal.intConst(java.lang.Double.doubleToRawLongBits(Math.pow(java.lang.Double.longBitsToDouble(v0), java.lang.Double.longBitsToDouble(v1))))
+                } else null
+                else -> null
+            }
+            if (res != null) return emitOne(res)
+        }
+
+        // ==================== 4. Arrays / reflect.Array / System.arraycopy / ByteBuffer / Base64 ====================
+        if (dc == "Ljava/lang/reflect/Array;" && mn == "newInstance") {
+            val compArg = args.getOrNull(0)
+            val compDesc = compArg?.classId?.takeIf { it >= 0 }?.let { source.classDescriptor(it) } ?: "Ljava/lang/Object;"
+            val dimsArg = args.getOrNull(1)
+            val dimsObj = if (dimsArg != null && dimsArg.objId >= 0) ctx.heap[dimsArg.objId] else null
+            val singleLen = dimsArg?.intVal?.toInt()
+            if (singleLen != null) {
+                if (singleLen < 0) {
+                    return ModelOutcome.Throws(source.internClassId("Ljava/lang/NegativeArraySizeException;"), ctx.heap, ctx.statics, ctx.crypto)
+                }
+                ctx.mayThrow = false
+                val outerId = allocSiteId()
+                ctx.heap = ctx.heap.put(
+                    outerId,
+                    HeapObj(
+                        concreteClassId = source.internClassId("[$compDesc"),
+                        arrayLength = singleLen,
+                        flags = ObjFlags.FRESH_LOCAL_NEW
+                    )
+                )
+                return emitOne(SymVal.obj(outerId))
+            }
+            val numDims = (dimsObj?.arrayLength ?: dimsObj?.arrayElems?.size ?: 2).coerceIn(1, 8)
+            val dimLens = IntArray(numDims) { k -> dimsObj?.arrayElems?.get(k)?.intVal?.toInt() ?: -1 }
+            if (dimLens.any { it < -1 }) {
+                return ModelOutcome.Throws(source.internClassId("Ljava/lang/NegativeArraySizeException;"), ctx.heap, ctx.statics, ctx.crypto)
+            }
+            for (k in 0 until numDims) {
+                val dv = dimsObj?.arrayElems?.get(k)?.intVal?.toInt()
+                if (dv != null && dv < 0) {
+                    return ModelOutcome.Throws(source.internClassId("Ljava/lang/NegativeArraySizeException;"), ctx.heap, ctx.statics, ctx.crypto)
+                }
+            }
+            fun buildMultiDim(level: Int): Int {
+                val id = allocSiteId()
+                val remDims = numDims - level
+                val arrCid = source.internClassId("[".repeat(remDims) + compDesc)
+                val len = dimsObj?.arrayElems?.get(level)?.intVal?.toInt()
+                if (remDims == 1 || len == null || len <= 0 || len > 32) {
+                    ctx.heap = ctx.heap.put(
+                        id,
+                        HeapObj(concreteClassId = arrCid, arrayLength = len?.takeIf { it >= 0 }, flags = ObjFlags.FRESH_LOCAL_NEW)
+                    )
+                } else {
+                    var elems = PersistentIntMap.empty<SymVal>()
+                    for (i in 0 until len) {
+                        elems = elems.put(i, SymVal.obj(buildMultiDim(level + 1)))
+                    }
+                    ctx.heap = ctx.heap.put(
+                        id,
+                        HeapObj(concreteClassId = arrCid, arrayLength = len, arrayElems = elems, flags = ObjFlags.FRESH_LOCAL_NEW)
+                    )
+                }
+                return id
+            }
+            ctx.mayThrow = false
+            val outerId = buildMultiDim(0)
+            return emitOne(SymVal.obj(outerId))
+        }
+        if (dc == "Ljava/lang/System;") {
+            if (mn == "currentTimeMillis" || mn == "nanoTime") {
+                ctx.mayThrow = false
+                return emitOne(SymVal(nullness = Nullness.NON_NULL, taint = TaintBits.BYTE_PREDICTABLE_SEED))
+            }
+            if (mn == "getProperty" && args.isNotEmpty()) {
+                ctx.mayThrow = false
+                val key = DomainOps.stringOf(args[0], ctx.heap)
+                val defVal = args.getOrNull(1) ?: SymVal.NULL
+                val known = when (key) {
+                    "line.separator" -> "\n"
+                    "file.separator" -> "/"
+                    "path.separator" -> ":"
+                    "os.name" -> "Linux"
+                    "os.arch" -> "aarch64"
+                    "java.version" -> "0"
+                    "java.runtime.version" -> "0.9"
+                    "java.vm.name" -> "Dalvik"
+                    "java.vm.version" -> "2.1.0"
+                    "java.vendor" -> "The Android Project"
+                    "java.specification.version" -> "0.9"
+                    "http.agent" -> "Dalvik/2.1.0 (Linux; U; Android 14)"
+                    else -> null
+                }
+                return emitOne(if (known != null) SymVal.strConst(known) else defVal)
+            }
+            if (mn == "arraycopy" && args.size >= 5) {
+                val src = args[0]
+                val srcPos = args[1].intVal?.toInt()
+                val dst = args[2]
+                val dstPos = args[3].intVal?.toInt()
+                val len = args[4].intVal?.toInt()
+                if (src.isDefNull || dst.isDefNull) {
+                    return ModelOutcome.Throws(source.internClassId("Ljava/lang/NullPointerException;"), ctx.heap, ctx.statics, ctx.crypto)
+                }
+                val srcObj = if (src.objId >= 0) ctx.heap[src.objId] else null
+                val dstObj = if (dst.objId >= 0) ctx.heap[dst.objId] else null
+                val srcDesc = srcObj?.concreteClassId?.takeIf { it >= 0 }?.let { source.classDescriptor(it) }
+                val dstDesc = dstObj?.concreteClassId?.takeIf { it >= 0 }?.let { source.classDescriptor(it) }
+                if (srcDesc != null && dstDesc != null) {
+                    if (!srcDesc.startsWith("[") || !dstDesc.startsWith("[")) {
+                        return ModelOutcome.Throws(source.internClassId("Ljava/lang/ArrayStoreException;"), ctx.heap, ctx.statics, ctx.crypto)
+                    }
+                    val sc = srcDesc.substring(1)
+                    val dcElem = dstDesc.substring(1)
+                    if ((sc.length == 1 || dcElem.length == 1) && sc != dcElem) {
+                        return ModelOutcome.Throws(source.internClassId("Ljava/lang/ArrayStoreException;"), ctx.heap, ctx.statics, ctx.crypto)
+                    }
+                }
+                if (srcPos != null && dstPos != null && len != null) {
+                    val srcLen = srcObj?.arrayLength
+                    val dstLen = dstObj?.arrayLength
+                    if (srcPos < 0 || dstPos < 0 || len < 0 ||
+                        (srcLen != null && srcPos.toLong() + len.toLong() > srcLen.toLong()) ||
+                        (dstLen != null && dstPos.toLong() + len.toLong() > dstLen.toLong())
+                    ) {
+                        return ModelOutcome.Throws(source.internClassId("Ljava/lang/ArrayIndexOutOfBoundsException;"), ctx.heap, ctx.statics, ctx.crypto)
+                    }
+                }
+                var copyProvenSafe = src.isDefNonNull && dst.isDefNonNull &&
+                    srcPos != null && dstPos != null && len != null &&
+                    srcObj?.arrayLength != null && dstObj?.arrayLength != null &&
+                    srcDesc != null && dstDesc != null
+                val srcTaint = DomainOps.combinedTaint(src, ctx.heap)
+                val srcTags = DomainOps.combinedSourceTags(src, ctx.heap)
+                if (dst.objId >= 0 && dstObj != null) {
+                    val srcFresh = srcObj != null && (srcObj.flags and ObjFlags.FRESH_LOCAL_NEW) != 0
+                    val isDstObjArr = dstDesc != null && (dstDesc.startsWith("[L") || dstDesc.startsWith("[["))
+                    val dstElemCid = if (isDstObjArr) source.internClassId(dstDesc!!.substring(1)) else -1
+                    var nextElems = dstObj.arrayElems
+                    var nextUnknown = dstObj.arrayUnknown
+                    if (srcObj != null && srcPos != null && dstPos != null && len != null && srcPos >= 0 && dstPos >= 0 && len >= 0) {
+                        for (k in 0 until len) {
+                            val ev = srcObj.arrayElems[srcPos + k] ?: srcObj.arrayUnknown ?: run {
+                                if (srcFresh && srcDesc != null) {
+                                    when (srcDesc.substring(1)) {
+                                        "Z", "B", "S", "C", "I", "J", "F", "D" -> SymVal.intConst(0L)
+                                        else -> SymVal.NULL
+                                    }
+                                } else null
+                            } ?: continue
+                            if (isDstObjArr && !ev.isDefNull) {
+                                val evCid = when {
+                                    ev.objId >= 0 -> ctx.heap[ev.objId]?.concreteClassId ?: -1
+                                    ev.strVal != null -> source.classIdOf("Ljava/lang/String;")
+                                    ev.classId >= 0 -> source.classIdOf("Ljava/lang/Class;")
+                                    ev.exactClassId >= 0 -> ev.exactClassId
+                                    else -> -1
+                                }
+                                if (evCid >= 0 && !source.isSubclassOfId(evCid, dstElemCid)) {
+                                    return ModelOutcome.Throws(source.internClassId("Ljava/lang/ArrayStoreException;"), ctx.heap, ctx.statics, ctx.crypto)
+                                }
+                                if (evCid < 0) copyProvenSafe = false
+                            }
+                            nextElems = nextElems.put(dstPos + k, ev)
+                        }
+                    } else {
+                        nextUnknown = SymVal(taint = srcTaint, sourceTags = srcTags)
+                    }
+                    val nextFlags = if (srcFresh && srcPos != null && dstPos != null && len != null) {
+                        dstObj.flags
+                    } else {
+                        dstObj.flags and ObjFlags.FRESH_LOCAL_NEW.inv()
+                    }
+                    ctx.heap = ctx.heap.put(
+                        dst.objId,
+                        dstObj.copy(
+                            arrayElems = nextElems,
+                            arrayUnknown = nextUnknown,
+                            taint = (dstObj.taint and TaintBits.BYTE_ZERO_INIT.inv()) or srcTaint,
+                            sourceTags = dstObj.sourceTags + srcTags,
+                            stringContent = srcObj?.stringContent ?: dstObj.stringContent,
+                            flags = nextFlags
+                        )
+                    )
+                }
+                if (copyProvenSafe) ctx.mayThrow = false
+                ctx.mayThrowArrayOob = !copyProvenSafe && (srcPos == null || dstPos == null || len == null)
+                return emitOne(SymVal.UNKNOWN)
+            }
+        }
+        if (dc == "Ljava/lang/Runtime;") {
+            when (mn) {
+                "getRuntime" -> {
+                    ctx.mayThrow = false
+                    val id = allocSiteId()
+                    ctx.heap = ctx.heap.put(id, HeapObj(concreteClassId = source.classIdOf(dc)))
+                    return emitOne(SymVal.obj(id))
+                }
+                "availableProcessors" -> {
+                    ctx.mayThrow = false
+                    return emitOne(SymVal.intConst(2L))
+                }
+            }
+        }
+        return null
+    }
+
+    private fun modelStringBuilder(
+        dc: String,
+        mn: String,
+        params: Array<String>,
+        args: List<SymVal>,
+        ctx: CallCtx,
+        allocSiteId: () -> Int
+    ): SymVal? {
         val recv = args.firstOrNull() ?: return null
         return when (mn) {
             "<init>" -> {
                 val initArg = args.getOrNull(1)
                 if (recv.isDefNonNull && (initArg == null || params.firstOrNull() != "I")) ctx.mayThrow = false
-                val initStr = if (initArg != null) DomainOps.stringOf(initArg, ctx.heap) else ""
+                val initStr = if (initArg != null && params.firstOrNull() != "I") DomainOps.stringOf(initArg, ctx.heap) else ""
+                val initTmpl = if (initStr == null && initArg != null && params.firstOrNull() != "I") {
+                    DomainOps.stringOrTemplateOf(initArg, ctx.heap) ?: "{*}"
+                } else null
                 val extBit = if (initStr != null && isExternalStoragePath(initStr)) TaintBits.EXTERNAL_STORAGE_PATH else 0L
                 val t = DomainOps.combinedTaint(initArg, ctx.heap) or extBit
                 val tags = DomainOps.combinedSourceTags(initArg, ctx.heap)
                 ctx.updateOrCreateObj(recv.objId, source.classIdOf(dc)) {
-                    it.copy(stringContent = initStr, taint = it.taint or t, sourceTags = it.sourceTags + tags)
+                    val nextFields = if (initTmpl != null) it.fields + ("\$template" to SymVal.strConst(initTmpl)) else it.fields - "\$template"
+                    it.copy(fields = nextFields, stringContent = initStr, taint = it.taint or t, sourceTags = it.sourceTags + tags)
                 }
                 SymVal.UNKNOWN
             }
@@ -3285,13 +5512,32 @@ class RuntimeModels(
                 if (recv.isDefNonNull) ctx.mayThrow = false
                 val a1 = args.getOrNull(1)
                 val p0 = params.firstOrNull()
-                val appStr = DomainOps.stringOf(a1, ctx.heap) ?: a1?.intVal?.let { iv ->
-                    when (p0) {
-                        "C" -> iv.toInt().toChar().toString()
-                        "Z" -> if (iv != 0L) "true" else "false"
-                        else -> iv.toString()
-                    }
+                val appStr = when {
+                    a1 == null -> null
+                    p0 == "C" -> a1.intVal?.toInt()?.toChar()?.toString()
+                    p0 == "Z" -> a1.intVal?.let { if (it != 0L) "true" else "false" }
+                    p0 == "I" || p0 == "B" || p0 == "S" -> a1.intVal?.toInt()?.toString()
+                    p0 == "J" -> a1.intVal?.toString()
+                    p0 == "F" -> a1.intVal?.let { java.lang.Float.intBitsToFloat(it.toInt()).toString() }
+                    p0 == "D" -> a1.intVal?.let { java.lang.Double.longBitsToDouble(it).toString() }
+                    a1.isDefNull -> "null"
+                    else -> DomainOps.stringOf(a1, ctx.heap) ?: a1.objId.takeIf { it >= 0 }?.let { oid ->
+                        val o = ctx.heap[oid]
+                        val bv = o?.fields?.get("\$val")
+                        val od = o?.concreteClassId?.takeIf { it >= 0 }?.let { source.classDescriptor(it) }
+                        bv?.intVal?.let { iv ->
+                            when (od) {
+                                "Ljava/lang/Float;" -> java.lang.Float.intBitsToFloat(iv.toInt()).toString()
+                                "Ljava/lang/Double;" -> java.lang.Double.longBitsToDouble(iv).toString()
+                                "Ljava/lang/Boolean;" -> if (iv != 0L) "true" else "false"
+                                "Ljava/lang/Character;" -> iv.toInt().toChar().toString()
+                                "Ljava/lang/Integer;", "Ljava/lang/Short;", "Ljava/lang/Byte;" -> iv.toInt().toString()
+                                else -> iv.toString()
+                            }
+                        }
+                    } ?: a1.intVal?.toString()
                 }
+                val appTmpl = appStr ?: DomainOps.stringOrTemplateOf(a1, ctx.heap) ?: "{*}"
                 var t = DomainOps.combinedTaint(a1, ctx.heap)
                 var tags = DomainOps.combinedSourceTags(a1, ctx.heap)
                 if (isLocationObject(a1, ctx.heap)) {
@@ -3300,20 +5546,32 @@ class RuntimeModels(
                 }
                 ctx.updateOrCreateObj(recv.objId, source.classIdOf(dc)) { obj ->
                     val nextStr = if (obj.stringContent != null && appStr != null) obj.stringContent + appStr else null
+                    val nextFields = if (nextStr != null) {
+                        obj.fields - "\$template"
+                    } else {
+                        val prevTmpl = obj.stringContent ?: obj.fields["\$template"]?.strVal ?: ""
+                        val combined = (prevTmpl + appTmpl).replace("{*}{*}", "{*}").take(1024)
+                        obj.fields + ("\$template" to SymVal.strConst(combined))
+                    }
                     val extBit = if (
                         (obj.stringContent != null && isExternalStoragePath(obj.stringContent)) ||
                         (nextStr != null && isExternalStoragePath(nextStr))
                     ) TaintBits.EXTERNAL_STORAGE_PATH else 0L
-                    obj.copy(stringContent = nextStr, taint = obj.taint or t or extBit, sourceTags = obj.sourceTags + tags)
+                    obj.copy(fields = nextFields, stringContent = nextStr, taint = obj.taint or t or extBit, sourceTags = obj.sourceTags + tags)
                 }
                 recv
             }
             "reverse" -> {
                 if (recv.isDefNonNull) ctx.mayThrow = false
                 ctx.updateOrCreateObj(recv.objId, source.classIdOf(dc)) { obj ->
-                    obj.copy(stringContent = obj.stringContent?.reversed())
+                    obj.copy(fields = obj.fields - "\$template", stringContent = obj.stringContent?.reversed())
                 }
                 recv
+            }
+            "length" -> {
+                if (recv.isDefNonNull) ctx.mayThrow = false
+                val s = if (recv.objId >= 0) ctx.heap[recv.objId]?.stringContent else null
+                if (s != null) SymVal.intConst(s.length.toLong()) else SymVal.NON_NEG_INT
             }
             "toString" -> {
                 if (recv.isDefNonNull) ctx.mayThrow = false
@@ -3321,8 +5579,27 @@ class RuntimeModels(
                 val t = DomainOps.combinedTaint(recv, ctx.heap)
                 val tags = DomainOps.combinedSourceTags(recv, ctx.heap)
                 val s = obj?.stringContent
-                if (s != null) SymVal.strConst(s, t).copy(sourceTags = tags)
-                else SymVal(nullness = Nullness.NON_NULL, taint = t, sourceTags = tags)
+                if (s != null) {
+                    SymVal.strConst(s, t).copy(sourceTags = tags)
+                } else {
+                    val tmpl = obj?.fields?.get("\$template")?.strVal
+                    if (tmpl != null && tmpl.replace("{*}", "").isNotEmpty()) {
+                        val sid = allocSiteId()
+                        ctx.heap = ctx.heap.put(
+                            sid,
+                            HeapObj(
+                                concreteClassId = source.classIdOf("Ljava/lang/String;"),
+                                fields = mapOf("\$template" to SymVal.strConst(tmpl)),
+                                stringContent = null,
+                                taint = t,
+                                sourceTags = tags
+                            )
+                        )
+                        SymVal.obj(sid, t).copy(sourceTags = tags)
+                    } else {
+                        SymVal(nullness = Nullness.NON_NULL, taint = t, sourceTags = tags)
+                    }
+                }
             }
             else -> null
         }
@@ -3451,6 +5728,16 @@ class RuntimeModels(
                 return false
             }
         }
+        if (obj0 != null && (a1.strVal != null || a1.classId >= 0) && obj0.concreteClassId >= 0 &&
+            usesIdentityEquals(obj0.concreteClassId)
+        ) {
+            return false
+        }
+        if (a0.strVal != null && obj1 != null && obj1.concreteClassId >= 0 &&
+            source.classDescriptor(obj1.concreteClassId) != "Ljava/lang/String;"
+        ) {
+            return false
+        }
         return null
     }
 
@@ -3462,7 +5749,15 @@ class RuntimeModels(
         DomainOps.stringOf(arg, heap)?.let { return it }
         arg.intVal?.let { return it.toString() }
         if (arg.classId >= 0) return "\$cls:${arg.classId}"
-        if (arg.objId >= 0) return "\$obj:${arg.objId}"
+        if (arg.objId >= 0) {
+            val obj = heap[arg.objId]
+            val boxed = obj?.fields?.get("\$val")
+            if (boxed != null) {
+                boxed.intVal?.let { return "\$box:${obj.concreteClassId}:$it" }
+                boxed.strVal?.let { return it }
+            }
+            return "\$obj:${arg.objId}"
+        }
         return null
     }
 
@@ -3478,30 +5773,108 @@ class RuntimeModels(
         params: Array<String>,
         args: List<SymVal>,
         ctx: CallCtx,
-        allocSiteId: () -> Int
-    ): List<SymVal>? {
+        allocSiteId: () -> Int,
+        emitMany: (List<SymVal>) -> ModelOutcome
+    ): ModelOutcome? {
         val recv = args.firstOrNull() ?: return null
         val isSet = dc in SET_CLASSES
-        return when (mn) {
-            "<init>" -> {
-                if (params.size == 1 && params[0] == "Ljava/util/Collection;") {
-                    val other = args.getOrNull(1)
-                    val otherObj = other?.let { if (it.objId >= 0) ctx.heap[it.objId] else null }
-                    ctx.updateObj(recv.objId) { obj ->
-                        if (otherObj != null) {
-                            obj.copy(
-                                listEntries = otherObj.listEntries,
-                                listUnknown = otherObj.listUnknown,
-                                taint = obj.taint or otherObj.taint,
-                                sourceTags = obj.sourceTags + otherObj.sourceTags
+        if (mn == "<init>") {
+            if (params.size == 1 && params[0] == "Ljava/util/Collection;") {
+                val other = args.getOrNull(1)
+                val otherObj = other?.let { if (it.objId >= 0) ctx.heap[it.objId] else null }
+                if (other != null && otherObj != null && otherObj.concreteClassId >= 0 &&
+                    source.isDefinedInDex(otherObj.concreteClassId) &&
+                    otherObj.listEntries.isEmpty() && otherObj.listUnknown == null
+                ) {
+                    val toArrSig = source.internSignature("toArray", emptyList(), "[Ljava/lang/Object;")
+                    val toArrMid = source.resolveConcreteMethod(otherObj.concreteClassId, toArrSig)
+                    if (toArrMid >= 0) {
+                        return ModelOutcome.DispatchDex(
+                            targetMethodIds = intArrayOf(toArrMid),
+                            callArgs = listOf(other),
+                            heap = ctx.heap,
+                            statics = ctx.statics,
+                            cryptoState = ctx.crypto,
+                            overrideReturnVal = null,
+                            postReturn = ModelOutcome.PostReturnAction.PopulateCollectionFromArray(
+                                targetObjId = recv.objId,
+                                append = false,
+                                isSet = isSet
                             )
-                        } else {
-                            obj.copy(listUnknown = SymVal.UNKNOWN)
-                        }
+                        )
                     }
                 }
-                listOf(SymVal.UNKNOWN)
+                ctx.updateObj(recv.objId) { obj ->
+                    if (otherObj != null) {
+                        obj.copy(
+                            listEntries = otherObj.listEntries,
+                            listUnknown = otherObj.listUnknown,
+                            taint = obj.taint or otherObj.taint,
+                            sourceTags = obj.sourceTags + otherObj.sourceTags
+                        )
+                    } else {
+                        obj.copy(listUnknown = SymVal.UNKNOWN)
+                    }
+                }
             }
+            ctx.mayThrow = false
+            return emitMany(listOf(SymVal.UNKNOWN))
+        }
+        if (mn == "addAll") {
+            val isIndexed = args.size >= 3 && params.firstOrNull() == "I"
+            val insertIdx = if (isIndexed) args[1].intVal?.toInt() ?: -1 else -1
+            val other = args.lastOrNull()
+            val otherObj = other?.let { if (it.objId >= 0) ctx.heap[it.objId] else null }
+            if (other != null && otherObj != null && otherObj.concreteClassId >= 0 &&
+                source.isDefinedInDex(otherObj.concreteClassId) &&
+                otherObj.listEntries.isEmpty() && otherObj.listUnknown == null
+            ) {
+                val toArrSig = source.internSignature("toArray", emptyList(), "[Ljava/lang/Object;")
+                val toArrMid = source.resolveConcreteMethod(otherObj.concreteClassId, toArrSig)
+                if (toArrMid >= 0) {
+                    return ModelOutcome.DispatchDex(
+                        targetMethodIds = intArrayOf(toArrMid),
+                        callArgs = listOf(other),
+                        heap = ctx.heap,
+                        statics = ctx.statics,
+                        cryptoState = ctx.crypto,
+                        overrideReturnVal = SymVal.intConst(1L),
+                        postReturn = ModelOutcome.PostReturnAction.PopulateCollectionFromArray(
+                            targetObjId = recv.objId,
+                            append = true,
+                            isSet = isSet,
+                            insertIdx = insertIdx
+                        )
+                    )
+                }
+            }
+            if (otherObj != null) {
+                if (recv.isDefNonNull && (!isIndexed || insertIdx in 0..(ctx.heap[recv.objId]?.listEntries?.size ?: -1))) {
+                    ctx.mayThrow = false
+                }
+                ctx.updateObj(recv.objId) { obj ->
+                    val nextList = if (insertIdx in 0..obj.listEntries.size) {
+                        ArrayList(obj.listEntries).apply { addAll(insertIdx, otherObj.listEntries) }
+                    } else {
+                        obj.listEntries + otherObj.listEntries
+                    }
+                    obj.copy(
+                        listEntries = nextList,
+                        listUnknown = otherObj.listUnknown ?: obj.listUnknown,
+                        taint = obj.taint or otherObj.taint,
+                        sourceTags = obj.sourceTags + otherObj.sourceTags
+                    )
+                }
+            }
+            return emitMany(listOf(SymVal.intConst(1L)))
+        }
+        if (mn == "sort") {
+            if (recv.objId >= 0) {
+                startListSort(recv.objId, args.getOrNull(1), ctx)?.let { return it }
+            }
+            return emitMany(listOf(SymVal.UNKNOWN))
+        }
+        val listRes: List<SymVal>? = when (mn) {
             "add", "addElement", "addFirst", "addLast", "push", "offer", "offerFirst", "offerLast" -> {
                 val isIndexedAdd = mn == "add" && args.size >= 3
                 val v = if (isIndexedAdd) args[2] else args.getOrNull(1) ?: SymVal.UNKNOWN
@@ -3509,6 +5882,12 @@ class RuntimeModels(
                     isIndexedAdd -> args[1].intVal?.toInt()
                     mn == "addFirst" || mn == "push" || mn == "offerFirst" -> 0
                     else -> null
+                }
+                if (recv.isDefNonNull) {
+                    val curObj = if (recv.objId >= 0) ctx.heap[recv.objId] else null
+                    if (!isIndexedAdd || (insertIdx != null && curObj != null && insertIdx in 0..curObj.listEntries.size)) {
+                        ctx.mayThrow = false
+                    }
                 }
                 val t = DomainOps.combinedTaint(v, ctx.heap)
                 val tags = DomainOps.combinedSourceTags(v, ctx.heap)
@@ -3535,6 +5914,7 @@ class RuntimeModels(
                 ctx.updateObj(recv.objId) { obj ->
                     val nextList = ArrayList(obj.listEntries)
                     if (idx != null && idx in nextList.indices) {
+                        if (recv.isDefNonNull) ctx.mayThrow = false
                         prev = nextList[idx]
                         nextList[idx] = v
                     } else {
@@ -3544,29 +5924,15 @@ class RuntimeModels(
                 }
                 listOf(prev)
             }
-            "addAll" -> {
-                val other = args.lastOrNull()
-                val otherObj = other?.let { if (it.objId >= 0) ctx.heap[it.objId] else null }
-                if (otherObj != null) {
-                    ctx.updateObj(recv.objId) { obj ->
-                        obj.copy(
-                            listEntries = obj.listEntries + otherObj.listEntries,
-                            listUnknown = otherObj.listUnknown ?: obj.listUnknown,
-                            taint = obj.taint or otherObj.taint,
-                            sourceTags = obj.sourceTags + otherObj.sourceTags
-                        )
-                    }
-                }
-                listOf(SymVal.intConst(1L))
-            }
             "contains" -> {
+                if (recv.isDefNonNull) ctx.mayThrow = false
                 val target = args.getOrNull(1)
                 val obj = if (recv.objId >= 0) ctx.heap[recv.objId] else null
-                if (obj == null || target == null) return listOf(SymVal.INT_UNKNOWN)
+                if (obj == null || target == null) return emitMany(listOf(SymVal.INT_UNKNOWN))
                 var maybeUnknown = obj.listUnknown != null
                 for (elem in obj.listEntries) {
                     when (symValEqualsExact(elem, target, ctx.heap)) {
-                        true -> return listOf(SymVal.intConst(1L))
+                        true -> return emitMany(listOf(SymVal.intConst(1L)))
                         null -> maybeUnknown = true
                         false -> {}
                     }
@@ -3576,26 +5942,28 @@ class RuntimeModels(
             "remove" -> {
                 val obj = if (recv.objId >= 0) ctx.heap[recv.objId] else null
                 if (params.size == 1 && params[0] == "Ljava/lang/Object;") {
+                    if (recv.isDefNonNull) ctx.mayThrow = false
                     val target = args.getOrNull(1)
-                    if (obj == null || target == null) return listOf(SymVal.INT_UNKNOWN)
+                    if (obj == null || target == null) return emitMany(listOf(SymVal.INT_UNKNOWN))
                     val matchIdx = obj.listEntries.indexOfFirst { symValEqualsExact(it, target, ctx.heap) == true }
                     if (matchIdx >= 0) {
                         val nextList = ArrayList(obj.listEntries)
                         nextList.removeAt(matchIdx)
                         ctx.heap = ctx.heap.put(recv.objId, obj.copy(listEntries = nextList))
-                        return listOf(SymVal.intConst(1L))
+                        return emitMany(listOf(SymVal.intConst(1L)))
                     }
                     val anyUnknown = obj.listUnknown != null || obj.listEntries.any { symValEqualsExact(it, target, ctx.heap) == null }
-                    return listOf(if (anyUnknown) SymVal.INT_UNKNOWN else SymVal.intConst(0L))
+                    return emitMany(listOf(if (anyUnknown) SymVal.INT_UNKNOWN else SymVal.intConst(0L)))
                 }
-                if (obj == null) return listOf(SymVal.UNKNOWN)
+                if (obj == null) return emitMany(listOf(SymVal.UNKNOWN))
                 val idx = if (params.size == 1 && params[0] == "I") args.getOrNull(1)?.intVal?.toInt() else 0
                 if (idx != null && idx in obj.listEntries.indices) {
+                    if (recv.isDefNonNull) ctx.mayThrow = false
                     val elem = obj.listEntries[idx]
                     val nextList = ArrayList(obj.listEntries)
                     nextList.removeAt(idx)
                     ctx.heap = ctx.heap.put(recv.objId, obj.copy(listEntries = nextList))
-                    return listOf(elem)
+                    return emitMany(listOf(elem))
                 }
                 val distinct = LinkedHashSet<SymVal>()
                 distinct.addAll(obj.listEntries)
@@ -3605,28 +5973,30 @@ class RuntimeModels(
             "get", "elementAt", "getFirst", "firstElement", "getLast", "lastElement", "peek", "peekFirst", "peekLast",
             "poll", "pollFirst", "pollLast", "pop", "removeFirst", "removeLast" -> {
                 val obj = if (recv.objId >= 0) ctx.heap[recv.objId] else null
-                if (obj == null) return listOf(SymVal.UNKNOWN)
                 val isTail = mn == "getLast" || mn == "lastElement" || mn == "peekLast" || mn == "pollLast" || mn == "removeLast"
                 val isMutating = mn == "poll" || mn == "pollFirst" || mn == "pollLast" ||
                     mn == "pop" || mn == "removeFirst" || mn == "removeLast"
                 val isNullOnEmpty = mn == "peek" || mn == "peekFirst" || mn == "peekLast" ||
                     mn == "poll" || mn == "pollFirst" || mn == "pollLast"
+                if (isNullOnEmpty && recv.isDefNonNull) ctx.mayThrow = false
+                if (obj == null) return emitMany(listOf(SymVal.UNKNOWN))
                 val idx = when {
                     mn == "get" || mn == "elementAt" -> args.getOrNull(1)?.intVal?.toInt()
                     isTail -> obj.listEntries.lastIndex
                     else -> 0
                 }
                 if (obj.listEntries.isEmpty() && obj.listUnknown == null && isNullOnEmpty) {
-                    return listOf(SymVal.NULL)
+                    return emitMany(listOf(SymVal.NULL))
                 }
                 if (idx != null && idx in obj.listEntries.indices) {
+                    if (recv.isDefNonNull) ctx.mayThrow = false
                     val elem = obj.listEntries[idx]
                     if (isMutating) {
                         val nextList = ArrayList(obj.listEntries)
                         nextList.removeAt(idx)
                         ctx.heap = ctx.heap.put(recv.objId, obj.copy(listEntries = nextList))
                     }
-                    return listOf(elem)
+                    return emitMany(listOf(elem))
                 }
                 val distinct = LinkedHashSet<SymVal>()
                 distinct.addAll(obj.listEntries)
@@ -3634,20 +6004,26 @@ class RuntimeModels(
                 if (distinct.isNotEmpty()) distinct.toList() else listOf(SymVal(taint = obj.taint, sourceTags = obj.sourceTags))
             }
             "clear", "removeAllElements" -> {
+                if (recv.isDefNonNull) ctx.mayThrow = false
                 ctx.updateObj(recv.objId) { it.copy(listEntries = emptyList(), listUnknown = null, taint = TaintBits.NONE, sourceTags = emptySet()) }
                 listOf(SymVal.UNKNOWN)
             }
             "size" -> {
+                if (recv.isDefNonNull) ctx.mayThrow = false
                 val obj = if (recv.objId >= 0) ctx.heap[recv.objId] else null
-                listOf(if (obj != null && obj.listUnknown == null) SymVal.intConst(obj.listEntries.size.toLong()) else SymVal.INT_UNKNOWN)
+                listOf(if (obj != null && obj.listUnknown == null) SymVal.intConst(obj.listEntries.size.toLong()) else SymVal.NON_NEG_INT)
             }
             "isEmpty" -> {
+                if (recv.isDefNonNull) ctx.mayThrow = false
                 val obj = if (recv.objId >= 0) ctx.heap[recv.objId] else null
-                listOf(if (obj != null && obj.listUnknown == null) SymVal.intConst(if (obj.listEntries.isEmpty()) 1L else 0L) else SymVal.INT_UNKNOWN)
+                listOf(if (obj != null && obj.listUnknown == null) SymVal.intConst(if (obj.listEntries.isEmpty()) 1L else 0L) else SymVal.BOOL_UNKNOWN)
             }
             "iterator", "listIterator", "elements" -> {
                 val obj = if (recv.objId >= 0) ctx.heap[recv.objId] else null
                 val startIdx = if (mn == "listIterator" && args.size >= 2) args[1].intVal?.toInt() ?: 0 else 0
+                if (recv.isDefNonNull && (mn != "listIterator" || args.size < 2 || (obj != null && startIdx in 0..obj.listEntries.size))) {
+                    ctx.mayThrow = false
+                }
                 val id = allocSiteId()
                 val iterCls = if (mn == "elements") "Ljava/util/Enumeration;" else "Ljava/util/Iterator;"
                 ctx.heap = ctx.heap.put(
@@ -3667,6 +6043,7 @@ class RuntimeModels(
                 val obj = if (recv.objId >= 0) ctx.heap[recv.objId] else null
                 val size = obj?.listEntries?.size ?: 0
                 val destVal = args.getOrNull(1)
+                if (recv.isDefNonNull && (destVal == null || destVal.isDefNonNull)) ctx.mayThrow = false
                 val destObj = if (destVal != null && destVal.objId >= 0) ctx.heap[destVal.objId] else null
                 val fitsInPlace = destVal != null && destVal.objId >= 0 && destObj != null &&
                     (mn == "copyInto" || destObj.arrayLength == null || destObj.arrayLength >= size)
@@ -3713,6 +6090,242 @@ class RuntimeModels(
             }
             else -> null
         }
+        return listRes?.let(emitMany)
+    }
+
+    internal fun tryInlineCompare(a: SymVal, b: SymVal, heap: PersistentIntMap<HeapObj>): Int? {
+        val s0 = DomainOps.exactStringOf(a, heap)
+        val s1 = DomainOps.exactStringOf(b, heap)
+        if (s0 != null && s1 != null) return s0.compareTo(s1)
+        if (a.intVal != null && b.intVal != null && a.objId < 0 && b.objId < 0) {
+            return a.intVal.compareTo(b.intVal)
+        }
+        val o0 = if (a.objId >= 0) heap[a.objId] else null
+        val o1 = if (b.objId >= 0) heap[b.objId] else null
+        if (o0 != null && o1 != null && o0.concreteClassId >= 0 && o0.concreteClassId == o1.concreteClassId) {
+            val v0 = o0.fields["\$val"]?.intVal
+            val v1 = o1.fields["\$val"]?.intVal
+            if (v0 != null && v1 != null) {
+                return when (source.classDescriptor(o0.concreteClassId)) {
+                    "Ljava/lang/Float;" -> java.lang.Float.intBitsToFloat(v0.toInt()).compareTo(java.lang.Float.intBitsToFloat(v1.toInt()))
+                    "Ljava/lang/Double;" -> java.lang.Double.longBitsToDouble(v0).compareTo(java.lang.Double.longBitsToDouble(v1))
+                    "Ljava/lang/Integer;", "Ljava/lang/Short;", "Ljava/lang/Byte;", "Ljava/lang/Character;" -> v0.toInt().compareTo(v1.toInt())
+                    else -> v0.compareTo(v1)
+                }
+            }
+            val ord0 = o0.fields["\$enumOrdinal"]?.intVal
+            val ord1 = o1.fields["\$enumOrdinal"]?.intVal
+            if (ord0 != null && ord1 != null) return ord0.compareTo(ord1)
+        }
+        return null
+    }
+
+    private fun tryInlineSort(elems: List<SymVal>, heap: PersistentIntMap<HeapObj>): List<SymVal>? {
+        val arr = ArrayList(elems)
+        for (i in 1 until arr.size) {
+            var j = i
+            while (j > 0) {
+                val cmp = tryInlineCompare(arr[j - 1], arr[j], heap) ?: return null
+                if (cmp > 0) {
+                    val tmp = arr[j - 1]
+                    arr[j - 1] = arr[j]
+                    arr[j] = tmp
+                    j--
+                } else {
+                    break
+                }
+            }
+        }
+        return arr
+    }
+
+    internal fun resolveCompareDispatch(
+        a: SymVal,
+        b: SymVal,
+        comparatorVal: SymVal?,
+        heap: PersistentIntMap<HeapObj>
+    ): Pair<Int, List<SymVal>>? {
+        if (comparatorVal != null && !comparatorVal.isDefNull && comparatorVal.objId >= 0) {
+            val cCid = heap[comparatorVal.objId]?.concreteClassId ?: -1
+            if (cCid >= 0 && source.isDefinedInDex(cCid)) {
+                val sig = source.internSignature("compare", listOf("Ljava/lang/Object;", "Ljava/lang/Object;"), "I")
+                val mid = source.resolveConcreteMethod(cCid, sig)
+                if (mid >= 0) return mid to listOf(comparatorVal, a, b)
+            }
+            return null
+        }
+        if (a.objId >= 0) {
+            val aCid = heap[a.objId]?.concreteClassId ?: -1
+            if (aCid >= 0 && source.isDefinedInDex(aCid)) {
+                val sig = source.internSignature("compareTo", listOf("Ljava/lang/Object;"), "I")
+                val mid = source.resolveConcreteMethod(aCid, sig)
+                if (mid >= 0) return mid to listOf(a, b)
+            }
+        }
+        return null
+    }
+
+    private fun startListSort(listObjId: Int, comparatorVal: SymVal?, ctx: CallCtx): ModelOutcome? {
+        val obj = ctx.heap[listObjId] ?: return null
+        if (obj.listUnknown != null || obj.listEntries.size <= 1) {
+            ctx.mayThrow = false
+            return null
+        }
+        if (comparatorVal == null || comparatorVal.isDefNull) {
+            val inlineSorted = tryInlineSort(obj.listEntries, ctx.heap)
+            if (inlineSorted != null) {
+                ctx.heap = ctx.heap.put(listObjId, obj.copy(listEntries = inlineSorted))
+                ctx.mayThrow = false
+                return null
+            }
+        }
+        val a = obj.listEntries[0]
+        val b = obj.listEntries[1]
+        val dispatch = resolveCompareDispatch(a, b, comparatorVal, ctx.heap) ?: return null
+        return ModelOutcome.DispatchDex(
+            targetMethodIds = intArrayOf(dispatch.first),
+            callArgs = dispatch.second,
+            heap = ctx.heap,
+            statics = ctx.statics,
+            cryptoState = ctx.crypto,
+            overrideReturnVal = null,
+            postReturn = ModelOutcome.PostReturnAction.SortListStep(
+                listObjId = listObjId,
+                i = 1,
+                j = 1,
+                comparatorVal = comparatorVal?.takeIf { !it.isDefNull }
+            )
+        )
+    }
+
+    private fun startListBinarySearch(
+        listObjId: Int,
+        keyVal: SymVal,
+        comparatorVal: SymVal?,
+        ctx: CallCtx,
+        emitOne: (SymVal) -> ModelOutcome
+    ): ModelOutcome? {
+        val obj = ctx.heap[listObjId] ?: return null
+        if (obj.listUnknown != null) return null
+        val n = obj.listEntries.size
+        if (n == 0) {
+            ctx.mayThrow = false
+            return emitOne(SymVal.intConst(-1L))
+        }
+        if (comparatorVal == null || comparatorVal.isDefNull) {
+            var lo = 0
+            var hi = n - 1
+            var allInline = true
+            while (lo <= hi) {
+                val mid = (lo + hi) ushr 1
+                val cmp = tryInlineCompare(obj.listEntries[mid], keyVal, ctx.heap)
+                if (cmp == null) {
+                    allInline = false
+                    break
+                }
+                when {
+                    cmp < 0 -> lo = mid + 1
+                    cmp > 0 -> hi = mid - 1
+                    else -> {
+                        ctx.mayThrow = false
+                        return emitOne(SymVal.intConst(mid.toLong()))
+                    }
+                }
+            }
+            if (allInline) {
+                ctx.mayThrow = false
+                return emitOne(SymVal.intConst((-(lo + 1)).toLong()))
+            }
+        }
+        val mid = (n - 1) ushr 1
+        val dispatch = resolveCompareDispatch(obj.listEntries[mid], keyVal, comparatorVal, ctx.heap) ?: return null
+        return ModelOutcome.DispatchDex(
+            targetMethodIds = intArrayOf(dispatch.first),
+            callArgs = dispatch.second,
+            heap = ctx.heap,
+            statics = ctx.statics,
+            cryptoState = ctx.crypto,
+            overrideReturnVal = null,
+            postReturn = ModelOutcome.PostReturnAction.BinarySearchStep(
+                listObjId = listObjId,
+                keyVal = keyVal,
+                lo = 0,
+                hi = n - 1,
+                mid = mid,
+                comparatorVal = comparatorVal?.takeIf { !it.isDefNull }
+            )
+        )
+    }
+
+    private fun decodeByteArraySlice(arrVal: SymVal?, off: Int?, len: Int?, heap: PersistentIntMap<HeapObj>): String? {
+        if (arrVal == null) return null
+        val arrObj = if (arrVal.objId >= 0) heap[arrVal.objId] else null
+        if (arrObj != null && arrObj.arrayElems.size > 0) {
+            val start = (off ?: 0).coerceAtLeast(0)
+            val totalLen = len ?: arrObj.arrayLength ?: (arrObj.arrayElems.size + start)
+            val count = totalLen.coerceIn(0, 4096)
+            if (count > 0) {
+                val sb = StringBuilder(count)
+                val byteBuf = ArrayList<Byte>(count)
+                var hasConcrete = false
+                fun flushBytes() {
+                    if (byteBuf.isNotEmpty()) {
+                        val b = ByteArray(byteBuf.size) { byteBuf[it] }
+                        sb.append(String(b, Charsets.UTF_8))
+                        byteBuf.clear()
+                    }
+                }
+                for (k in 0 until count) {
+                    val ev = arrObj.arrayElems[start + k]
+                    val iv = ev?.intVal
+                    if (iv != null) {
+                        byteBuf.add(iv.toInt().toByte())
+                        hasConcrete = true
+                    } else if ((arrObj.flags and ObjFlags.FRESH_LOCAL_NEW) != 0 && ev == null && arrObj.arrayUnknown == null) {
+                        byteBuf.add(0)
+                    } else {
+                        flushBytes()
+                        if (!sb.endsWith("{*}")) sb.append("{*}")
+                    }
+                }
+                flushBytes()
+                if (hasConcrete) return sb.toString()
+            }
+        }
+        val raw = DomainOps.stringOrTemplateOf(arrVal, heap) ?: return null
+        if (off != null && len != null && off >= 0 && len >= 0 && off <= raw.length) {
+            return raw.substring(off, minOf(off + len, raw.length))
+        }
+        return raw
+    }
+
+    private fun decodeCharArraySlice(arrVal: SymVal?, off: Int?, len: Int?, heap: PersistentIntMap<HeapObj>): String? {
+        if (arrVal == null) return null
+        val arrObj = if (arrVal.objId >= 0) heap[arrVal.objId] else null
+        if (arrObj != null && arrObj.arrayElems.size > 0) {
+            val start = (off ?: 0).coerceAtLeast(0)
+            val totalLen = len ?: arrObj.arrayLength ?: (arrObj.arrayElems.size + start)
+            val count = totalLen.coerceIn(0, 4096)
+            if (count > 0) {
+                val sb = StringBuilder(count)
+                var hasConcrete = false
+                for (k in 0 until count) {
+                    val iv = arrObj.arrayElems[start + k]?.intVal
+                    if (iv != null) {
+                        sb.append(iv.toInt().toChar())
+                        hasConcrete = true
+                    } else {
+                        if (!sb.endsWith("{*}")) sb.append("{*}")
+                    }
+                }
+                if (hasConcrete) return sb.toString()
+            }
+        }
+        val raw = DomainOps.stringOrTemplateOf(arrVal, heap) ?: return null
+        if (off != null && len != null && off >= 0 && len >= 0 && off <= raw.length) {
+            return raw.substring(off, minOf(off + len, raw.length))
+        }
+        return raw
     }
 
     private fun modelMap(
@@ -3723,10 +6336,15 @@ class RuntimeModels(
         allocSiteId: () -> Int
     ): List<SymVal>? {
         val recv = args.firstOrNull() ?: return null
+        val recvDesc = recv.objId.takeIf { it >= 0 }?.let { oid ->
+            ctx.heap[oid]?.concreteClassId?.takeIf { it >= 0 }?.let { source.classDescriptor(it) }
+        }
+        val rejectsNull = recvDesc == "Ljava/util/concurrent/ConcurrentHashMap;" || recvDesc == "Ljava/util/Hashtable;"
         return when (mn) {
             "<init>" -> {
                 if (params.size == 1 && params[0] == "Ljava/util/Map;") {
                     val other = args.getOrNull(1)
+                    if (recv.isDefNonNull && other?.isDefNonNull == true) ctx.mayThrow = false
                     val otherObj = other?.let { if (it.objId >= 0) ctx.heap[it.objId] else null }
                     ctx.updateObj(recv.objId) { obj ->
                         if (otherObj != null) {
@@ -3740,10 +6358,15 @@ class RuntimeModels(
                             obj.copy(mapUnknown = SymVal.UNKNOWN)
                         }
                     }
+                } else if (recv.isDefNonNull && (params.isEmpty() || (params[0] == "I" && (args.getOrNull(1)?.intVal?.let { it >= 0L } == true)))) {
+                    ctx.mayThrow = false
                 }
                 listOf(SymVal.UNKNOWN)
             }
             "put" -> {
+                if (recv.isDefNonNull && (!rejectsNull || (args.getOrNull(1)?.isDefNonNull == true && args.getOrNull(2)?.isDefNonNull == true))) {
+                    ctx.mayThrow = false
+                }
                 val key = mapKeyOf(args.getOrNull(1), ctx.heap)
                 val v = args.getOrNull(2) ?: SymVal.UNKNOWN
                 val t = DomainOps.combinedTaint(v, ctx.heap)
@@ -3761,6 +6384,9 @@ class RuntimeModels(
                 listOf(prev)
             }
             "putIfAbsent" -> {
+                if (recv.isDefNonNull && (!rejectsNull || (args.getOrNull(1)?.isDefNonNull == true && args.getOrNull(2)?.isDefNonNull == true))) {
+                    ctx.mayThrow = false
+                }
                 val key = mapKeyOf(args.getOrNull(1), ctx.heap)
                 val v = args.getOrNull(2) ?: SymVal.UNKNOWN
                 val t = DomainOps.combinedTaint(v, ctx.heap)
@@ -3785,6 +6411,7 @@ class RuntimeModels(
             }
             "putAll" -> {
                 val other = args.getOrNull(1)
+                if (recv.isDefNonNull && other?.isDefNonNull == true) ctx.mayThrow = false
                 val otherObj = other?.let { if (it.objId >= 0) ctx.heap[it.objId] else null }
                 if (otherObj != null) {
                     ctx.updateObj(recv.objId) { obj ->
@@ -3799,6 +6426,7 @@ class RuntimeModels(
                 listOf(SymVal.UNKNOWN)
             }
             "containsKey" -> {
+                if (recv.isDefNonNull && (!rejectsNull || args.getOrNull(1)?.isDefNonNull == true)) ctx.mayThrow = false
                 val key = mapKeyOf(args.getOrNull(1), ctx.heap)
                 val obj = if (recv.objId >= 0) ctx.heap[recv.objId] else null
                 if (obj == null) return listOf(SymVal.INT_UNKNOWN)
@@ -3813,6 +6441,7 @@ class RuntimeModels(
                 listOf(SymVal.INT_UNKNOWN)
             }
             "containsValue" -> {
+                if (recv.isDefNonNull && (!rejectsNull || args.getOrNull(1)?.isDefNonNull == true)) ctx.mayThrow = false
                 val target = args.getOrNull(1)
                 val obj = if (recv.objId >= 0) ctx.heap[recv.objId] else null
                 if (obj == null || target == null) return listOf(SymVal.INT_UNKNOWN)
@@ -3827,14 +6456,17 @@ class RuntimeModels(
                 listOf(if (maybeUnknown) SymVal.INT_UNKNOWN else SymVal.intConst(0L))
             }
             "size" -> {
+                if (recv.isDefNonNull) ctx.mayThrow = false
                 val obj = if (recv.objId >= 0) ctx.heap[recv.objId] else null
-                listOf(if (obj != null && obj.mapUnknown == null) SymVal.intConst(obj.mapEntries.size.toLong()) else SymVal.INT_UNKNOWN)
+                listOf(if (obj != null && obj.mapUnknown == null) SymVal.intConst(obj.mapEntries.size.toLong()) else SymVal.NON_NEG_INT)
             }
             "isEmpty" -> {
+                if (recv.isDefNonNull) ctx.mayThrow = false
                 val obj = if (recv.objId >= 0) ctx.heap[recv.objId] else null
-                listOf(if (obj != null && obj.mapUnknown == null) SymVal.intConst(if (obj.mapEntries.isEmpty()) 1L else 0L) else SymVal.INT_UNKNOWN)
+                listOf(if (obj != null && obj.mapUnknown == null) SymVal.intConst(if (obj.mapEntries.isEmpty()) 1L else 0L) else SymVal.BOOL_UNKNOWN)
             }
             "get", "getOrDefault" -> {
+                if (recv.isDefNonNull && (!rejectsNull || args.getOrNull(1)?.isDefNonNull == true)) ctx.mayThrow = false
                 val key = mapKeyOf(args.getOrNull(1), ctx.heap)
                 val obj = if (recv.objId >= 0) ctx.heap[recv.objId] else null
                 if (obj == null) return listOf(args.getOrNull(2) ?: SymVal.UNKNOWN)
@@ -3849,6 +6481,7 @@ class RuntimeModels(
                 if (distinct.isNotEmpty()) distinct.toList() else listOf(args.getOrNull(2) ?: SymVal.NULL)
             }
             "remove" -> {
+                if (recv.isDefNonNull && (!rejectsNull || args.getOrNull(1)?.isDefNonNull == true)) ctx.mayThrow = false
                 val key = mapKeyOf(args.getOrNull(1), ctx.heap)
                 var prev = SymVal.NULL
                 ctx.updateObj(recv.objId) { obj ->
@@ -3860,10 +6493,12 @@ class RuntimeModels(
                 listOf(prev)
             }
             "clear" -> {
+                if (recv.isDefNonNull) ctx.mayThrow = false
                 ctx.updateObj(recv.objId) { it.copy(mapEntries = emptyMap(), mapUnknown = null, taint = TaintBits.NONE, sourceTags = emptySet()) }
                 listOf(SymVal.UNKNOWN)
             }
             "values", "keySet", "entrySet", "elements", "keys" -> {
+                if (recv.isDefNonNull) ctx.mayThrow = false
                 val obj = if (recv.objId >= 0) ctx.heap[recv.objId] else null
                 val entries = ArrayList<SymVal>()
                 if (obj != null) {
@@ -3922,9 +6557,17 @@ class RuntimeModels(
         emitSinks: Boolean,
         allocSiteId: () -> Int
     ): ModelOutcome? {
-        fun handled(ret: SymVal, mayThrow: Boolean = true): ModelOutcome.Handled {
+        fun handled(ret: SymVal, mayThrow: Boolean = true, initClassId: Int = -1): ModelOutcome.Handled {
             emitEvent(ObserverEvent.InvokeEvent(callerMethodId, callerClassId, rootMethodId, rootClassId, instrIdx, dc, mn, params, retDesc, args, ctx.heap, ret, emitSinks))
-            return ModelOutcome.Handled(listOf(ret), ctx.heap, ctx.statics, ctx.crypto, mayThrow = mayThrow)
+            return ModelOutcome.Handled(
+                returnVals = listOf(ret),
+                heap = ctx.heap,
+                statics = ctx.statics,
+                cryptoState = ctx.crypto,
+                mayThrow = mayThrow,
+                registeredProxies = ctx.registeredProxies,
+                initClassId = initClassId
+            )
         }
         return when {
             (dc == "Ljava/lang/Class;" && mn == "forName") ||
@@ -3936,8 +6579,19 @@ class RuntimeModels(
                 val t = DomainOps.combinedTaint(nameArg, ctx.heap)
                 val tags = DomainOps.combinedSourceTags(nameArg, ctx.heap)
                 val isConcreteConstant = rawName != null && smali != null && (t and TaintBits.ATTACKER_MASK) == 0L
+                val isBootAvail = smali != null && isBootClassLoaderOwner(smali) && (
+                    (!smali.startsWith("Ljava/") && !smali.startsWith("Ljavax/")) ||
+                        try {
+                            Class.forName(rawName, false, Any::class.java.classLoader)
+                            true
+                        } catch (_: ClassNotFoundException) {
+                            false
+                        } catch (_: LinkageError) {
+                            false
+                        }
+                    )
                 if (isConcreteConstant &&
-                    (cid < 0 || !source.isDefinedInDex(cid)) && !isBootClassLoaderOwner(smali!!)
+                    (cid < 0 || !source.isDefinedInDex(cid)) && !isBootAvail
                 ) {
                     emitEvent(
                         ObserverEvent.InvokeEvent(
@@ -3953,8 +6607,15 @@ class RuntimeModels(
                     )
                 }
                 val definitelyFound = isConcreteConstant &&
-                    ((cid >= 0 && source.isDefinedInDex(cid)) || isBootClassLoaderOwner(smali!!))
-                handled(SymVal(nullness = Nullness.NON_NULL, strVal = rawName, classId = cid, taint = t, sourceTags = tags), mayThrow = !definitelyFound)
+                    ((cid >= 0 && source.isDefinedInDex(cid)) || isBootAvail)
+                val shouldInit = dc == "Ljava/lang/Class;" && mn == "forName" &&
+                    cid >= 0 && source.isDefinedInDex(cid) &&
+                    (params.size == 1 || args.getOrNull(1)?.intVal != 0L)
+                handled(
+                    SymVal(nullness = Nullness.NON_NULL, strVal = rawName, classId = cid, taint = t, sourceTags = tags),
+                    mayThrow = !definitelyFound,
+                    initClassId = if (shouldInit) cid else -1
+                )
             }
             dc == "Ljava/lang/Class;" && mn == "getClassLoader" -> {
                 val cid = args.firstOrNull()?.classId ?: -1
@@ -3966,14 +6627,102 @@ class RuntimeModels(
                 }
                 handled(res, mayThrow = false)
             }
+            ((dc == "Ljava/lang/ClassLoader;" || dc == "Ldalvik/system/DexClassLoader;" || dc == "Ldalvik/system/PathClassLoader;" || dc == "Ljava/lang/Class;") &&
+                (mn == "getResourceAsStream" || mn == "getResource")) -> {
+                val rawPath = DomainOps.stringOf(args.getOrNull(if (isStatic) 0 else 1), ctx.heap)
+                if (rawPath != null) {
+                    val resolvedPath = if (dc == "Ljava/lang/Class;" && !rawPath.startsWith("/")) {
+                        val cid = args.firstOrNull()?.classId ?: -1
+                        val pkgPrefix = if (cid >= 0) {
+                            val d = source.classDescriptor(cid).removePrefix("L").removeSuffix(";")
+                            val slash = d.lastIndexOf('/')
+                            if (slash >= 0) d.substring(0, slash + 1) else ""
+                        } else ""
+                        pkgPrefix + rawPath
+                    } else {
+                        rawPath.removePrefix("/")
+                    }
+                    if (mn == "getResourceAsStream") {
+                        val text = resources.resolveBundledTextResource(resolvedPath)
+                            ?: resources.resolveBundledTextResource(rawPath.removePrefix("/"))
+                        if (text != null) {
+                            val id = allocSiteId()
+                            ctx.heap = ctx.heap.put(
+                                id,
+                                HeapObj(
+                                    concreteClassId = source.classIdOf("Ljava/io/ByteArrayInputStream;"),
+                                    stringContent = text,
+                                    taint = TaintBits.BYTE_CONSTANT
+                                )
+                            )
+                            return handled(SymVal.obj(id, TaintBits.BYTE_CONSTANT), mayThrow = false)
+                        }
+                        if (resources.bundledEntryNames.isNotEmpty() && !resources.hasBundledEntry(resolvedPath) && !resources.hasBundledEntry(rawPath)) {
+                            return handled(SymVal.NULL, mayThrow = false)
+                        }
+                    } else {
+                        val hitPath = when {
+                            resources.hasBundledEntry(resolvedPath) -> resolvedPath
+                            resources.hasBundledEntry(rawPath) -> rawPath.removePrefix("/")
+                            else -> null
+                        }
+                        if (hitPath != null) {
+                            val id = allocSiteId()
+                            val urlStr = "file:/$hitPath"
+                            ctx.heap = ctx.heap.put(
+                                id,
+                                HeapObj(
+                                    concreteClassId = source.classIdOf("Ljava/net/URL;"),
+                                    stringContent = urlStr,
+                                    taint = TaintBits.BYTE_CONSTANT
+                                )
+                            )
+                            return handled(SymVal.obj(id, TaintBits.BYTE_CONSTANT).copy(strVal = urlStr), mayThrow = false)
+                        }
+                        if (resources.bundledEntryNames.isNotEmpty()) {
+                            return handled(SymVal.NULL, mayThrow = false)
+                        }
+                    }
+                }
+                handled(SymVal.UNKNOWN, mayThrow = false)
+            }
             dc == "Ljava/lang/Class;" && (mn == "getName" || mn == "getCanonicalName" || mn == "getSimpleName") -> {
                 val recv = args.firstOrNull()
-                val raw = when {
-                    recv != null && recv.classId >= 0 -> DexBytecodeSource.smaliToJava(source.classDescriptor(recv.classId))
-                    else -> DomainOps.stringOf(recv, ctx.heap)
+                val out = if (recv != null && recv.classId >= 0) {
+                    val desc = source.classDescriptor(recv.classId)
+                    fun formatType(d: String, style: String): String {
+                        if (d.startsWith("[")) {
+                            return if (style == "getName") {
+                                d.replace('/', '.')
+                            } else {
+                                formatType(d.substring(1), style) + "[]"
+                            }
+                        }
+                        val prim = when (d) {
+                            "Z" -> "boolean"
+                            "B" -> "byte"
+                            "C" -> "char"
+                            "S" -> "short"
+                            "I" -> "int"
+                            "J" -> "long"
+                            "F" -> "float"
+                            "D" -> "double"
+                            "V" -> "void"
+                            else -> null
+                        }
+                        if (prim != null) return prim
+                        val jn = DexBytecodeSource.smaliToJava(d)
+                        return when (style) {
+                            "getCanonicalName" -> jn.replace('$', '.')
+                            "getSimpleName" -> jn.substringAfterLast('.').substringAfterLast('$')
+                            else -> jn
+                        }
+                    }
+                    formatType(desc, mn)
+                } else {
+                    DomainOps.stringOf(recv, ctx.heap)?.let { if (mn == "getSimpleName") it.substringAfterLast('.').substringAfterLast('$') else it }
                 }
-                val out = raw?.let { if (mn == "getSimpleName") it.substringAfterLast('.').substringAfterLast('$') else it }
-                handled(if (out != null) SymVal.strConst(out) else SymVal.UNKNOWN)
+                handled(if (out != null) SymVal.strConst(out) else SymVal.UNKNOWN, mayThrow = false)
             }
             dc == "Ljava/lang/Class;" && mn == "isArray" -> {
                 val cid = args.firstOrNull()?.classId ?: -1
@@ -4031,7 +6780,46 @@ class RuntimeModels(
                 val cid = args.firstOrNull()?.classId ?: -1
                 if (cid >= 0 && source.isDefinedInDex(cid)) {
                     val sup = source.classMeta(cid).superClassId
-                    return handled(if (sup >= 0) SymVal.classConst(sup) else SymVal.NULL)
+                    return handled(if (sup >= 0) SymVal.classConst(sup) else SymVal.NULL, mayThrow = false)
+                }
+                handled(SymVal.UNKNOWN)
+            }
+            dc == "Ljava/lang/Class;" && mn == "getInterfaces" -> {
+                val cid = args.firstOrNull()?.classId ?: -1
+                if (cid >= 0 && source.isDefinedInDex(cid)) {
+                    val ifaces = source.classMeta(cid).interfaceIds
+                    var elems = PersistentIntMap.empty<SymVal>()
+                    for (k in ifaces.indices) {
+                        elems = elems.put(k, SymVal.classConst(ifaces[k]))
+                    }
+                    val arrId = allocSiteId()
+                    ctx.heap = ctx.heap.put(
+                        arrId,
+                        HeapObj(
+                            concreteClassId = source.internClassId("[Ljava/lang/Class;"),
+                            arrayElems = elems,
+                            arrayLength = ifaces.size,
+                            flags = ObjFlags.FRESH_LOCAL_NEW
+                        )
+                    )
+                    return handled(SymVal.obj(arrId), mayThrow = false)
+                }
+                handled(SymVal.UNKNOWN)
+            }
+            dc == "Ljava/lang/Class;" && mn == "getTypeParameters" -> {
+                val cid = args.firstOrNull()?.classId ?: -1
+                if (cid >= 0 && source.isDefinedInDex(cid) && !source.classMeta(cid).hasTypeParameters) {
+                    val arrId = allocSiteId()
+                    ctx.heap = ctx.heap.put(
+                        arrId,
+                        HeapObj(
+                            concreteClassId = source.internClassId("[Ljava/lang/reflect/TypeVariable;"),
+                            arrayElems = PersistentIntMap.empty(),
+                            arrayLength = 0,
+                            flags = ObjFlags.FRESH_LOCAL_NEW
+                        )
+                    )
+                    return handled(SymVal.obj(arrId), mayThrow = false)
                 }
                 handled(SymVal.UNKNOWN)
             }
@@ -4053,12 +6841,6 @@ class RuntimeModels(
                 } else SymVal.INT_UNKNOWN
                 handled(res)
             }
-            dc == "Ljava/lang/Class;" && mn == "getClassLoader" -> {
-                ctx.mayThrow = false
-                val id = allocSiteId()
-                ctx.heap = ctx.heap.put(id, HeapObj(concreteClassId = source.classIdOf("Ljava/lang/ClassLoader;")))
-                handled(SymVal.obj(id))
-            }
             dc == "Ljava/lang/Class;" && mn == "isInstance" -> {
                 val recvCid = args.firstOrNull()?.classId ?: -1
                 val target = args.getOrNull(1)
@@ -4078,6 +6860,14 @@ class RuntimeModels(
                 val cid = recv?.classId?.takeIf { it >= 0 }
                     ?: DomainOps.stringOf(recv, ctx.heap)?.let { source.classIdOf(DexBytecodeSource.javaToSmali(it)) }?.takeIf { it >= 0 }
                 if (cid != null) {
+                    if (source.isDefinedInDex(cid) && (source.classMeta(cid).accessFlags and 0x0600) != 0) {
+                        return ModelOutcome.Throws(
+                            exceptionClassId = source.internClassId("Ljava/lang/InstantiationException;"),
+                            heap = ctx.heap,
+                            statics = ctx.statics,
+                            cryptoState = ctx.crypto
+                        )
+                    }
                     channels.recordInstantiated(cid)
                     val id = allocSiteId()
                     ctx.heap = ctx.heap.put(id, HeapObj(concreteClassId = cid, flags = ObjFlags.FRESH_LOCAL_NEW))
@@ -4092,7 +6882,7 @@ class RuntimeModels(
                             overrideReturnVal = SymVal.obj(id)
                         )
                     }
-                    return handled(SymVal.obj(id))
+                    return handled(SymVal.obj(id), mayThrow = false)
                 }
                 val rawName = DomainOps.stringOf(recv, ctx.heap)
                 if (rawName != null) {
@@ -4105,19 +6895,107 @@ class RuntimeModels(
             }
             dc == "Ljava/lang/Class;" && (mn == "getMethod" || mn == "getDeclaredMethod") -> {
                 val recv = args.firstOrNull()
+                val targetCid = recv?.classId?.takeIf { it >= 0 }
+                    ?: DomainOps.stringOf(recv, ctx.heap)?.let { source.classIdOf(DexBytecodeSource.javaToSmali(it)) }?.takeIf { it >= 0 }
                 val mName = DomainOps.stringOf(args.getOrNull(1), ctx.heap)
                 val paramTypesArg = args.getOrNull(2)
                 val pTypesObj = paramTypesArg?.let { if (it.objId >= 0) ctx.heap[it.objId] else null }
                 val paramCount = pTypesObj?.arrayLength ?: pTypesObj?.arrayElems?.size
+                var exactParamDescs: List<String>? = null
+                if (paramTypesArg == null || paramTypesArg.isDefNull) {
+                    exactParamDescs = emptyList()
+                } else if (pTypesObj != null && pTypesObj.arrayLength != null) {
+                    val pList = ArrayList<String>(pTypesObj.arrayLength)
+                    var allKnown = true
+                    for (k in 0 until pTypesObj.arrayLength) {
+                        val pcid = pTypesObj.arrayElems[k]?.classId ?: -1
+                        if (pcid >= 0) pList.add(source.classDescriptor(pcid)) else { allKnown = false; break }
+                    }
+                    if (allKnown) exactParamDescs = pList
+                }
+                var foundMid = -1
+                if (targetCid != null && source.isDefinedInDex(targetCid) && mName != null && exactParamDescs != null) {
+                    fun matchesMethod(mm: com.droidprobe.app.analysis.ir.IrMethodMeta): Boolean {
+                        if (mm.name != mName || mm.paramDescriptors.size != exactParamDescs.size) return false
+                        for (k in exactParamDescs.indices) {
+                            if (mm.paramDescriptors[k] != exactParamDescs[k]) return false
+                        }
+                        return true
+                    }
+                    if (mn == "getDeclaredMethod") {
+                        for (mid in source.classMeta(targetCid).methodIds) {
+                            val mm = source.methodMeta(mid)
+                            if (mm.isDeclared && !mm.isConstructor && !mm.isClinit && matchesMethod(mm)) {
+                                foundMid = mid
+                                break
+                            }
+                        }
+                        if (foundMid < 0) {
+                            return ModelOutcome.Throws(
+                                exceptionClassId = source.internClassId("Ljava/lang/NoSuchMethodException;"),
+                                heap = ctx.heap,
+                                statics = ctx.statics,
+                                cryptoState = ctx.crypto
+                            )
+                        }
+                    } else {
+                        var cur: Int = targetCid
+                        val visitedCids = HashSet<Int>(8)
+                        var hasBootSuper = false
+                        while (cur >= 0 && visitedCids.add(cur)) {
+                            val cm = source.classMeta(cur)
+                            if (!cm.isDefinedInDex) {
+                                if (cm.descriptor != "Ljava/lang/Object;") hasBootSuper = true
+                                break
+                            }
+                            for (mid in cm.methodIds) {
+                                val mm = source.methodMeta(mid)
+                                if (mm.isDeclared && mm.isPublic && !mm.isConstructor && !mm.isClinit && matchesMethod(mm)) {
+                                    foundMid = mid
+                                    break
+                                }
+                            }
+                            if (foundMid >= 0) break
+                            cur = cm.superClassId
+                        }
+                        if (foundMid < 0) {
+                            val ifaces = ArrayList<Int>(source.ancestorIds(targetCid).asList())
+                            for (ic in ifaces) {
+                                if (!source.isDefinedInDex(ic)) continue
+                                for (mid in source.classMeta(ic).methodIds) {
+                                    val mm = source.methodMeta(mid)
+                                    if (mm.isDeclared && mm.isPublic && !mm.isConstructor && !mm.isClinit && matchesMethod(mm)) {
+                                        foundMid = mid
+                                        break
+                                    }
+                                }
+                                if (foundMid >= 0) break
+                            }
+                        }
+                        if (foundMid < 0 && !hasBootSuper && mName !in setOf("toString", "equals", "hashCode", "getClass", "wait", "notify", "notifyAll")) {
+                            return ModelOutcome.Throws(
+                                exceptionClassId = source.internClassId("Ljava/lang/NoSuchMethodException;"),
+                                heap = ctx.heap,
+                                statics = ctx.statics,
+                                cryptoState = ctx.crypto
+                            )
+                        }
+                    }
+                }
                 val id = allocSiteId()
                 val t = DomainOps.combinedTaint(recv, ctx.heap) or DomainOps.combinedTaint(args.getOrNull(1), ctx.heap)
                 val fields = HashMap<String, SymVal>()
-                if (recv != null) fields["\$cls"] = recv
+                if (foundMid >= 0) {
+                    fields["\$cls"] = SymVal.classConst(source.methodMeta(foundMid).definingClassId)
+                    fields["\$methodId"] = SymVal.intConst(foundMid.toLong())
+                } else if (recv != null) {
+                    fields["\$cls"] = recv
+                }
                 if (mName != null) fields["\$name"] = SymVal.strConst(mName)
                 if (paramTypesArg != null) fields["\$paramTypes"] = paramTypesArg
                 if (paramCount != null) fields["\$paramCount"] = SymVal.intConst(paramCount.toLong())
                 ctx.heap = ctx.heap.put(id, HeapObj(source.classIdOf("Ljava/lang/reflect/Method;"), fields = fields, taint = t))
-                handled(SymVal.obj(id, t))
+                handled(SymVal.obj(id, t), mayThrow = foundMid < 0)
             }
             dc == "Ljava/lang/Class;" && (mn == "getMethods" || mn == "getDeclaredMethods") -> {
                 val recv = args.firstOrNull()
@@ -4169,22 +7047,178 @@ class RuntimeModels(
                             flags = ObjFlags.FRESH_LOCAL_NEW
                         )
                     )
-                    handled(SymVal.obj(arrId))
+                    handled(SymVal.obj(arrId), mayThrow = false)
                 } else {
                     handled(SymVal.UNKNOWN)
                 }
             }
+            dc == "Ljava/lang/reflect/Proxy;" && mn == "newProxyInstance" && args.size >= 3 -> {
+                val ifacesArr = args[1].objId.takeIf { it >= 0 }?.let { ctx.heap[it] }
+                val firstIfaceCid = ifacesArr?.arrayElems?.get(0)?.classId?.takeIf { it >= 0 }
+                    ?: source.classIdOf("Ljava/lang/Object;")
+                val handler = args[2]
+                val proxyId = allocSiteId()
+                ctx.heap = ctx.heap.put(
+                    proxyId,
+                    HeapObj(
+                        concreteClassId = firstIfaceCid,
+                        fields = mapOf("\$proxyHandler" to handler)
+                    )
+                )
+                if (handler.objId >= 0 && ifacesArr != null) {
+                    val hCid = ctx.heap[handler.objId]?.concreteClassId ?: -1
+                    if (hCid >= 0 && source.isDefinedInDex(hCid)) {
+                        val n = ifacesArr.arrayLength ?: ifacesArr.arrayElems.size
+                        for (k in 0 until minOf(n, 16)) {
+                            val icid = ifacesArr.arrayElems[k]?.classId ?: -1
+                            if (icid >= 0 && source.isDefinedInDex(icid)) {
+                                ctx.registeredProxies.add(ModelOutcome.RegisteredProxy(icid, proxyId, handler.objId))
+                            }
+                        }
+                    }
+                }
+                handled(SymVal.obj(proxyId), mayThrow = false)
+            }
             dc == "Ljava/lang/reflect/Method;" && mn == "getDeclaringClass" -> {
                 val mObj = args.firstOrNull()?.let { if (it.objId >= 0) ctx.heap[it.objId] else null }
-                handled(mObj?.fields?.get("\$cls") ?: SymVal.UNKNOWN)
+                handled(mObj?.fields?.get("\$cls") ?: SymVal.UNKNOWN, mayThrow = false)
             }
             dc == "Ljava/lang/reflect/Method;" && mn == "getName" -> {
                 val mObj = args.firstOrNull()?.let { if (it.objId >= 0) ctx.heap[it.objId] else null }
-                handled(mObj?.fields?.get("\$name") ?: SymVal.UNKNOWN)
+                handled(mObj?.fields?.get("\$name") ?: SymVal.UNKNOWN, mayThrow = false)
             }
-            dc == "Ljava/lang/reflect/Method;" && mn == "getParameterTypes" -> {
+            dc == "Ljava/lang/reflect/Method;" && mn == "isDefault" -> {
+                val mid = args.firstOrNull()?.objId?.takeIf { it >= 0 }?.let { ctx.heap[it]?.fields?.get("\$methodId")?.intVal?.toInt() }
+                if (mid != null && mid >= 0) {
+                    val mm = source.methodMeta(mid)
+                    val isIface = (source.classMeta(mm.definingClassId).accessFlags and 0x0200) != 0
+                    val isDef = isIface && mm.isPublic && !mm.isAbstract && !mm.isStatic
+                    handled(SymVal.intConst(if (isDef) 1L else 0L), mayThrow = false)
+                } else {
+                    handled(SymVal.BOOL_UNKNOWN, mayThrow = false)
+                }
+            }
+            dc == "Ljava/lang/reflect/Method;" && mn == "getModifiers" -> {
+                val mid = args.firstOrNull()?.objId?.takeIf { it >= 0 }?.let { ctx.heap[it]?.fields?.get("\$methodId")?.intVal?.toInt() }
+                if (mid != null && mid >= 0) {
+                    handled(SymVal.intConst((source.methodMeta(mid).accessFlags and 0xFFFF).toLong()), mayThrow = false)
+                } else {
+                    handled(SymVal.INT_UNKNOWN, mayThrow = false)
+                }
+            }
+            dc == "Ljava/lang/reflect/Method;" && (mn == "getReturnType" || mn == "getGenericReturnType") -> {
+                val mid = args.firstOrNull()?.objId?.takeIf { it >= 0 }?.let { ctx.heap[it]?.fields?.get("\$methodId")?.intVal?.toInt() }
+                if (mid != null && mid >= 0) {
+                    val retType = source.methodMeta(mid).returnDescriptor
+                    handled(SymVal.classConst(source.internClassId(retType)), mayThrow = false)
+                } else {
+                    handled(SymVal.UNKNOWN, mayThrow = false)
+                }
+            }
+            dc == "Ljava/lang/reflect/Method;" && (mn == "getParameterTypes" || mn == "getGenericParameterTypes") -> {
                 val mObj = args.firstOrNull()?.let { if (it.objId >= 0) ctx.heap[it.objId] else null }
-                handled(mObj?.fields?.get("\$paramTypes") ?: SymVal.UNKNOWN)
+                val stored = mObj?.fields?.get("\$paramTypes")
+                if (stored != null) {
+                    handled(stored, mayThrow = false)
+                } else {
+                    val mid = mObj?.fields?.get("\$methodId")?.intVal?.toInt()
+                    if (mid != null && mid >= 0) {
+                        val pDescs = source.methodMeta(mid).paramDescriptors
+                        var elems = PersistentIntMap.empty<SymVal>()
+                        for (k in pDescs.indices) {
+                            elems = elems.put(k, SymVal.classConst(source.internClassId(pDescs[k])))
+                        }
+                        val arrId = allocSiteId()
+                        ctx.heap = ctx.heap.put(
+                            arrId,
+                            HeapObj(
+                                concreteClassId = source.classIdOf("[Ljava/lang/Class;"),
+                                arrayElems = elems,
+                                arrayLength = pDescs.size,
+                                flags = ObjFlags.FRESH_LOCAL_NEW
+                            )
+                        )
+                        handled(SymVal.obj(arrId), mayThrow = false)
+                    } else {
+                        handled(SymVal.UNKNOWN, mayThrow = false)
+                    }
+                }
+            }
+            dc == "Ljava/lang/reflect/Method;" && (mn == "getAnnotations" || mn == "getDeclaredAnnotations" || mn == "getAnnotation" || mn == "isAnnotationPresent") -> {
+                val mid = args.firstOrNull()?.objId?.takeIf { it >= 0 }?.let { ctx.heap[it]?.fields?.get("\$methodId")?.intVal?.toInt() }
+                if (mid != null && mid >= 0) {
+                    val annos = source.methodMeta(mid).annotations
+                    when (mn) {
+                        "isAnnotationPresent" -> {
+                            val reqCid = args.getOrNull(1)?.classId ?: -1
+                            val reqDesc = if (reqCid >= 0) source.classDescriptor(reqCid) else null
+                            handled(SymVal.intConst(if (reqDesc != null && annos.any { it.typeDescriptor == reqDesc }) 1L else 0L))
+                        }
+                        "getAnnotation" -> {
+                            val reqCid = args.getOrNull(1)?.classId ?: -1
+                            val reqDesc = if (reqCid >= 0) source.classDescriptor(reqCid) else null
+                            val match = if (reqDesc != null) annos.firstOrNull { it.typeDescriptor == reqDesc } else null
+                            handled(if (match != null) allocAnnotationProxy(match, ctx, allocSiteId) else SymVal.NULL)
+                        }
+                        else -> {
+                            var elems = PersistentIntMap.empty<SymVal>()
+                            for (k in annos.indices) {
+                                elems = elems.put(k, allocAnnotationProxy(annos[k], ctx, allocSiteId))
+                            }
+                            val arrId = allocSiteId()
+                            ctx.heap = ctx.heap.put(
+                                arrId,
+                                HeapObj(
+                                    concreteClassId = source.classIdOf("[Ljava/lang/annotation/Annotation;"),
+                                    arrayElems = elems,
+                                    arrayLength = annos.size,
+                                    flags = ObjFlags.FRESH_LOCAL_NEW
+                                )
+                            )
+                            handled(SymVal.obj(arrId))
+                        }
+                    }
+                } else {
+                    handled(if (mn == "isAnnotationPresent") SymVal.BOOL_UNKNOWN else SymVal.UNKNOWN)
+                }
+            }
+            dc == "Ljava/lang/reflect/Method;" && mn == "getParameterAnnotations" -> {
+                val mid = args.firstOrNull()?.objId?.takeIf { it >= 0 }?.let { ctx.heap[it]?.fields?.get("\$methodId")?.intVal?.toInt() }
+                if (mid != null && mid >= 0) {
+                    val paramAnnos = source.methodParamAnnotations(mid)
+                    var outerElems = PersistentIntMap.empty<SymVal>()
+                    for (pIdx in paramAnnos.indices) {
+                        val pList = paramAnnos[pIdx]
+                        var innerElems = PersistentIntMap.empty<SymVal>()
+                        for (k in pList.indices) {
+                            innerElems = innerElems.put(k, allocAnnotationProxy(pList[k], ctx, allocSiteId))
+                        }
+                        val innerId = allocSiteId()
+                        ctx.heap = ctx.heap.put(
+                            innerId,
+                            HeapObj(
+                                concreteClassId = source.classIdOf("[Ljava/lang/annotation/Annotation;"),
+                                arrayElems = innerElems,
+                                arrayLength = pList.size,
+                                flags = ObjFlags.FRESH_LOCAL_NEW
+                            )
+                        )
+                        outerElems = outerElems.put(pIdx, SymVal.obj(innerId))
+                    }
+                    val outerId = allocSiteId()
+                    ctx.heap = ctx.heap.put(
+                        outerId,
+                        HeapObj(
+                            concreteClassId = source.classIdOf("[[Ljava/lang/annotation/Annotation;"),
+                            arrayElems = outerElems,
+                            arrayLength = paramAnnos.size,
+                            flags = ObjFlags.FRESH_LOCAL_NEW
+                        )
+                    )
+                    handled(SymVal.obj(outerId))
+                } else {
+                    handled(SymVal.UNKNOWN)
+                }
             }
             dc == "Ljava/lang/reflect/Method;" && mn == "invoke" -> {
                 val methodObj = args.firstOrNull()?.let { if (it.objId >= 0) ctx.heap[it.objId] else null }
@@ -4219,6 +7253,15 @@ class RuntimeModels(
                     }
                 }
 
+                fun unboxForParam(raw: SymVal, pDesc: String): SymVal {
+                    if (pDesc.length != 1) return raw
+                    if (raw.intVal != null) return raw
+                    if (raw.objId >= 0) {
+                        ctx.heap[raw.objId]?.fields?.get("\$val")?.let { return it }
+                    }
+                    return raw
+                }
+
                 // 1. Try DEX-defined targets first
                 if (exactMid != null && exactMid >= 0 && source.methodMeta(exactMid).hasImplementation) {
                     val mm = source.methodMeta(exactMid)
@@ -4229,7 +7272,8 @@ class RuntimeModels(
                     val callArgs = ArrayList<SymVal>()
                     if (!rm.isStatic) callArgs.add(recvVal)
                     for (k in 0 until rm.paramDescriptors.size) {
-                        callArgs.add(unpackedArgs.getOrNull(k) ?: varArgsObj?.arrayElems?.get(k) ?: varArgsObj?.arrayUnknown ?: SymVal.UNKNOWN)
+                        val rawArg = unpackedArgs.getOrNull(k) ?: varArgsObj?.arrayElems?.get(k) ?: varArgsObj?.arrayUnknown ?: SymVal.UNKNOWN
+                        callArgs.add(unboxForParam(rawArg, rm.paramDescriptors[k]))
                     }
                     emitEvent(ObserverEvent.InvokeEvent(callerMethodId, callerClassId, rootMethodId, rootClassId, instrIdx, dc, mn, params, retDesc, args, ctx.heap, SymVal.UNKNOWN, emitSinks, ctx.crypto))
                     return ModelOutcome.DispatchDex(intArrayOf(resolvedMid), callArgs, ctx.heap, ctx.statics, ctx.crypto)
@@ -4245,7 +7289,8 @@ class RuntimeModels(
                         val callArgs = ArrayList<SymVal>()
                         if (!firstMeta.isStatic) callArgs.add(recvVal)
                         for (k in 0 until firstMeta.paramDescriptors.size) {
-                            callArgs.add(unpackedArgs.getOrNull(k) ?: varArgsObj?.arrayElems?.get(k) ?: varArgsObj?.arrayUnknown ?: SymVal.UNKNOWN)
+                            val rawArg = unpackedArgs.getOrNull(k) ?: varArgsObj?.arrayElems?.get(k) ?: varArgsObj?.arrayUnknown ?: SymVal.UNKNOWN
+                            callArgs.add(unboxForParam(rawArg, firstMeta.paramDescriptors[k]))
                         }
                         emitEvent(ObserverEvent.InvokeEvent(callerMethodId, callerClassId, rootMethodId, rootClassId, instrIdx, dc, mn, params, retDesc, args, ctx.heap, SymVal.UNKNOWN, emitSinks))
                         return ModelOutcome.DispatchDex(targets, callArgs, ctx.heap, ctx.statics, ctx.crypto)
@@ -4275,14 +7320,124 @@ class RuntimeModels(
                 val fields = HashMap<String, SymVal>()
                 if (recv != null) fields["\$cls"] = recv
                 if (fName != null) fields["\$name"] = SymVal.strConst(fName)
-                ctx.heap = ctx.heap.put(id, HeapObj(source.classIdOf("Ljava/lang/reflect/Field;"), fields = fields))
                 val recvDesc = when {
                     recv != null && recv.classId >= 0 -> source.classDescriptor(recv.classId)
                     recv?.strVal != null -> DexBytecodeSource.javaToSmali(recv.strVal)
                     else -> null
                 }
-                val definitelyExists = recvDesc == "Landroid/os/Build\$VERSION;" && fName == "SDK_INT"
+                var definitelyExists = recvDesc == "Landroid/os/Build\$VERSION;" && fName == "SDK_INT"
+                if (recvDesc == "Lsun/misc/Unsafe;" && fName == "theUnsafe") {
+                    val uCid = source.internClassId("Lsun/misc/Unsafe;")
+                    fields["\$type"] = SymVal.classConst(uCid)
+                    fields["\$modifiers"] = SymVal.intConst(0x1AL) // private static final
+                    definitelyExists = true
+                } else if (recv != null && recv.classId >= 0 && fName != null && source.isDefinedInDex(recv.classId)) {
+                    var curCid = recv.classId
+                    while (curCid >= 0 && source.isDefinedInDex(curCid)) {
+                        val meta = source.classMeta(curCid)
+                        var found = false
+                        for (fid in meta.fieldIds) {
+                            val fm = source.fieldMeta(fid)
+                            if (fm.name == fName) {
+                                fields["\$type"] = SymVal.classConst(source.internClassId(fm.typeDescriptor))
+                                val mods = if (fm.accessFlags != 0) fm.accessFlags else {
+                                    (if (fm.isStatic) 0x8 else 0) or (if (fm.isFinal) 0x10 else 0)
+                                }
+                                fields["\$modifiers"] = SymVal.intConst(mods.toLong())
+                                definitelyExists = true
+                                found = true
+                                break
+                            }
+                        }
+                        if (found || mn == "getDeclaredField") break
+                        curCid = meta.superClassId
+                    }
+                }
+                ctx.heap = ctx.heap.put(id, HeapObj(source.internClassId("Ljava/lang/reflect/Field;"), fields = fields))
                 handled(SymVal.obj(id), mayThrow = !definitelyExists)
+            }
+            dc == "Ljava/lang/Class;" && (mn == "getFields" || mn == "getDeclaredFields") -> {
+                val recv = args.firstOrNull()
+                val recvDesc = when {
+                    recv != null && recv.classId >= 0 -> source.classDescriptor(recv.classId)
+                    recv?.strVal != null -> DexBytecodeSource.javaToSmali(recv.strVal)
+                    else -> null
+                }
+                val fieldClsId = source.internClassId("Ljava/lang/reflect/Field;")
+                val arrClsId = source.internClassId("[Ljava/lang/reflect/Field;")
+                val fieldVals = ArrayList<SymVal>()
+                if (recvDesc == "Lsun/misc/Unsafe;" || recvDesc == "Ljdk/internal/misc/Unsafe;") {
+                    if (mn == "getDeclaredFields") {
+                        val uCid = source.internClassId(recvDesc)
+                        val fidObj = allocSiteId()
+                        ctx.heap = ctx.heap.put(
+                            fidObj,
+                            HeapObj(
+                                concreteClassId = fieldClsId,
+                                fields = mapOf(
+                                    "\$cls" to SymVal.classConst(uCid),
+                                    "\$name" to SymVal.strConst("theUnsafe"),
+                                    "\$type" to SymVal.classConst(uCid),
+                                    "\$modifiers" to SymVal.intConst(0x1AL)
+                                )
+                            )
+                        )
+                        fieldVals.add(SymVal.obj(fidObj))
+                    }
+                } else if (recv != null && recv.classId >= 0 && source.isDefinedInDex(recv.classId)) {
+                    val onlyPublic = mn == "getFields"
+                    val meta = source.classMeta(recv.classId)
+                    for (fid in meta.fieldIds) {
+                        val fm = source.fieldMeta(fid)
+                        val mods = if (fm.accessFlags != 0) fm.accessFlags else {
+                            (if (fm.isStatic) 0x8 else 0) or (if (fm.isFinal) 0x10 else 0)
+                        }
+                        if (onlyPublic && (mods and 0x1) == 0) continue
+                        val fidObj = allocSiteId()
+                        ctx.heap = ctx.heap.put(
+                            fidObj,
+                            HeapObj(
+                                concreteClassId = fieldClsId,
+                                fields = mapOf(
+                                    "\$cls" to recv,
+                                    "\$name" to SymVal.strConst(fm.name),
+                                    "\$type" to SymVal.classConst(source.internClassId(fm.typeDescriptor)),
+                                    "\$modifiers" to SymVal.intConst(mods.toLong())
+                                )
+                            )
+                        )
+                        fieldVals.add(SymVal.obj(fidObj))
+                    }
+                }
+                val arrId = allocSiteId()
+                var elems = PersistentIntMap.empty<SymVal>()
+                for (i in fieldVals.indices) elems = elems.put(i, fieldVals[i])
+                ctx.heap = ctx.heap.put(
+                    arrId,
+                    HeapObj(
+                        concreteClassId = arrClsId,
+                        arrayElems = elems,
+                        arrayLength = fieldVals.size,
+                        flags = ObjFlags.FRESH_LOCAL_NEW
+                    )
+                )
+                handled(SymVal.obj(arrId), mayThrow = false)
+            }
+            dc == "Ljava/lang/reflect/Field;" && mn == "getModifiers" -> {
+                val fObj = args.firstOrNull()?.let { if (it.objId >= 0) ctx.heap[it.objId] else null }
+                handled(fObj?.fields?.get("\$modifiers") ?: SymVal.INT_UNKNOWN, mayThrow = false)
+            }
+            dc == "Ljava/lang/reflect/Field;" && mn == "getType" -> {
+                val fObj = args.firstOrNull()?.let { if (it.objId >= 0) ctx.heap[it.objId] else null }
+                handled(fObj?.fields?.get("\$type") ?: SymVal.UNKNOWN, mayThrow = false)
+            }
+            dc == "Ljava/lang/reflect/Field;" && mn == "getName" -> {
+                val fObj = args.firstOrNull()?.let { if (it.objId >= 0) ctx.heap[it.objId] else null }
+                handled(fObj?.fields?.get("\$name") ?: SymVal.UNKNOWN, mayThrow = false)
+            }
+            dc == "Ljava/lang/reflect/Field;" && mn == "getDeclaringClass" -> {
+                val fObj = args.firstOrNull()?.let { if (it.objId >= 0) ctx.heap[it.objId] else null }
+                handled(fObj?.fields?.get("\$cls") ?: SymVal.UNKNOWN, mayThrow = false)
             }
             dc == "Ljava/lang/reflect/Field;" && mn == "get" -> {
                 val fObj = args.firstOrNull()?.let { if (it.objId >= 0) ctx.heap[it.objId] else null }
@@ -4298,6 +7453,11 @@ class RuntimeModels(
                             clsField != null && clsField.classId >= 0 -> source.classDescriptor(clsField.classId)
                             clsField?.strVal != null -> DexBytecodeSource.javaToSmali(clsField.strVal)
                             else -> null
+                        }
+                        if ((clsDesc == "Lsun/misc/Unsafe;" || clsDesc == "Ljdk/internal/misc/Unsafe;") && fName == "theUnsafe") {
+                            val uId = allocSiteId()
+                            ctx.heap = ctx.heap.put(uId, HeapObj(concreteClassId = source.internClassId(clsDesc)))
+                            return handled(SymVal.obj(uId), mayThrow = false)
                         }
                         if (clsDesc == "Landroid/os/Build\$VERSION;" && fName == "SDK_INT") {
                             val sdkVal = SymVal.intConst(maxOf(34, resources.manifest.targetSdkVersion).toLong())
@@ -4345,10 +7505,26 @@ class RuntimeModels(
             }
             dc == "Ljava/lang/Class;" && (mn == "getConstructor" || mn == "getDeclaredConstructor") -> {
                 val recv = args.firstOrNull()
+                val paramTypesArg = args.getOrNull(1)
+                val pTypesObj = paramTypesArg?.let { if (it.objId >= 0) ctx.heap[it.objId] else null }
+                val expectedCount = pTypesObj?.arrayLength ?: pTypesObj?.arrayElems?.size
+                val cid = recv?.classId?.takeIf { it >= 0 }
+                    ?: recv?.strVal?.let { source.classIdOf(DexBytecodeSource.javaToSmali(it)) }?.takeIf { it >= 0 }
+                val definitelyExists = cid != null && source.isDefinedInDex(cid) && run {
+                    val inits = source.findMethodsByName(cid, "<init>")
+                    if (expectedCount != null) {
+                        inits.any { mid ->
+                            val mm = source.methodMeta(mid)
+                            mm.paramDescriptors.size == expectedCount && (mn == "getDeclaredConstructor" || mm.isPublic)
+                        }
+                    } else inits.isNotEmpty()
+                }
                 val id = allocSiteId()
-                val fields = if (recv != null) mapOf("\$cls" to recv) else emptyMap()
+                val fields = HashMap<String, SymVal>()
+                if (recv != null) fields["\$cls"] = recv
+                if (expectedCount != null) fields["\$paramCount"] = SymVal.intConst(expectedCount.toLong())
                 ctx.heap = ctx.heap.put(id, HeapObj(source.classIdOf("Ljava/lang/reflect/Constructor;"), fields = fields))
-                handled(SymVal.obj(id))
+                handled(SymVal.obj(id), mayThrow = !definitelyExists)
             }
             dc == "Ljava/lang/reflect/Constructor;" && mn == "newInstance" -> {
                 val cObj = args.firstOrNull()?.let { if (it.objId >= 0) ctx.heap[it.objId] else null }
@@ -4379,10 +7555,234 @@ class RuntimeModels(
                 }
                 handled(SymVal.UNKNOWN)
             }
-            dc == "Ljava/lang/reflect/Method;" || dc == "Ljava/lang/reflect/Field;" || dc == "Ljava/lang/reflect/Constructor;" ->
-                if (mn == "setAccessible") handled(SymVal.UNKNOWN) else null
+            dc == "Ljava/lang/reflect/Modifier;" -> {
+                val modVal = args.firstOrNull()?.intVal?.toInt()
+                val mask = when (mn) {
+                    "isPublic" -> 0x0001
+                    "isPrivate" -> 0x0002
+                    "isProtected" -> 0x0004
+                    "isStatic" -> 0x0008
+                    "isFinal" -> 0x0010
+                    "isSynchronized" -> 0x0020
+                    "isVolatile" -> 0x0040
+                    "isTransient" -> 0x0080
+                    "isNative" -> 0x0100
+                    "isInterface" -> 0x0200
+                    "isAbstract" -> 0x0400
+                    "isStrict" -> 0x0800
+                    else -> 0
+                }
+                if (mask != 0) {
+                    val out = if (modVal != null) SymVal.intConst(if ((modVal and mask) != 0) 1L else 0L) else SymVal.BOOL_UNKNOWN
+                    handled(out, mayThrow = false)
+                } else null
+            }
+            dc == "Ljava/lang/reflect/AccessibleObject;" || dc == "Ljava/lang/reflect/Method;" ||
+                dc == "Ljava/lang/reflect/Field;" || dc == "Ljava/lang/reflect/Constructor;" ->
+                if (mn == "setAccessible") handled(SymVal.UNKNOWN, mayThrow = false) else null
             else -> null
         }
+    }
+
+    private fun modelUnsafe(
+        mn: String,
+        args: List<SymVal>,
+        ctx: CallCtx,
+        allocSiteId: () -> Int,
+        emitOne: (SymVal) -> ModelOutcome
+    ): ModelOutcome? {
+        fun readAt(objId: Int, offset: Long, isIntOrLong: Boolean): SymVal {
+            val obj = ctx.heap[objId] ?: return if (isIntOrLong) SymVal.INT_UNKNOWN else SymVal.UNKNOWN
+            val desc = source.classDescriptor(obj.concreteClassId)
+            if (obj.arrayLength != null || desc.startsWith("[")) {
+                val idx = ((offset - 16L) ushr 2).toInt()
+                return obj.arrayElems[idx] ?: obj.arrayUnknown ?: if (isIntOrLong) SymVal.intConst(0L) else SymVal.NULL
+            }
+            val fName = unsafeFieldNameByOffset[offset]
+            if (fName != null) {
+                obj.fields[fName]?.let { return it }
+                return if (isIntOrLong) SymVal.intConst(0L) else SymVal.NULL
+            }
+            return if (isIntOrLong) SymVal.INT_UNKNOWN else SymVal.UNKNOWN
+        }
+
+        fun writeAt(objId: Int, offset: Long, newVal: SymVal) {
+            val obj = ctx.heap[objId] ?: return
+            val desc = source.classDescriptor(obj.concreteClassId)
+            if (obj.arrayLength != null || desc.startsWith("[")) {
+                val idx = ((offset - 16L) ushr 2).toInt()
+                if (idx >= 0) {
+                    ctx.updateObj(objId) { it.copy(arrayElems = it.arrayElems.put(idx, newVal)) }
+                }
+                return
+            }
+            val fName = unsafeFieldNameByOffset[offset] ?: return
+            ctx.updateObj(objId) { it.copy(fields = it.fields + (fName to newVal)) }
+        }
+
+        fun casAt(objId: Int, offset: Long, expect: SymVal, update: SymVal, isIntOrLong: Boolean): SymVal {
+            val cur = readAt(objId, offset, isIntOrLong)
+            val definitelyEqual = if (isIntOrLong) {
+                cur.intVal != null && expect.intVal != null && cur.intVal == expect.intVal
+            } else {
+                (cur.isDefNull && expect.isDefNull) ||
+                    (cur.objId >= 0 && expect.objId >= 0 && cur.objId == expect.objId)
+            }
+            val definitelyNotEqual = if (isIntOrLong) {
+                cur.intVal != null && expect.intVal != null && cur.intVal != expect.intVal
+            } else {
+                (cur.isDefNull && expect.isDefNonNull) ||
+                    (cur.isDefNonNull && expect.isDefNull) ||
+                    (cur.objId >= 0 && expect.objId >= 0 && cur.objId != expect.objId)
+            }
+            return when {
+                definitelyEqual -> {
+                    writeAt(objId, offset, update)
+                    SymVal.intConst(1L)
+                }
+                definitelyNotEqual -> SymVal.intConst(0L)
+                else -> {
+                    writeAt(objId, offset, update)
+                    SymVal.intConst(1L)
+                }
+            }
+        }
+
+        ctx.mayThrow = false
+        return when (mn) {
+            "getUnsafe" -> {
+                val id = allocSiteId()
+                ctx.heap = ctx.heap.put(id, HeapObj(concreteClassId = source.internClassId("Lsun/misc/Unsafe;")))
+                emitOne(SymVal.obj(id))
+            }
+            "objectFieldOffset" -> {
+                val fObj = args.getOrNull(1)?.let { if (it.objId >= 0) ctx.heap[it.objId] else null }
+                val fName = fObj?.fields?.get("\$name")?.strVal
+                val clsVal = fObj?.fields?.get("\$cls")
+                val key = "${clsVal?.classId ?: -1}:${fName ?: "unk"}"
+                val off = unsafeOffsetByKey.getOrPut(key) {
+                    val assigned = nextUnsafeOffset
+                    nextUnsafeOffset += 8L
+                    if (fName != null) unsafeFieldNameByOffset[assigned] = fName
+                    assigned
+                }
+                emitOne(SymVal.intConst(off))
+            }
+            "arrayBaseOffset" -> emitOne(SymVal.intConst(16L))
+            "arrayIndexScale" -> emitOne(SymVal.intConst(4L))
+            "addressSize" -> emitOne(SymVal.intConst(8L))
+            "pageSize" -> emitOne(SymVal.intConst(4096L))
+            "getObject", "getObjectVolatile", "getReference", "getReferenceVolatile" -> {
+                val targetOid = args.getOrNull(1)?.objId ?: -1
+                val off = args.getOrNull(2)?.intVal
+                emitOne(if (targetOid >= 0 && off != null) readAt(targetOid, off, isIntOrLong = false) else SymVal.UNKNOWN)
+            }
+            "getInt", "getIntVolatile", "getLong", "getLongVolatile" -> {
+                val targetOid = args.getOrNull(1)?.objId ?: -1
+                val off = args.getOrNull(2)?.intVal
+                emitOne(if (targetOid >= 0 && off != null) readAt(targetOid, off, isIntOrLong = true) else SymVal.INT_UNKNOWN)
+            }
+            "putObject", "putObjectVolatile", "putOrderedObject", "putReference", "putReferenceVolatile", "putReferenceRelease" -> {
+                val targetOid = args.getOrNull(1)?.objId ?: -1
+                val off = args.getOrNull(2)?.intVal
+                val newVal = args.getOrNull(3) ?: SymVal.UNKNOWN
+                if (targetOid >= 0 && off != null) writeAt(targetOid, off, newVal)
+                emitOne(SymVal.UNKNOWN)
+            }
+            "putInt", "putIntVolatile", "putOrderedInt", "putLong", "putLongVolatile", "putOrderedLong" -> {
+                val targetOid = args.getOrNull(1)?.objId ?: -1
+                val off = args.getOrNull(2)?.intVal
+                val newVal = args.getOrNull(3) ?: SymVal.INT_UNKNOWN
+                if (targetOid >= 0 && off != null) writeAt(targetOid, off, newVal)
+                emitOne(SymVal.UNKNOWN)
+            }
+            "compareAndSwapObject", "compareAndSetObject", "compareAndSetReference" -> {
+                val targetOid = args.getOrNull(1)?.objId ?: -1
+                val off = args.getOrNull(2)?.intVal
+                val expect = args.getOrNull(3) ?: SymVal.UNKNOWN
+                val update = args.getOrNull(4) ?: SymVal.UNKNOWN
+                emitOne(if (targetOid >= 0 && off != null) casAt(targetOid, off, expect, update, isIntOrLong = false) else SymVal.BOOL_UNKNOWN)
+            }
+            "compareAndSwapInt", "compareAndSetInt", "compareAndSwapLong", "compareAndSetLong" -> {
+                val targetOid = args.getOrNull(1)?.objId ?: -1
+                val off = args.getOrNull(2)?.intVal
+                val expect = args.getOrNull(3) ?: SymVal.INT_UNKNOWN
+                val update = args.getOrNull(4) ?: SymVal.INT_UNKNOWN
+                emitOne(if (targetOid >= 0 && off != null) casAt(targetOid, off, expect, update, isIntOrLong = true) else SymVal.BOOL_UNKNOWN)
+            }
+            "getAndAddInt", "getAndAddLong" -> {
+                val targetOid = args.getOrNull(1)?.objId ?: -1
+                val off = args.getOrNull(2)?.intVal
+                val delta = args.getOrNull(3)?.intVal
+                if (targetOid >= 0 && off != null) {
+                    val prev = readAt(targetOid, off, isIntOrLong = true)
+                    val next = if (prev.intVal != null && delta != null) SymVal.intConst(prev.intVal + delta) else SymVal.INT_UNKNOWN
+                    writeAt(targetOid, off, next)
+                    emitOne(prev)
+                } else emitOne(SymVal.INT_UNKNOWN)
+            }
+            "getAndSetObject", "getAndSetReference", "getAndSetInt", "getAndSetLong" -> {
+                val targetOid = args.getOrNull(1)?.objId ?: -1
+                val off = args.getOrNull(2)?.intVal
+                val isNum = mn.endsWith("Int") || mn.endsWith("Long")
+                val newVal = args.getOrNull(3) ?: if (isNum) SymVal.INT_UNKNOWN else SymVal.UNKNOWN
+                if (targetOid >= 0 && off != null) {
+                    val prev = readAt(targetOid, off, isIntOrLong = isNum)
+                    writeAt(targetOid, off, newVal)
+                    emitOne(prev)
+                } else emitOne(if (isNum) SymVal.INT_UNKNOWN else SymVal.UNKNOWN)
+            }
+            "park", "unpark", "loadFence", "storeFence", "fullFence", "ensureClassInitialized" -> emitOne(SymVal.UNKNOWN)
+            else -> null
+        }
+    }
+
+    private fun allocAnnotationProxy(
+        anno: com.droidprobe.app.analysis.ir.IrAnnotation,
+        ctx: CallCtx,
+        allocSiteId: () -> Int
+    ): SymVal {
+        val annoCid = source.internClassId(anno.typeDescriptor)
+        val f = HashMap<String, SymVal>(anno.elements.size + 1)
+        f["\$isAnnotation"] = SymVal.intConst(1L)
+        for ((k, v) in anno.elements) {
+            val sv = when (v) {
+                is String -> SymVal.strConst(v)
+                is Boolean -> SymVal.intConst(if (v) 1L else 0L)
+                is Int -> SymVal.intConst(v.toLong())
+                is Long -> SymVal.intConst(v)
+                is List<*> -> {
+                    val arrId = allocSiteId()
+                    var elems = PersistentIntMap.empty<SymVal>()
+                    for (idx in v.indices) {
+                        val item = v[idx]
+                        val iv = when (item) {
+                            is String -> SymVal.strConst(item)
+                            is Int -> SymVal.intConst(item.toLong())
+                            is Long -> SymVal.intConst(item)
+                            is Boolean -> SymVal.intConst(if (item) 1L else 0L)
+                            else -> SymVal.UNKNOWN
+                        }
+                        elems = elems.put(idx, iv)
+                    }
+                    ctx.heap = ctx.heap.put(
+                        arrId,
+                        HeapObj(
+                            concreteClassId = source.classIdOf("[Ljava/lang/String;"),
+                            arrayElems = elems,
+                            arrayLength = v.size,
+                            flags = ObjFlags.FRESH_LOCAL_NEW
+                        )
+                    )
+                    SymVal.obj(arrId)
+                }
+                else -> SymVal.UNKNOWN
+            }
+            f["\$anno:$k"] = sv
+        }
+        val id = allocSiteId()
+        ctx.heap = ctx.heap.put(id, HeapObj(concreteClassId = annoCid, fields = f))
+        return SymVal.obj(id)
     }
 
     private fun modelIntent(
@@ -4817,32 +8217,61 @@ class RuntimeModels(
         dc == "Landroid/net/Uri\$Builder;" -> {
             val recv = args.firstOrNull() ?: return null
             when (mn) {
-                "scheme", "authority", "encodedAuthority", "path", "appendPath", "appendEncodedPath" -> {
-                    val seg = DomainOps.stringOf(args.getOrNull(1), ctx.heap)
-                    val t = DomainOps.combinedTaint(args.getOrNull(1), ctx.heap)
-                    if (seg != null) {
+                "scheme", "authority", "encodedAuthority", "host", "path", "encodedPath",
+                "appendPath", "appendEncodedPath", "query", "encodedQuery",
+                "fragment", "encodedFragment", "opaquePart", "encodedOpaquePart" -> {
+                    val arg1 = args.getOrNull(1)
+                    val seg = DomainOps.stringOf(arg1, ctx.heap)
+                    val t = DomainOps.combinedTaint(arg1, ctx.heap)
+                    val tags = DomainOps.combinedSourceTags(arg1, ctx.heap)
+                    if (seg != null || t != 0L || tags.isNotEmpty()) {
                         ctx.updateOrCreateObj(recv.objId, source.classIdOf(dc)) { obj ->
-                            val cur = obj.stringContent ?: ""
-                            val next = when (mn) {
-                                "scheme" -> "$seg://"
-                                "authority", "encodedAuthority" -> if (cur.endsWith("://")) "$cur$seg" else "$cur//$seg"
-                                else -> if (cur.isEmpty()) seg else "${cur.trimEnd('/')}/${seg.trimStart('/')}"
+                            val cur = obj.stringContent
+                            val nextStr = if (seg != null) {
+                                val base = cur ?: ""
+                                when (mn) {
+                                    "scheme" -> "$seg://"
+                                    "authority", "encodedAuthority", "host" ->
+                                        if (base.endsWith("://")) "$base$seg" else "$base//$seg"
+                                    "query", "encodedQuery" -> if (base.isEmpty()) "?$seg" else "$base?$seg"
+                                    "fragment", "encodedFragment" -> if (base.isEmpty()) "#$seg" else "$base#$seg"
+                                    else -> if (base.isEmpty()) seg else "${base.trimEnd('/')}/${seg.trimStart('/')}"
+                                }
+                            } else {
+                                null
                             }
-                            obj.copy(stringContent = next, taint = obj.taint or t)
+                            obj.copy(
+                                stringContent = nextStr,
+                                taint = obj.taint or t,
+                                sourceTags = obj.sourceTags + tags
+                            )
                         }
                     }
-                    recv
+                    if (t != 0L || tags.isNotEmpty()) {
+                        recv.copy(taint = recv.taint or t, sourceTags = recv.sourceTags + tags)
+                    } else {
+                        recv
+                    }
                 }
                 "appendQueryParameter" -> {
-                    val t = DomainOps.combinedTaint(args.getOrNull(1), ctx.heap) or DomainOps.combinedTaint(args.getOrNull(2), ctx.heap)
-                    ctx.updateObj(recv.objId) { it.copy(taint = it.taint or t) }
-                    recv
+                    val a1 = args.getOrNull(1)
+                    val a2 = args.getOrNull(2)
+                    val t = DomainOps.combinedTaint(a1, ctx.heap) or DomainOps.combinedTaint(a2, ctx.heap)
+                    val tags = DomainOps.combinedSourceTags(a1, ctx.heap) + DomainOps.combinedSourceTags(a2, ctx.heap)
+                    ctx.updateObj(recv.objId) { it.copy(taint = it.taint or t, sourceTags = it.sourceTags + tags) }
+                    if (t != 0L || tags.isNotEmpty()) {
+                        recv.copy(taint = recv.taint or t, sourceTags = recv.sourceTags + tags)
+                    } else {
+                        recv
+                    }
                 }
                 "build" -> {
                     val obj = if (recv.objId >= 0) ctx.heap[recv.objId] else null
                     val id = allocSiteId()
-                    ctx.heap = ctx.heap.put(id, HeapObj(source.classIdOf("Landroid/net/Uri;"), stringContent = obj?.stringContent, taint = obj?.taint ?: 0L, sourceTags = obj?.sourceTags.orEmpty()))
-                    SymVal.obj(id, obj?.taint ?: 0L).copy(strVal = obj?.stringContent, sourceTags = obj?.sourceTags.orEmpty())
+                    val t = (obj?.taint ?: 0L) or recv.taint
+                    val tags = obj?.sourceTags.orEmpty() + recv.sourceTags
+                    ctx.heap = ctx.heap.put(id, HeapObj(source.classIdOf("Landroid/net/Uri;"), stringContent = obj?.stringContent, taint = t, sourceTags = tags))
+                    SymVal.obj(id, t).copy(strVal = obj?.stringContent, sourceTags = tags)
                 }
                 else -> null
             }
@@ -5404,9 +8833,16 @@ class RuntimeModels(
             SymVal.UNKNOWN
         }
         "query" -> {
-            val u = DomainOps.stringOf(args.getOrNull(1), ctx.heap)
+            val uriArg = args.getOrNull(1)
+            val u = DomainOps.stringOf(uriArg, ctx.heap)
             var t = 0L
             val tags = LinkedHashSet<String>()
+            val uriAttacker = DomainOps.combinedTaint(uriArg, ctx.heap) and TaintBits.ATTACKER_MASK
+            if (uriAttacker != 0L) {
+                t = t or uriAttacker
+                tags.addAll(DomainOps.combinedSourceTags(uriArg, ctx.heap))
+                tags.add("ContentResolver.query(<untrusted-uri>)")
+            }
             if (u != null) {
                 classifySensitiveContentUri(u)?.let { (bits, lbl) ->
                     t = t or bits
@@ -5511,7 +8947,6 @@ class RuntimeModels(
                 sourceTags = DomainOps.combinedSourceTags(recv, ctx.heap)
             )
         }
-        (dc == "Landroidx/core/content/FileProvider;" || dc == "Landroid/support/v4/content/FileProvider;") && mn == "getUriForFile" -> SymVal.UNKNOWN
         else -> null
     }
 
@@ -5772,12 +9207,34 @@ class RuntimeModels(
                 "init" -> {
                     val mode = args.getOrNull(1)?.intVal
                     val isStrictlyDecrypt = mode == 2L
-                    args.getOrNull(0)?.objId?.takeIf { it >= 0 }?.let { cid ->
+                    val cid = args.getOrNull(0)?.objId ?: -1
+                    val cipherAlgo = if (cid >= 0) ctx.heap[cid]?.cryptoAlgo?.uppercase() else null
+                    val cipherMode = cipherAlgo?.split('/')?.getOrNull(1)
+                    val isStreamOrAead = cipherMode in setOf("CTR", "OFB", "CFB", "GCM", "CCM") ||
+                        cipherAlgo?.startsWith("CHACHA20") == true ||
+                        cipherAlgo == "RC4" || cipherAlgo == "ARC4" || cipherAlgo == "ARCFOUR"
+                    if (cid >= 0) {
                         ctx.crypto = ctx.crypto.markCipherUsed(cid)
                     }
                     for (k in 2 until args.size) {
                         val pid = args[k].objId
-                        if (pid >= 0) ctx.crypto = ctx.crypto.markIvUsed(pid, isStrictlyDecrypt)
+                        if (pid >= 0) {
+                            ctx.crypto = ctx.crypto.markIvUsed(pid, isStrictlyDecrypt)
+                            if (!isStrictlyDecrypt && isStreamOrAead) {
+                                val ivSite = ctx.crypto.ivs[pid]
+                                val bytesId = ivSite?.ivBytesObjId ?: -1
+                                if (bytesId >= 0) {
+                                    val bytesObj = ctx.heap[bytesId]
+                                    if (bytesObj != null) {
+                                        if ((bytesObj.flags and ObjFlags.STREAM_IV_USED) != 0) {
+                                            ctx.crypto = ctx.crypto.markIvReusedStream(pid)
+                                        } else {
+                                            ctx.heap = ctx.heap.put(bytesId, bytesObj.copy(flags = bytesObj.flags or ObjFlags.STREAM_IV_USED))
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                     SymVal.UNKNOWN
                 }
@@ -5824,7 +9281,8 @@ class RuntimeModels(
                     if (emitSinks) {
                         val apiName = if (dc.endsWith("GCMParameterSpec;")) "GCMParameterSpec" else "IvParameterSpec"
                         val id = args.getOrNull(0)?.objId ?: -1
-                        if (id >= 0) ctx.crypto = ctx.crypto.withIv(id, PathIvSite(callerClassId, mName, apiName, origin))
+                        val ivBytesObjId = ivArg?.objId ?: -1
+                        if (id >= 0) ctx.crypto = ctx.crypto.withIv(id, PathIvSite(callerClassId, mName, apiName, origin, ivBytesObjId = ivBytesObjId))
                     }
                     SymVal.UNKNOWN
                 } else null
@@ -5863,7 +9321,7 @@ class RuntimeModels(
                 }
                 else -> null
             }
-            "Ljava/security/KeyPairGenerator;", "Ljavax/crypto/KeyGenerator;" -> when (mn) {
+            "Ljava/security/KeyPairGenerator;", "Ljavax/crypto/KeyGenerator;", "Ljava/security/AlgorithmParameterGenerator;" -> when (mn) {
                 "getInstance" -> {
                     val algo = DomainOps.stringOf(args.getOrNull(0), ctx.heap)
                     val id = allocSiteId()
@@ -5880,7 +9338,7 @@ class RuntimeModels(
                     val algo = args.firstOrNull()?.objId?.takeIf { it >= 0 }?.let { ctx.heap[it]?.cryptoAlgo }
                     if (algo != null) SymVal.strConst(algo) else SymVal.UNKNOWN
                 }
-                "initialize", "init", "generateKeyPair" -> SymVal.UNKNOWN
+                "initialize", "init", "generateKeyPair", "generateParameters" -> SymVal.UNKNOWN
                 else -> null
             }
             "Ljava/security/MessageDigest;" -> when (mn) {
@@ -5923,19 +9381,114 @@ class RuntimeModels(
             }
             "Ljava/security/KeyStore;" ->
                 if (mn == "getInstance" || mn == "load" || mn == "init") SymVal.UNKNOWN else null
+            "Ljavax/net/ssl/TrustManagerFactory;" -> when (mn) {
+                "getDefaultAlgorithm" -> {
+                    ctx.mayThrow = false
+                    SymVal.strConst("PKIX")
+                }
+                "getInstance" -> {
+                    ctx.mayThrow = false
+                    val id = allocSiteId()
+                    ctx.heap = ctx.heap.put(id, HeapObj(source.internClassId(dc)))
+                    SymVal.obj(id)
+                }
+                "init" -> {
+                    ctx.mayThrow = false
+                    SymVal.UNKNOWN
+                }
+                "getTrustManagers" -> {
+                    ctx.mayThrow = false
+                    val tmId = allocSiteId()
+                    val arrId = allocSiteId()
+                    ctx.heap = ctx.heap
+                        .put(tmId, HeapObj(source.internClassId("Ljavax/net/ssl/X509TrustManager;")))
+                        .put(
+                            arrId,
+                            HeapObj(
+                                concreteClassId = source.internClassId("[Ljavax/net/ssl/TrustManager;"),
+                                arrayElems = PersistentIntMap.empty<SymVal>().put(0, SymVal.obj(tmId)),
+                                arrayLength = 1,
+                                flags = ObjFlags.FRESH_LOCAL_NEW
+                            )
+                        )
+                    SymVal.obj(arrId)
+                }
+                else -> null
+            }
+            "Ljavax/net/ssl/X509TrustManager;", "Ljavax/net/ssl/X509ExtendedTrustManager;" -> when (mn) {
+                "getAcceptedIssuers" -> {
+                    ctx.mayThrow = false
+                    val arrId = allocSiteId()
+                    ctx.heap = ctx.heap.put(
+                        arrId,
+                        HeapObj(
+                            concreteClassId = source.internClassId("[Ljava/security/cert/X509Certificate;"),
+                            arrayLength = 0,
+                            flags = ObjFlags.FRESH_LOCAL_NEW
+                        )
+                    )
+                    SymVal.obj(arrId)
+                }
+                "checkClientTrusted", "checkServerTrusted" -> {
+                    ctx.mayThrow = false
+                    SymVal.UNKNOWN
+                }
+                else -> null
+            }
+            "Landroid/net/http/X509TrustManagerExtensions;" -> when (mn) {
+                "<init>" -> {
+                    ctx.mayThrow = false
+                    SymVal.UNKNOWN
+                }
+                "checkServerTrusted" -> {
+                    ctx.mayThrow = false
+                    val id = allocSiteId()
+                    val certArr = args.getOrNull(1)
+                    val certArrObj = certArr?.objId?.takeIf { it >= 0 }?.let { ctx.heap[it] }
+                    val entries = ArrayList<SymVal>()
+                    if (certArrObj != null && certArrObj.arrayLength != null) {
+                        for (k in 0 until minOf(certArrObj.arrayLength, 16)) {
+                            certArrObj.arrayElems[k]?.let { entries.add(it) }
+                        }
+                    }
+                    ctx.heap = ctx.heap.put(id, HeapObj(source.classIdOf("Ljava/util/List;"), listEntries = entries))
+                    SymVal.obj(id)
+                }
+                else -> null
+            }
+            "Landroid/net/ssl/SSLSockets;" -> when (mn) {
+                "isSupportedSocket" -> {
+                    ctx.mayThrow = false
+                    val sock = args.getOrNull(0)
+                    val sockCid = sock?.objId?.takeIf { it >= 0 }?.let { ctx.heap[it]?.concreteClassId } ?: -1
+                    val isSsl = sockCid >= 0 && source.isSubclassOf(sockCid, "Ljavax/net/ssl/SSLSocket;")
+                    SymVal.intConst(if (isSsl) 1L else 0L)
+                }
+                "setUseSessionTickets" -> {
+                    ctx.mayThrow = false
+                    SymVal.UNKNOWN
+                }
+                else -> null
+            }
             "Ljavax/net/ssl/SSLContext;" -> when (mn) {
                 "getInstance" -> {
                     val proto = DomainOps.stringOf(args.getOrNull(0), ctx.heap)
+                    if (proto != null) ctx.mayThrow = false
                     val id = allocSiteId()
                     ctx.heap = ctx.heap.put(id, HeapObj(source.classIdOf(dc), cryptoAlgo = proto))
                     SymVal.obj(id)
                 }
                 "getProtocol" -> {
+                    ctx.mayThrow = false
                     val proto = args.firstOrNull()?.objId?.takeIf { it >= 0 }?.let { ctx.heap[it]?.cryptoAlgo }
                     if (proto != null) SymVal.strConst(proto) else SymVal.UNKNOWN
                 }
-                "init" -> SymVal.UNKNOWN
+                "init" -> {
+                    ctx.mayThrow = false
+                    SymVal.UNKNOWN
+                }
                 "getSocketFactory" -> {
+                    ctx.mayThrow = false
                     val id = allocSiteId()
                     ctx.heap = ctx.heap.put(
                         id,
@@ -5946,14 +9499,19 @@ class RuntimeModels(
                 else -> null
             }
             "Ljavax/net/ssl/SSLSocketFactory;", "Ljavax/net/SocketFactory;" -> when (mn) {
-                "getDefault" -> if (dc == "Ljavax/net/ssl/SSLSocketFactory;") {
+                "getDefault" -> {
+                    ctx.mayThrow = false
                     val id = allocSiteId()
-                    ctx.heap = ctx.heap.put(
-                        id,
-                        HeapObj(source.classIdOf("Ljavax/net/ssl/SSLSocketFactory;"), flags = ObjFlags.SSL_SOCKET_FACTORY)
-                    )
+                    if (dc == "Ljavax/net/ssl/SSLSocketFactory;") {
+                        ctx.heap = ctx.heap.put(
+                            id,
+                            HeapObj(source.classIdOf("Ljavax/net/ssl/SSLSocketFactory;"), flags = ObjFlags.SSL_SOCKET_FACTORY)
+                        )
+                    } else {
+                        ctx.heap = ctx.heap.put(id, HeapObj(source.classIdOf("Ljavax/net/SocketFactory;")))
+                    }
                     SymVal.obj(id)
-                } else null
+                }
                 "createSocket" -> {
                     val recv = args.firstOrNull()
                     val recvObj = if (recv != null && recv.objId >= 0) ctx.heap[recv.objId] else null
@@ -5962,41 +9520,231 @@ class RuntimeModels(
                     val isAndroidCertFactory = recvObj != null && recvObj.concreteClassId >= 0 &&
                         source.classDescriptor(recvObj.concreteClassId) == "Landroid/net/SSLCertificateSocketFactory;"
                     if (isSslFactory && !isAndroidCertFactory) {
+                        if (recv?.isDefNonNull == true) ctx.mayThrow = false
                         val id = allocSiteId()
-                        ctx.heap = ctx.heap.put(id, HeapObj(source.classIdOf("Ljavax/net/ssl/SSLSocket;")))
+                        val sockFields = HashMap<String, SymVal>(3)
+                        sockFields["\$isTls"] = SymVal.intConst(1L)
+                        if (args.size >= 3) {
+                            val a1Str = DomainOps.stringOf(args.getOrNull(1), ctx.heap)
+                            val a1Host = a1Str ?: args.getOrNull(1)?.objId?.takeIf { it >= 0 }?.let { ctx.heap[it]?.fields?.get("\$host")?.strVal }
+                            val hostStr = a1Host ?: DomainOps.stringOf(args.getOrNull(2), ctx.heap)
+                            val portVal = if (a1Host != null && args.size == 3) args.getOrNull(2)?.intVal
+                                else if (a1Str != null) args.getOrNull(2)?.intVal
+                                else args.getOrNull(3)?.intVal
+                            if (hostStr != null) sockFields["\$host"] = SymVal.strConst(hostStr)
+                            if (portVal != null) sockFields["\$port"] = SymVal.intConst(portVal)
+                        }
+                        ctx.heap = ctx.heap.put(id, HeapObj(source.classIdOf("Ljavax/net/ssl/SSLSocket;"), fields = sockFields))
                         if (emitSinks && args.size >= 3) {
                             ctx.crypto = ctx.crypto.withSslSocket(id, PathSslSocketSite(callerClassId, mName))
                         }
+                        SymVal.obj(id)
+                    } else if (!isSslFactory) {
+                        if (recv?.isDefNonNull == true) ctx.mayThrow = false
+                        val id = allocSiteId()
+                        val sockFields = HashMap<String, SymVal>(2)
+                        if (args.size >= 3) {
+                            val hostStr = DomainOps.stringOf(args.getOrNull(1), ctx.heap)
+                                ?: args.getOrNull(1)?.objId?.takeIf { it >= 0 }?.let { ctx.heap[it]?.fields?.get("\$host")?.strVal }
+                            val portVal = args.getOrNull(2)?.intVal
+                            if (hostStr != null) sockFields["\$host"] = SymVal.strConst(hostStr)
+                            if (portVal != null) sockFields["\$port"] = SymVal.intConst(portVal)
+                        }
+                        ctx.heap = ctx.heap.put(id, HeapObj(source.classIdOf("Ljava/net/Socket;"), fields = sockFields))
                         SymVal.obj(id)
                     } else null
                 }
                 else -> null
             }
-            "Ljavax/net/ssl/SSLSocket;" -> when (mn) {
-                "getSession" -> {
+            "Ljavax/net/ssl/SSLSocket;", "Ljava/net/Socket;" -> when (mn) {
+                "getSession" -> if (dc == "Ljavax/net/ssl/SSLSocket;") {
+                    ctx.mayThrow = false
                     val recvId = args.firstOrNull()?.objId ?: -1
                     val id = allocSiteId()
                     val fields = if (recvId >= 0) mapOf("\$sslSocketId" to SymVal.intConst(recvId.toLong())) else emptyMap()
                     ctx.heap = ctx.heap.put(id, HeapObj(source.classIdOf("Ljavax/net/ssl/SSLSession;"), fields = fields))
                     SymVal.obj(id)
+                } else null
+                "startHandshake", "setEnabledProtocols", "setEnabledCipherSuites",
+                "setUseClientMode", "setNeedClientAuth", "setWantClientAuth" -> if (dc == "Ljavax/net/ssl/SSLSocket;") {
+                    if (args.firstOrNull()?.isDefNonNull == true) ctx.mayThrow = false
+                    SymVal.UNKNOWN
+                } else null
+                "getApplicationProtocol" -> if (dc == "Ljavax/net/ssl/SSLSocket;") {
+                    if (args.firstOrNull()?.isDefNonNull == true) ctx.mayThrow = false
+                    SymVal.strConst("http/1.1")
+                } else null
+                "getSupportedProtocols", "getEnabledProtocols" -> if (dc == "Ljavax/net/ssl/SSLSocket;") {
+                    if (args.firstOrNull()?.isDefNonNull == true) ctx.mayThrow = false
+                    val id = allocSiteId()
+                    val elems = PersistentIntMap.empty<SymVal>()
+                        .put(0, SymVal.strConst("TLSv1.3"))
+                        .put(1, SymVal.strConst("TLSv1.2"))
+                    ctx.heap = ctx.heap.put(
+                        id,
+                        HeapObj(
+                            concreteClassId = source.classIdOf("[Ljava/lang/String;"),
+                            arrayElems = elems,
+                            arrayLength = 2,
+                            flags = ObjFlags.FRESH_LOCAL_NEW
+                        )
+                    )
+                    SymVal.obj(id)
+                } else null
+                "getSupportedCipherSuites", "getEnabledCipherSuites" -> if (dc == "Ljavax/net/ssl/SSLSocket;") {
+                    if (args.firstOrNull()?.isDefNonNull == true) ctx.mayThrow = false
+                    val id = allocSiteId()
+                    val elems = PersistentIntMap.empty<SymVal>()
+                        .put(0, SymVal.strConst("TLS_AES_128_GCM_SHA256"))
+                        .put(1, SymVal.strConst("TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"))
+                    ctx.heap = ctx.heap.put(
+                        id,
+                        HeapObj(
+                            concreteClassId = source.classIdOf("[Ljava/lang/String;"),
+                            arrayElems = elems,
+                            arrayLength = 2,
+                            flags = ObjFlags.FRESH_LOCAL_NEW
+                        )
+                    )
+                    SymVal.obj(id)
+                } else null
+                "setSoTimeout", "setTcpNoDelay", "setKeepAlive", "close", "shutdownInput", "shutdownOutput" -> {
+                    if (args.firstOrNull()?.isDefNonNull == true) ctx.mayThrow = false
+                    SymVal.UNKNOWN
                 }
-                "getSSLParameters" -> {
+                "isClosed", "isInputShutdown", "isOutputShutdown" -> {
+                    if (args.firstOrNull()?.isDefNonNull == true) ctx.mayThrow = false
+                    SymVal.intConst(0L)
+                }
+                "isConnected" -> {
+                    if (args.firstOrNull()?.isDefNonNull == true) ctx.mayThrow = false
+                    SymVal.intConst(1L)
+                }
+                "getInputStream" -> {
+                    val recvId = args.firstOrNull()?.objId ?: -1
+                    if (recvId >= 0 && recvId in ctx.crypto.sslSockets) {
+                        ctx.crypto = ctx.crypto.markSslSocketIoUsed(recvId)
+                        val id = allocSiteId()
+                        ctx.heap = ctx.heap.put(id, HeapObj(source.classIdOf("Ljava/io/InputStream;"), taint = TaintBits.NETWORK_INPUT))
+                        SymVal.obj(id, TaintBits.NETWORK_INPUT)
+                    } else null
+                }
+                "getOutputStream" -> {
+                    val recvId = args.firstOrNull()?.objId ?: -1
+                    if (recvId >= 0 && recvId in ctx.crypto.sslSockets) {
+                        ctx.crypto = ctx.crypto.markSslSocketIoUsed(recvId)
+                    }
+                    null
+                }
+                "getSSLParameters" -> if (dc == "Ljavax/net/ssl/SSLSocket;") {
+                    if (args.firstOrNull()?.isDefNonNull == true) ctx.mayThrow = false
                     val id = allocSiteId()
                     ctx.heap = ctx.heap.put(id, HeapObj(source.classIdOf("Ljavax/net/ssl/SSLParameters;")))
                     SymVal.obj(id)
-                }
-                "setSSLParameters" -> {
+                } else null
+                "setSSLParameters" -> if (dc == "Ljavax/net/ssl/SSLSocket;") {
+                    if (args.firstOrNull()?.isDefNonNull == true) ctx.mayThrow = false
                     val recvId = args.firstOrNull()?.objId ?: -1
                     val paramObj = args.getOrNull(1)?.let { if (it.objId >= 0) ctx.heap[it.objId] else null }
                     if (recvId >= 0 && paramObj != null && (paramObj.flags and ObjFlags.SSL_ENDPOINT_ID_VERIFIED) != 0) {
                         ctx.crypto = ctx.crypto.markSslSocketVerified(recvId)
                     }
                     SymVal.UNKNOWN
+                } else null
+                else -> null
+            }
+            "Ljavax/net/ssl/SSLSession;" -> when (mn) {
+                "getCipherSuite" -> {
+                    ctx.mayThrow = false
+                    SymVal.strConst("TLS_AES_128_GCM_SHA256")
+                }
+                "getProtocol" -> {
+                    ctx.mayThrow = false
+                    SymVal.strConst("TLSv1.3")
+                }
+                "isValid" -> {
+                    ctx.mayThrow = false
+                    SymVal.intConst(1L)
+                }
+                "getPeerCertificates" -> {
+                    ctx.mayThrow = false
+                    val certId = allocSiteId()
+                    val arrId = allocSiteId()
+                    val recvObj = args.firstOrNull()?.objId?.takeIf { it >= 0 }?.let { ctx.heap[it] }
+                    val sockId = recvObj?.fields?.get("\$sslSocketId")?.intVal?.toInt()
+                    val host = sockId?.takeIf { it >= 0 }?.let { ctx.heap[it]?.fields?.get("\$host") }
+                    val certFields = if (host != null) mapOf("\$host" to host) else emptyMap()
+                    ctx.heap = ctx.heap
+                        .put(certId, HeapObj(source.internClassId("Ljava/security/cert/X509Certificate;"), fields = certFields))
+                        .put(
+                            arrId,
+                            HeapObj(
+                                concreteClassId = source.internClassId("[Ljava/security/cert/Certificate;"),
+                                arrayElems = PersistentIntMap.empty<SymVal>().put(0, SymVal.obj(certId)),
+                                arrayLength = 1,
+                                flags = ObjFlags.FRESH_LOCAL_NEW
+                            )
+                        )
+                    SymVal.obj(arrId)
+                }
+                "getLocalCertificates" -> {
+                    ctx.mayThrow = false
+                    SymVal.NULL
+                }
+                else -> null
+            }
+            "Ljava/security/cert/X509Certificate;", "Ljava/security/cert/Certificate;" -> when (mn) {
+                "getSubjectAlternativeNames" -> {
+                    ctx.mayThrow = false
+                    val host = args.firstOrNull()?.objId?.takeIf { it >= 0 }?.let { ctx.heap[it]?.fields?.get("\$host") }
+                    val outerId = allocSiteId()
+                    if (host != null) {
+                        val intObjId = allocSiteId()
+                        val entryId = allocSiteId()
+                        ctx.heap = ctx.heap
+                            .put(
+                                intObjId,
+                                HeapObj(
+                                    concreteClassId = source.classIdOf("Ljava/lang/Integer;"),
+                                    fields = mapOf("\$val" to SymVal.intConst(2L))
+                                )
+                            )
+                            .put(
+                                entryId,
+                                HeapObj(
+                                    concreteClassId = source.classIdOf("Ljava/util/List;"),
+                                    listEntries = listOf(SymVal.obj(intObjId), host)
+                                )
+                            )
+                            .put(
+                                outerId,
+                                HeapObj(
+                                    concreteClassId = source.classIdOf("Ljava/util/List;"),
+                                    listEntries = listOf(SymVal.obj(entryId))
+                                )
+                            )
+                    } else {
+                        ctx.heap = ctx.heap.put(outerId, HeapObj(source.classIdOf("Ljava/util/List;")))
+                    }
+                    SymVal.obj(outerId)
+                }
+                "getPublicKey" -> {
+                    ctx.mayThrow = false
+                    val id = allocSiteId()
+                    ctx.heap = ctx.heap.put(id, HeapObj(source.internClassId("Ljava/security/PublicKey;")))
+                    SymVal.obj(id)
+                }
+                "getEncoded" -> {
+                    ctx.mayThrow = false
+                    val id = allocSiteId()
+                    ctx.heap = ctx.heap.put(id, HeapObj(source.classIdOf("[B"), arrayLength = 0, flags = ObjFlags.FRESH_LOCAL_NEW))
+                    SymVal.obj(id)
                 }
                 else -> null
             }
             "Ljavax/net/ssl/SSLParameters;" -> when (mn) {
                 "setEndpointIdentificationAlgorithm" -> {
+                    if (args.firstOrNull()?.isDefNonNull == true) ctx.mayThrow = false
                     val recvId = args.firstOrNull()?.objId ?: -1
                     val algoArg = args.getOrNull(1)
                     val algoStr = DomainOps.stringOf(algoArg, ctx.heap)
@@ -6011,6 +9759,10 @@ class RuntimeModels(
                             it.copy(flags = nextFlags)
                         }
                     }
+                    SymVal.UNKNOWN
+                }
+                "setApplicationProtocols" -> {
+                    if (args.firstOrNull()?.isDefNonNull == true) ctx.mayThrow = false
                     SymVal.UNKNOWN
                 }
                 else -> null
@@ -6040,7 +9792,7 @@ class RuntimeModels(
                 "<init>" -> {
                     val seedArg = args.getOrNull(1)
                     val seedOrigin = if (seedArg != null) TaintBits.byteOriginOf(DomainOps.combinedTaint(seedArg, ctx.heap)) else 0L
-                    val isPredictable = (seedOrigin and (TaintBits.BYTE_CONSTANT or TaintBits.BYTE_PREDICTABLE_SEED)) != 0L
+                    val isPredictable = (seedOrigin and (TaintBits.BYTE_CONSTANT or TaintBits.BYTE_PREDICTABLE_SEED or TaintBits.BYTE_INSECURE_RANDOM)) != 0L
                     val flag = if (isPredictable) ObjFlags.PRNG_PREDICTABLE else ObjFlags.PRNG_SECURE
                     ctx.updateOrCreateObj(args.getOrNull(0)?.objId ?: -1, source.classIdOf(dc)) {
                         it.copy(flags = (it.flags and (ObjFlags.PRNG_INSECURE or ObjFlags.PRNG_SECURE or ObjFlags.PRNG_PREDICTABLE).inv()) or flag)
@@ -6055,7 +9807,7 @@ class RuntimeModels(
                 "setSeed" -> {
                     val seedArg = args.getOrNull(1)
                     val seedOrigin = if (seedArg != null) TaintBits.byteOriginOf(DomainOps.combinedTaint(seedArg, ctx.heap)) else 0L
-                    val isPredictable = seedArg != null && (seedArg.intVal != null || (seedOrigin and (TaintBits.BYTE_CONSTANT or TaintBits.BYTE_PREDICTABLE_SEED)) != 0L)
+                    val isPredictable = seedArg != null && (seedArg.intVal != null || (seedOrigin and (TaintBits.BYTE_CONSTANT or TaintBits.BYTE_PREDICTABLE_SEED or TaintBits.BYTE_INSECURE_RANDOM)) != 0L)
                     if (isPredictable) {
                         ctx.updateObj(args.getOrNull(0)?.objId ?: -1) {
                             it.copy(flags = (it.flags and ObjFlags.PRNG_SECURE.inv()) or ObjFlags.PRNG_PREDICTABLE)
@@ -6071,7 +9823,10 @@ class RuntimeModels(
                         else -> TaintBits.BYTE_SECURE_RANDOM
                     }
                     ctx.updateObj(args.getOrNull(1)?.objId ?: -1) {
-                        it.copy(taint = (it.taint and TaintBits.BYTE_ORIGIN_MASK.inv()) or byteBit)
+                        it.copy(
+                            taint = (it.taint and TaintBits.BYTE_ORIGIN_MASK.inv()) or byteBit,
+                            flags = it.flags and ObjFlags.STREAM_IV_USED.inv()
+                        )
                     }
                     SymVal.UNKNOWN
                 }
@@ -6225,11 +9980,13 @@ class RuntimeModels(
         "Landroid/database/sqlite/SQLiteDatabase;", "Landroid/database/sqlite/SQLiteQueryBuilder;",
         "Ljava/io/FileOutputStream;", "Ljava/io/FileWriter;", "Ljava/io/OutputStreamWriter;",
         "Ljava/io/BufferedWriter;", "Ljava/io/Writer;", "Ljava/io/OutputStream;", "Ljava/io/PrintWriter;", "Ljava/io/PrintStream;",
-        "Ljava/io/DataOutputStream;", "Ljava/io/BufferedOutputStream;",
+        "Ljava/io/DataOutputStream;", "Ljava/io/BufferedOutputStream;", "Ljava/io/ObjectOutputStream;",
+        "Ljava/io/ObjectOutput;", "Ljava/io/DataOutput;",
         "Ljava/io/FileInputStream;", "Ljava/io/InputStream;", "Ljava/io/BufferedInputStream;",
         "Ljava/io/ByteArrayInputStream;", "Ljava/io/DataInputStream;", "Ljava/io/FilterInputStream;",
         "Ljava/io/PushbackInputStream;", "Ljava/io/InputStreamReader;", "Ljava/io/BufferedReader;",
         "Ljava/io/LineNumberReader;", "Ljava/io/StringReader;", "Ljava/io/CharArrayReader;", "Ljava/io/ObjectInputStream;",
+        "Ljava/io/ObjectInput;", "Ljava/io/DataInput;",
         "Landroid/os/ParcelFileDescriptor;",
         "Ljava/lang/Runtime;", "Ljava/lang/ProcessBuilder;" -> true
         "Ljava/net/Socket;", "Ljavax/net/ssl/SSLSocket;" -> mn == "getOutputStream"
@@ -6285,6 +10042,8 @@ class RuntimeModels(
         private const val SYNTH_MAIN_LOOPER_FID = -1001
         private const val SYNTH_MAIN_THREAD_FID = -1002
         private const val SYNTH_APPLICATION_FID = -1003
+        internal const val SYNTH_PROXY_TYPE_DIRECT_FID = -1004
+        internal const val SYNTH_PROXY_NO_PROXY_FID = -1005
         private val BACKGROUND_ROOT_METHODS = setOf("run", "call", "doInBackground", "onHandleIntent", "onHandleWork")
         private val EMPTY_INTS = IntArray(0)
         private val BOXED_CLASSES = setOf(
@@ -6313,7 +10072,7 @@ class RuntimeModels(
             "Ljava/util/Map;", "Ljava/util/AbstractMap;", "Ljava/util/HashMap;",
             "Ljava/util/LinkedHashMap;", "Ljava/util/WeakHashMap;", "Ljava/util/IdentityHashMap;",
             "Ljava/util/TreeMap;", "Ljava/util/SortedMap;", "Ljava/util/NavigableMap;",
-            "Ljava/util/Hashtable;", "Ljava/util/concurrent/ConcurrentMap;",
+            "Ljava/util/Hashtable;", "Ljava/util/Properties;", "Ljava/util/concurrent/ConcurrentMap;",
             "Ljava/util/concurrent/ConcurrentHashMap;", "Landroid/util/ArrayMap;"
         )
         private val CONTEXT_OR_ACTIVITY_CLASSES = setOf(
@@ -6337,6 +10096,16 @@ class RuntimeModels(
         )
         private val PRNG_NUMERIC_METHODS = setOf(
             "nextInt", "nextLong", "nextDouble", "nextFloat", "nextBoolean", "nextGaussian", "nextBits"
+        )
+        private val EXECUTOR_CLASSES = setOf(
+            "Ljava/util/concurrent/Executor;",
+            "Ljava/util/concurrent/ExecutorService;",
+            "Ljava/util/concurrent/ScheduledExecutorService;",
+            "Ljava/util/concurrent/AbstractExecutorService;",
+            "Ljava/util/concurrent/ThreadPoolExecutor;",
+            "Ljava/util/concurrent/ScheduledThreadPoolExecutor;",
+            "Ljava/util/concurrent/ForkJoinPool;",
+            "Ljava/util/concurrent/ExecutorCompletionService;"
         )
     }
 }
