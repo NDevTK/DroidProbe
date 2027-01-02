@@ -459,8 +459,8 @@ class UnifiedEngineUnitTest {
         assertNull(fact.fields["nested"])
         assertTrue(fact.hasExactList)
         assertEquals(1, fact.listEntries.size)
-        assertEquals("item", fact.listEntries[0].first.strVal)
-        assertEquals(77, fact.listEntries[0].second)
+        assertEquals("item", fact.listEntries[0].value.strVal)
+        assertEquals(77, fact.listEntries[0].concreteClassId)
         assertTrue(channels.readFacts(keyCompB).isEmpty())
 
         // Reactive activity-result bounce tracking
@@ -1736,9 +1736,10 @@ class UnifiedEngineUnitTest {
         assertEquals(1L, call("Ljava/lang/String;", "startsWith", arrayOf("Ljava/lang/String;"), "Z", listOf(tmplVal, SymVal.strConst("https://"))).intVal)
         assertEquals(1L, call("Ljava/lang/String;", "endsWith", arrayOf("Ljava/lang/String;"), "Z", listOf(tmplVal, SymVal.strConst("/api/v1"))).intVal)
         assertEquals(0L, call("Ljava/lang/String;", "isEmpty", emptyArray(), "Z", listOf(tmplVal)).intVal)
-        assertEquals(15L, call("Ljava/lang/String;", "length", emptyArray(), "I", listOf(tmplVal)).intMin)
+        assertEquals(18L, call("Ljava/lang/String;", "length", emptyArray(), "I", listOf(tmplVal)).intVal)
         assertEquals('/'.code.toLong(), call("Ljava/lang/String;", "charAt", arrayOf("I"), "C", listOf(tmplVal, SymVal.intConst(6L))).intVal)
         assertEquals("https", call("Ljava/lang/String;", "substring", arrayOf("I", "I"), "Ljava/lang/String;", listOf(tmplVal, SymVal.intConst(0L), SymVal.intConst(5L))).strVal)
+        assertEquals("/api/v1", call("Ljava/lang/String;", "substring", arrayOf("I"), "Ljava/lang/String;", listOf(tmplVal, SymVal.intConst(11L))).strVal)
         assertEquals(5L, call("Ljava/lang/String;", "indexOf", arrayOf("I"), "I", listOf(tmplVal, SymVal.intConst(':'.code.toLong()))).intVal)
 
         // 4. ClassLoader.getResources + Collections.list(Enumeration)
@@ -2116,6 +2117,214 @@ class UnifiedEngineUnitTest {
             "https://api.example.com/v1/items/{*}?limit=20&q={*}",
             DomainOps.stringOrTemplateOf(asStr.returnVals.first(), asStr.heap)
         )
+    }
+
+    @Test
+    fun `TaintBits hasSecurityTaint excludes crypto byte-origin flags and ChannelStore preserves arrayElems and ownerTag`() {
+        assertFalse(TaintBits.hasSecurityTaint(TaintBits.NONE))
+        assertFalse(TaintBits.hasSecurityTaint(TaintBits.BYTE_CONSTANT))
+        assertFalse(TaintBits.hasSecurityTaint(TaintBits.BYTE_ZERO_INIT))
+        assertFalse(TaintBits.hasSecurityTaint(TaintBits.BYTE_PREDICTABLE_SEED))
+        assertFalse(TaintBits.hasSecurityTaint(TaintBits.CANONICAL_PATH_CHECKED))
+        assertTrue(TaintBits.hasSecurityTaint(TaintBits.INTENT_EXTRA))
+        assertTrue(TaintBits.hasSecurityTaint(TaintBits.NETWORK_INPUT))
+        assertTrue(TaintBits.hasSecurityTaint(TaintBits.EXTERNAL_STORAGE_DATA))
+        assertTrue(TaintBits.hasSecurityTaint(TaintBits.EXTERNAL_STORAGE_PATH))
+        assertTrue(TaintBits.hasSecurityTaint(TaintBits.SENSITIVE_CREDENTIAL))
+
+        // Definite inequality between Class literal and non-Class HeapObj or String
+        val clsVal = SymVal.classConst(7)
+        val objVal = SymVal.obj(42)
+        val strVal = SymVal.strConst("java.lang.String")
+        assertEquals(false, DomainOps.evalIfCmp(CmpCond.EQ, 0, 1, clsVal, objVal))
+        assertEquals(true, DomainOps.evalIfCmp(CmpCond.NE, 0, 1, clsVal, objVal))
+        assertEquals(false, DomainOps.evalIfCmp(CmpCond.EQ, 0, 1, clsVal, strVal))
+        assertEquals(true, DomainOps.evalIfCmp(CmpCond.NE, 0, 1, clsVal, strVal))
+
+        // ChannelStore preserves concrete arrayElems, listEntry scalar fields, and final-int ownerTag
+        val store = ChannelStore()
+        var heap = PersistentIntMap.empty<HeapObj>()
+        val arrElems = PersistentIntMap.empty<SymVal>()
+            .put(0, SymVal.strConst("TLSv1.3"))
+            .put(1, SymVal.strConst("TLSv1.2"))
+        heap = heap.put(10, HeapObj(concreteClassId = 100, arrayElems = arrElems, arrayLength = 2, flags = ObjFlags.FRESH_LOCAL_NEW))
+        val key = ChannelStore.fieldKey(55, -1)
+        store.publish(
+            key,
+            SymVal.obj(10),
+            heap,
+            ownerTagField = "S",
+            ownerTagValue = 3L
+        )
+        val readBack = store.readFacts(key).single()
+        assertEquals("S", readBack.ownerTagField)
+        assertEquals(3L, readBack.ownerTagValue)
+        assertEquals(2, readBack.arrayLength)
+        assertEquals("TLSv1.3", readBack.arrayElems[0]?.value?.strVal)
+        assertEquals("TLSv1.2", readBack.arrayElems[1]?.value?.strVal)
+
+        // List entry scalar fields survive ChannelStore round-trip
+        heap = heap.put(20, HeapObj(concreteClassId = 200, fields = mapOf("tag" to SymVal.intConst(7L), "name" to SymVal.strConst("alpha"))))
+        heap = heap.put(21, HeapObj(concreteClassId = 201, listEntries = listOf(SymVal.obj(20))))
+        val listFact = store.flatten(SymVal.obj(21), heap)
+        assertEquals(1, listFact.listEntries.size)
+        assertEquals(200, listFact.listEntries[0].concreteClassId)
+        assertEquals(7L, listFact.listEntries[0].fields["tag"]?.intVal)
+        assertEquals("alpha", listFact.listEntries[0].fields["name"]?.strVal)
+    }
+
+    @Test
+    fun `RuntimeModels computes concrete MessageDigest, ByteArrayInputStream, File, hashCode, Socket timeout, and System clocks`() {
+        val apk = File("src/test/resources/testapp.apk")
+        assertTrue(apk.exists())
+        val manifest = ManifestAnalysis("com.droidprobe.testapp", emptyList(), emptyList(), emptyList(), emptyList(), emptyList())
+        val source = DexBytecodeSource.loadFromApks(listOf(apk.absolutePath))
+        val resources = ApkResourceContext.build(listOf(apk.absolutePath), manifest, source)
+        val channels = ChannelStore()
+        val models = RuntimeModels(source, resources, channels) {}
+
+        val callerCid = source.dexClassIds.first()
+        val callerMid = source.classMeta(callerCid).methodIds.first()
+        var nextId = 2000
+        val alloc = { nextId++ }
+        fun call(
+            dc: String,
+            mn: String,
+            params: Array<String>,
+            retDesc: String,
+            isStatic: Boolean,
+            args: List<SymVal>,
+            heap: PersistentIntMap<HeapObj> = PersistentIntMap.empty(),
+            crypto: PathCryptoState = PathCryptoState.EMPTY
+        ): ModelOutcome? = models.modelBootclasspathSpecific(
+            callerMid, callerCid, callerMid, callerCid, 0,
+            dc, mn, params, retDesc, isStatic, args, heap, PersistentIntMap.empty(), crypto, false, alloc
+        )
+
+        // 1. Concrete MessageDigest MD5
+        val mdInst = call(
+            "Ljava/security/MessageDigest;", "getInstance", arrayOf("Ljava/lang/String;"),
+            "Ljava/security/MessageDigest;", true, listOf(SymVal.strConst("MD5"))
+        ) as ModelOutcome.Handled
+        val mdVal = mdInst.returnVals.single()
+        val inBytes = "https://dummy.placeholder/api/v1/notifications/clear".toByteArray(Charsets.UTF_8)
+        var byteElems = PersistentIntMap.empty<SymVal>()
+        for (i in inBytes.indices) byteElems = byteElems.put(i, SymVal.intConst(inBytes[i].toLong()))
+        val inArrId = alloc()
+        val heapWithBytes = mdInst.heap.put(
+            inArrId,
+            HeapObj(source.internClassId("[B"), arrayElems = byteElems, arrayLength = inBytes.size, flags = ObjFlags.FRESH_LOCAL_NEW)
+        )
+        val mdDigest = call(
+            "Ljava/security/MessageDigest;", "digest", arrayOf("[B"),
+            "[B", false, listOf(mdVal, SymVal.obj(inArrId)), heapWithBytes, mdInst.cryptoState
+        ) as ModelOutcome.Handled
+        val outArr = mdDigest.heap[mdDigest.returnVals.single().objId]!!
+        assertEquals(16, outArr.arrayLength)
+        val hex = (0 until 16).joinToString("") { k -> "%02x".format(outArr.arrayElems[k]!!.intVal!!.toInt() and 0xFF) }
+        assertEquals("f4eff1f2c1446200fcea832bfd0b7f06", hex)
+
+        // 2. Concrete ByteArrayInputStream + untainted BYTE_CONSTANT InputStream.read EOF-first ordering
+        val baisId = alloc()
+        val srcArrId = alloc()
+        val baisHeap = PersistentIntMap.empty<HeapObj>()
+            .put(baisId, HeapObj(source.internClassId("Ljava/io/ByteArrayInputStream;")))
+            .put(
+                srcArrId,
+                HeapObj(
+                    source.internClassId("[B"),
+                    arrayElems = PersistentIntMap.empty<SymVal>().put(0, SymVal.intConst(65L)).put(1, SymVal.intConst(66L)),
+                    arrayLength = 2,
+                    flags = ObjFlags.FRESH_LOCAL_NEW
+                )
+            )
+        val baisInit = call(
+            "Ljava/io/ByteArrayInputStream;", "<init>", arrayOf("[B"), "V",
+            false, listOf(SymVal.obj(baisId), SymVal.obj(srcArrId)), baisHeap
+        ) as ModelOutcome.Handled
+        val r1 = call(
+            "Ljava/io/ByteArrayInputStream;", "read", emptyArray(), "I",
+            false, listOf(SymVal.obj(baisId)), baisInit.heap
+        ) as ModelOutcome.Handled
+        assertEquals(65L, r1.returnVals.single().intVal)
+        val r2 = call(
+            "Ljava/io/ByteArrayInputStream;", "read", emptyArray(), "I",
+            false, listOf(SymVal.obj(baisId)), r1.heap
+        ) as ModelOutcome.Handled
+        assertEquals(66L, r2.returnVals.single().intVal)
+        val r3 = call(
+            "Ljava/io/ByteArrayInputStream;", "read", emptyArray(), "I",
+            false, listOf(SymVal.obj(baisId)), r2.heap
+        ) as ModelOutcome.Handled
+        assertEquals(-1L, r3.returnVals.single().intVal)
+
+        val fisId = alloc()
+        val fisHeap = PersistentIntMap.empty<HeapObj>()
+            .put(fisId, HeapObj(source.internClassId("Ljava/io/FileInputStream;"), taint = TaintBits.BYTE_CONSTANT))
+        val fisRead = call(
+            "Ljava/io/InputStream;", "read", emptyArray(), "I",
+            false, listOf(SymVal.obj(fisId, TaintBits.BYTE_CONSTANT)), fisHeap
+        ) as ModelOutcome.Handled
+        assertEquals(-1L, fisRead.returnVals.first().intVal)
+
+        // 3. java.io.File exists/delete/renameTo/listFiles path-sensitive & security-taint ordering
+        val f1Id = alloc()
+        val f2Id = alloc()
+        val fHeap = PersistentIntMap.empty<HeapObj>()
+            .put(f1Id, HeapObj(source.internClassId("Ljava/io/File;"), taint = TaintBits.BYTE_CONSTANT))
+            .put(f2Id, HeapObj(source.internClassId("Ljava/io/File;")))
+        val exInit = call("Ljava/io/File;", "exists", emptyArray(), "Z", false, listOf(SymVal.obj(f1Id, TaintBits.BYTE_CONSTANT)), fHeap) as ModelOutcome.Handled
+        assertEquals(listOf(0L, 1L), exInit.returnVals.map { it.intVal })
+        val ren = call("Ljava/io/File;", "renameTo", arrayOf("Ljava/io/File;"), "Z", false, listOf(SymVal.obj(f1Id), SymVal.obj(f2Id)), fHeap) as ModelOutcome.Handled
+        val exAfterRen = call("Ljava/io/File;", "exists", emptyArray(), "Z", false, listOf(SymVal.obj(f2Id)), ren.heap) as ModelOutcome.Handled
+        assertEquals(listOf(1L), exAfterRen.returnVals.map { it.intVal })
+        val listUntainted = call("Ljava/io/File;", "listFiles", emptyArray(), "[Ljava/io/File;", false, listOf(SymVal.obj(f1Id, TaintBits.BYTE_CONSTANT)), fHeap) as ModelOutcome.Handled
+        assertEquals(0, listUntainted.heap[listUntainted.returnVals.first().objId]?.arrayLength)
+
+        // 4. String.hashCode(), boxed primitive hashCode(), Socket timeout, System clocks
+        val sh = call("Ljava/lang/String;", "hashCode", emptyArray(), "I", false, listOf(SymVal.strConst("TLSv1.3"))) as ModelOutcome.Handled
+        assertEquals("TLSv1.3".hashCode().toLong(), sh.returnVals.single().intVal)
+        val ih = call("Ljava/lang/Integer;", "hashCode", arrayOf("I"), "I", true, listOf(SymVal.intConst(42L))) as ModelOutcome.Handled
+        assertEquals(42L, ih.returnVals.single().intVal)
+        val bh = call("Ljava/lang/Boolean;", "hashCode", arrayOf("Z"), "I", true, listOf(SymVal.intConst(1L))) as ModelOutcome.Handled
+        assertEquals(1231L, bh.returnVals.single().intVal)
+
+        val sockId = alloc()
+        val sHeap = PersistentIntMap.empty<HeapObj>().put(sockId, HeapObj(source.internClassId("Ljava/net/Socket;")))
+        val setTo = call("Ljava/net/Socket;", "setSoTimeout", arrayOf("I"), "V", false, listOf(SymVal.obj(sockId), SymVal.intConst(30000L)), sHeap) as ModelOutcome.Handled
+        val getTo = call("Ljava/net/Socket;", "getSoTimeout", emptyArray(), "I", false, listOf(SymVal.obj(sockId)), setTo.heap) as ModelOutcome.Handled
+        assertEquals(30000L, getTo.returnVals.single().intVal)
+
+        val nano = call("Ljava/lang/System;", "nanoTime", emptyArray(), "J", true, emptyList()) as ModelOutcome.Handled
+        assertEquals(2, nano.returnVals.size)
+        assertEquals(1_000_000_000L, nano.returnVals[0].intVal)
+        assertTrue((nano.returnVals[0].taint and TaintBits.BYTE_PREDICTABLE_SEED) != 0L)
+        assertEquals(null, nano.returnVals[1].intVal)
+        assertTrue((nano.returnVals[1].taint and TaintBits.BYTE_PREDICTABLE_SEED) != 0L)
+
+        // 5. Map.of, List.of, Locale, Class.getPackageName
+        val listOf = call(
+            "Ljava/util/List;", "of", arrayOf("Ljava/lang/Object;", "Ljava/lang/Object;"),
+            "Ljava/util/List;", true, listOf(SymVal.strConst("a"), SymVal.strConst("b"))
+        ) as ModelOutcome.Handled
+        val idxOf = call(
+            "Ljava/util/List;", "indexOf", arrayOf("Ljava/lang/Object;"),
+            "I", false, listOf(listOf.returnVals.single(), SymVal.strConst("b")), listOf.heap
+        ) as ModelOutcome.Handled
+        assertEquals(1L, idxOf.returnVals.single().intVal)
+
+        val loc = call(
+            "Ljava/util/Locale;", "forLanguageTag", arrayOf("Ljava/lang/String;"),
+            "Ljava/util/Locale;", true, listOf(SymVal.strConst("en-US"))
+        ) as ModelOutcome.Handled
+        val locLang = call("Ljava/util/Locale;", "getLanguage", emptyArray(), "Ljava/lang/String;", false, listOf(loc.returnVals.single()), loc.heap) as ModelOutcome.Handled
+        assertEquals("en", locLang.returnVals.single().strVal)
+
+        val pkgName = call(
+            "Ljava/lang/Class;", "getPackageName", emptyArray(), "Ljava/lang/String;",
+            false, listOf(SymVal.classConst(source.internClassId("Ljava/util/ArrayList;")))
+        ) as ModelOutcome.Handled
+        assertEquals("java.util", pkgName.returnVals.single().strVal)
     }
 }
 

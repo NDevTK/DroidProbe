@@ -96,6 +96,9 @@ class UnifiedEngine(
     private val incompatibleClassChangeErrorClassId = source.internClassId("Ljava/lang/IncompatibleClassChangeError;")
     private val unsatisfiedLinkErrorClassId = source.internClassId("Ljava/lang/UnsatisfiedLinkError;")
     private val illegalMonitorStateExClassId = source.internClassId("Ljava/lang/IllegalMonitorStateException;")
+    private val stackOverflowErrorClassId = source.internClassId("Ljava/lang/StackOverflowError;")
+    private val stringBuilderClassId = source.internClassId("Ljava/lang/StringBuilder;")
+    private val stringBufferClassId = source.internClassId("Ljava/lang/StringBuffer;")
 
     private val clinitCache = HashMap<Int, SummaryMemoizer.ClinitSummary>(256)
     private val clinitInProgress = HashMap<Int, ClinitInProgress>(64)
@@ -106,6 +109,8 @@ class UnifiedEngine(
     private val methodAllowedFieldsCache = HashMap<Int, Set<String>>(512)
     private val activeEpById = HashMap<Long, EntrypointQueue>(256)
     private val bootClassAvailableCache = HashMap<String, Boolean>(128)
+    private val finalIntFieldNameByClass = HashMap<Int, String?>(256)
+    private val proxyClassId = source.internClassId("Ljava/lang/reflect/Proxy;")
 
     var exploredClassCount: Int = 0
         private set
@@ -475,9 +480,9 @@ class UnifiedEngine(
                         isClinitRoot = true
                     )
                 canHaveNetSignal && !mm.isConstructor && (hasPrimaryNetSig || classHasStaticUrl) -> {
-                    val hasDirectNetSig = (mFlags and (DexBytecodeSource.SIGNAL_HTTP_URL or
-                        DexBytecodeSource.SIGNAL_BOOT_NET or
-                        DexBytecodeSource.SIGNAL_URI_OR_JSON)) != 0
+                    val hasBootNetSig = (mFlags and DexBytecodeSource.SIGNAL_BOOT_NET) != 0
+                    val hasHttpUrlSig = (mFlags and DexBytecodeSource.SIGNAL_HTTP_URL) != 0
+                    val hasUriJsonSig = (mFlags and DexBytecodeSource.SIGNAL_URI_OR_JSON) != 0
                     val isPrivateHelper = !mm.isPublic
                     enqueueEntrypoint(
                         mid,
@@ -486,9 +491,11 @@ class UnifiedEngine(
                         receiverClassId = classId,
                         skipIfCalledAsCallee = isPrivateHelper,
                         vruntimeOffset = when {
-                            isPrivateHelper -> QUANTUM_STEPS * 4L
-                            !hasDirectNetSig -> QUANTUM_STEPS * 2L
-                            else -> 0L
+                            isPrivateHelper -> QUANTUM_STEPS * 8L
+                            hasBootNetSig -> 0L
+                            hasHttpUrlSig -> QUANTUM_STEPS * 2L
+                            hasUriJsonSig -> QUANTUM_STEPS * 4L
+                            else -> QUANTUM_STEPS * 6L
                         }
                     )
                 }
@@ -616,16 +623,8 @@ class UnifiedEngine(
      * without ever mutating a `PriorityQueue` key in-place or granting unbounded back-credit.
      */
     private fun wakeEntrypoint(ep: EntrypointQueue) {
-        if (ep === currentExecutingEp) return
+        if (ep === currentExecutingEp || ep.queuedInOuter) return
         val bucket = schedGroups[ep.group.ordinal]
-        if (ep.queuedInOuter) {
-            if (ep.vruntime > bucket.minEpVruntime) {
-                bucket.queue.remove(ep)
-                ep.vruntime = bucket.minEpVruntime
-                bucket.queue.add(ep)
-            }
-            return
-        }
         if (ep.paths?.isNotEmpty() == true) {
             if (bucket.queue.isEmpty() && currentExecutingEp?.group != bucket.group) {
                 bucket.groupVruntime = maxOf(bucket.groupVruntime, minActiveGroupVruntime)
@@ -1157,6 +1156,10 @@ class UnifiedEngine(
             h1 = Hash128.combineHi(h1, path.initClasses.fpHi)
             h2 = Hash128.combineLo(h2, path.initClasses.fpLo)
         }
+        if (path.failedInitClasses.isNotEmpty()) {
+            h1 = Hash128.combineHi(h1, path.failedInitClasses.fpHi xor -0x517cc1b727220a95L)
+            h2 = Hash128.combineLo(h2, path.failedInitClasses.fpLo xor 0x9e3779b97f4a7c15uL.toLong())
+        }
         if (path.heldMonitors.isNotEmpty()) {
             var monHi = 0L
             var monLo = 0L
@@ -1491,6 +1494,7 @@ class UnifiedEngine(
                             }
                         }
                     }
+                    IrOp.NEW_INSTANCE -> fastHandled = tryFastNewInstance(q, pc, ins)
                     IrOp.APUT -> fastHandled = tryFastAput(q, pc, ins)
                     IrOp.SGET -> fastHandled = tryFastSget(q, pc, ins)
                     IrOp.IGET -> fastHandled = tryFastIget(ep, q, pc, ins)
@@ -1534,13 +1538,14 @@ class UnifiedEngine(
                             q.dirty = true
                         }
                         val churn = when {
-                            q.revisitCount > 0 -> 4L
-                            q.cur.isSecondary -> 2L
+                            q.cur.isSecondary -> 16L
+                            q.revisitCount > PRIMARY_LOOP_BAND_THRESHOLD -> 4L
+                            q.revisitCount > 0 -> 2L
                             else -> 1L
                         }
                         if (churn > maxChurn) maxChurn = churn
-                        val curBand = if (!q.cur.isSecondary && q.revisitCount == 0) BAND_NOVEL else BAND_EXPLORED
-                        if (curBand > startBand) {
+                        val curBand = bandOf(q.cur.isSecondary, q.revisitCount)
+                        if (curBand >= BAND_EXPLORED && curBand > startBand) {
                             val top = ep.paths?.peek()
                             if (top != null && top.band < curBand) {
                                 ep.ensurePaths().add(q.flush())
@@ -1607,12 +1612,41 @@ class UnifiedEngine(
         return true
     }
 
+    private fun tryFastNewInstance(q: QuantumCursor, pc: Int, ins: IrInstr): Boolean {
+        val cid = ins.refId
+        val cur = q.cur
+        if (cur.failedInitClasses.isNotEmpty() && cid in cur.failedInitClasses) return false
+        val isDex = source.isDefinedInDex(cid)
+        if (isDex) {
+            if ((source.classMeta(cid).accessFlags and 0x0600) != 0) return false
+            val clinitReady = cid in cur.initClasses ||
+                source.getClinitMethodId(cid) < 0 ||
+                (source.methodMeta(cur.methodId).isClinit && source.methodMeta(cur.methodId).definingClassId == cid)
+            if (!clinitReady) return false
+            if (!isSingleExplicitEp) promoteClassScan(cid)
+            channels.recordInstantiated(cid)
+        } else {
+            if (!isKnownAvailableClass(cid)) return false
+            if (!isSingleExplicitEp) channels.recordInstantiated(cid)
+        }
+        val oid = q.nextAllocId++
+        q.heap = q.heap.put(oid, HeapObj(concreteClassId = cid, flags = ObjFlags.FRESH_LOCAL_NEW))
+        val slots = q.slots
+        if (ins.regA in slots.indices) {
+            slots[ins.regA] = SymVal.obj(oid)
+            q.regsDirty = true
+        }
+        q.clearBranchMeta(pc + 1)
+        return true
+    }
+
     private fun tryFastSget(q: QuantumCursor, pc: Int, ins: IrInstr): Boolean {
         val fid = source.resolveField(ins.refId)
         val fMeta = source.fieldMeta(fid)
         if (fMeta.isDeclared && !fMeta.isStatic) return false
         val defCid = fMeta.definingClassId
         val cur = q.cur
+        if (cur.failedInitClasses.isNotEmpty() && defCid in cur.failedInitClasses) return false
         val clinitReady = defCid in cur.initClasses ||
             !source.isDefinedInDex(defCid) ||
             source.getClinitMethodId(defCid) < 0 ||
@@ -1655,8 +1689,15 @@ class UnifiedEngine(
         val isFinalInitField = fMeta.isFinal && localVal != null &&
             (localVal.objId >= 0 || localVal.strVal != null || localVal.intVal != null ||
                 localVal.classId >= 0 || localVal.isDefNull)
-        val noChannelNeeded = isFreshLocal || isFinalInitField || isSingleExplicitEp ||
-            (localVal != null && (objVal.objId != cur.entryThisObjId || fid in cur.localWrittenThisFields))
+        val isSymbolicLocalVal = localVal != null &&
+            localVal.objId < 0 &&
+            localVal.strVal == null &&
+            localVal.intVal == null &&
+            localVal.classId < 0 &&
+            !localVal.isDefNull &&
+            localVal.taint == 0L
+        val noChannelNeeded = isFreshLocal || isFinalInitField ||
+            (localVal != null && !isSymbolicLocalVal && (objVal.objId != cur.entryThisObjId || fid in cur.localWrittenThisFields))
         if (!noChannelNeeded) return false
         if (!isSingleExplicitEp) {
             promoteClassScan(fMeta.definingClassId)
@@ -1698,6 +1739,8 @@ class UnifiedEngine(
             runtimeModels.isBootClassLoaderClass(defCid)
         ) return false
         val cur = q.cur
+        if (cur.callDepth >= JVM_STACK_FRAME_LIMIT) return false
+        if (isStatic && cur.failedInitClasses.isNotEmpty() && defCid in cur.failedInitClasses) return false
         val clinitReady = !isStatic ||
             defCid in cur.initClasses ||
             source.getClinitMethodId(defCid) < 0 ||
@@ -1864,6 +1907,98 @@ class UnifiedEngine(
         return true
     }
 
+    private fun tryFastStringBuilderInvoke(
+        q: QuantumCursor,
+        pc: Int,
+        mn: String,
+        params: Array<String>,
+        argRegs: IntArray,
+        a0: SymVal
+    ): Boolean {
+        if (a0.objId < 0) return false
+        val o0 = q.heap[a0.objId] ?: return false
+        if (o0.taint != 0L || o0.sourceTags.isNotEmpty() || "\$template" in o0.fields) return false
+        val slots = q.slots
+        when (mn) {
+            "<init>" -> {
+                val initStr: String? = when {
+                    params.isEmpty() -> ""
+                    params.size == 1 && params[0] == "I" -> {
+                        val r1 = if (argRegs.size >= 2) argRegs[1] else -1
+                        val a1 = if (r1 in slots.indices) (slots[r1] ?: SymVal.UNKNOWN) else SymVal.UNKNOWN
+                        if (a1.intVal != null && a1.intVal >= 0L && a1.taint == 0L && a1.sourceTags.isEmpty()) "" else null
+                    }
+                    params.size == 1 && params[0] == "Ljava/lang/String;" && argRegs.size >= 2 -> {
+                        val r1 = argRegs[1]
+                        val a1 = if (r1 in slots.indices) (slots[r1] ?: SymVal.UNKNOWN) else SymVal.UNKNOWN
+                        if (a1.isDefNonNull && a1.taint == 0L && a1.sourceTags.isEmpty() && a1.extraKeyTag == null) {
+                            val s1 = DomainOps.exactStringOf(a1, q.heap)
+                            if (s1 != null && (s1.isEmpty() || s1[0] != '/')) s1 else null
+                        } else null
+                    }
+                    else -> null
+                }
+                if (initStr != null) {
+                    q.heap = q.heap.put(a0.objId, o0.copy(stringContent = initStr))
+                    slots[slots.size - 2] = null
+                    q.regsDirty = true
+                    q.clearBranchMeta(pc + 1)
+                    return true
+                }
+                return false
+            }
+            "append" -> {
+                val base = o0.stringContent ?: return false
+                if (base.isNotEmpty() && base[0] == '/') return false
+                if (params.size != 1 || argRegs.size < 2) return false
+                val r1 = argRegs[1]
+                val a1 = if (r1 in slots.indices) (slots[r1] ?: SymVal.UNKNOWN) else SymVal.UNKNOWN
+                if (a1.taint != 0L || a1.sourceTags.isNotEmpty() || a1.extraKeyTag != null) return false
+                val app: String = when (params[0]) {
+                    "Ljava/lang/String;" -> {
+                        if (a1.isDefNull) "null"
+                        else {
+                            if (a1.objId >= 0) {
+                                val o1 = q.heap[a1.objId]
+                                if (o1 != null && (o1.taint != 0L || o1.sourceTags.isNotEmpty())) return false
+                            }
+                            DomainOps.exactStringOf(a1, q.heap) ?: return false
+                        }
+                    }
+                    "I", "B", "S" -> (a1.intVal ?: return false).toInt().toString()
+                    "J" -> (a1.intVal ?: return false).toString()
+                    "C" -> (a1.intVal ?: return false).toInt().toChar().toString()
+                    "Z" -> if ((a1.intVal ?: return false) != 0L) "true" else "false"
+                    else -> return false
+                }
+                val nextStr = base + app
+                if (nextStr.isNotEmpty() && nextStr[0] == '/') return false
+                q.heap = q.heap.put(a0.objId, o0.copy(stringContent = nextStr))
+                slots[slots.size - 2] = a0
+                q.regsDirty = true
+                q.clearBranchMeta(pc + 1)
+                return true
+            }
+            "toString" -> {
+                if (params.isNotEmpty()) return false
+                val s = o0.stringContent ?: return false
+                slots[slots.size - 2] = SymVal.strConst(s)
+                q.regsDirty = true
+                q.clearBranchMeta(pc + 1)
+                return true
+            }
+            "length" -> {
+                if (params.isNotEmpty()) return false
+                val s = o0.stringContent ?: return false
+                slots[slots.size - 2] = SymVal.intConst(s.length.toLong())
+                q.regsDirty = true
+                q.clearBranchMeta(pc + 1)
+                return true
+            }
+            else -> return false
+        }
+    }
+
     private fun tryFastBootInvoke(q: QuantumCursor, pc: Int, ins: IrInstr): Boolean {
         val kind = ins.invokeKind!!
         if (kind == InvokeKind.POLYMORPHIC || hasInternalDexInvokeObserver || hasActiveCacheableSummary(q.cur)) {
@@ -1871,7 +2006,10 @@ class UnifiedEngine(
         }
         val mMeta = source.methodMeta(ins.refId)
         val defCid = mMeta.definingClassId
-        if (defCid != objectClassId && defCid != stringClassId && !isBoxedClassId(defCid)) {
+        if (defCid != objectClassId && defCid != stringClassId &&
+            defCid != stringBuilderClassId && defCid != stringBufferClassId &&
+            !isBoxedClassId(defCid)
+        ) {
             return false
         }
         val mn = mMeta.name
@@ -1885,12 +2023,34 @@ class UnifiedEngine(
             if (!a0.isDefNonNull || a0.taint != 0L || a0.sourceTags.isNotEmpty() || a0.extraKeyTag != null) {
                 return false
             }
+            if (defCid == stringBuilderClassId || defCid == stringBufferClassId) {
+                return tryFastStringBuilderInvoke(q, pc, mn, mMeta.paramDescriptors, argRegs, a0)
+            }
             if (defCid == objectClassId) {
                 if (mn == "<init>" && mMeta.paramDescriptors.isEmpty()) {
                     slots[slots.size - 2] = null
                     q.regsDirty = true
                     q.clearBranchMeta(pc + 1)
                     return true
+                }
+                if (mn == "getClass" && mMeta.paramDescriptors.isEmpty()) {
+                    val cid = when {
+                        a0.strVal != null -> stringClassId
+                        a0.classId >= 0 -> classClassId
+                        a0.objId >= 0 -> {
+                            val o0 = q.heap[a0.objId]
+                            if (o0 != null && o0.fields["\$proxyHandler"] == null) o0.concreteClassId else -1
+                        }
+                        a0.exactClassId >= 0 -> a0.exactClassId
+                        else -> -1
+                    }
+                    if (cid >= 0) {
+                        slots[slots.size - 2] = SymVal.classConst(cid)
+                        q.regsDirty = true
+                        q.clearBranchMeta(pc + 1)
+                        return true
+                    }
+                    return false
                 }
                 if (mn == "equals" && mMeta.paramDescriptors.size == 1 && argRegs.size >= 2) {
                     val r1 = argRegs[1]
@@ -2098,6 +2258,7 @@ class UnifiedEngine(
             parent.postReturn != null ||
             parent.overrideReturnVal != null ||
             parent.boxReturnPrimitive ||
+            parent.proxyUnboxReturnDesc != null ||
             parent.savedMonitors != null ||
             (explicitEntrypoints == null && !resources.hasManifestComponents && !hasMainMethod && source.methodMeta(cur.methodId).isConstructor)
         ) return false
@@ -2224,8 +2385,9 @@ class UnifiedEngine(
     }
 
     private fun churnMultiplierOf(path: ExecPath): Long = when {
-        path.revisitCount > 0 -> 4L
-        path.isSecondary -> 2L
+        path.isSecondary -> 16L
+        path.revisitCount > PRIMARY_LOOP_BAND_THRESHOLD -> 4L
+        path.revisitCount > 0 -> 2L
         else -> 1L
     }
 
@@ -2363,8 +2525,17 @@ class UnifiedEngine(
                 if (curVal.objId >= 0) {
                     recordSummaryInstanceOfIfThis(path, curVal.objId, ins.refId, expectedResult = true)
                 }
+                val curObjForCast = if (curVal.objId >= 0) path.heap[curVal.objId] else null
+                if (curVal.isDefNonNull && curObjForCast != null && curObjForCast.fields["\$proxyHandler"] != null) {
+                    if (!DomainOps.isInstanceOfProxy(curObjForCast, ins.refId, source)) {
+                        val actualName = DexBytecodeSource.smaliToJava(source.classDescriptor(curObjForCast.concreteClassId.coerceAtLeast(0)))
+                        val targetName = DexBytecodeSource.smaliToJava(source.classDescriptor(ins.refId))
+                        return throwBootException(ep, path, pc, classCastExClassId, "$actualName cannot be cast to $targetName")
+                    }
+                    return fallthroughStep(ep, pc, path, mayThrow = false, allowArrayOob = false)
+                }
                 val knownExactCid = when {
-                    curVal.objId >= 0 -> path.heap[curVal.objId]?.concreteClassId ?: -1
+                    curObjForCast != null -> curObjForCast.concreteClassId
                     curVal.exactClassId >= 0 -> curVal.exactClassId
                     curVal.strVal != null -> stringClassId
                     curVal.classId >= 0 -> classClassId
@@ -2832,7 +3003,7 @@ class UnifiedEngine(
                 return if (distinct.size == 1) {
                     fallthroughStep(ep, pc, path, regs = path.regs.withReg(ins.regA, distinct.first()))
                 } else {
-                    val ordered = distinct.sortedByDescending { DomainOps.combinedTaint(it, path.heap) != 0L }
+                    val ordered = distinct.sortedByDescending { TaintBits.hasSecurityTaint(DomainOps.combinedTaint(it, path.heap)) }
                     deliverNextSymValChoice(ep, path, ins.regA, nextPc, ordered, 0)
                     StepResult.YieldedOrTerminated
                 }
@@ -2897,7 +3068,7 @@ class UnifiedEngine(
                     val nextTaint = if (smearOntoArray) {
                         (obj.taint and TaintBits.BYTE_ZERO_INIT.inv()) or elemTaint or elemOrigin
                     } else {
-                        (obj.taint and TaintBits.BYTE_ZERO_INIT.inv()) or elemOrigin
+                        obj.taint
                     }
                     val nextTags = if (smearOntoArray) (obj.sourceTags + elemTags) else obj.sourceTags
                     nextHeap = path.heap.put(
@@ -2945,9 +3116,16 @@ class UnifiedEngine(
             val isFinalInitField = fMeta.isFinal && localVal != null &&
                 (localVal.objId >= 0 || localVal.strVal != null || localVal.intVal != null ||
                     localVal.classId >= 0 || localVal.isDefNull)
+            val isSymbolicLocalVal = localVal != null &&
+                localVal.objId < 0 &&
+                localVal.strVal == null &&
+                localVal.intVal == null &&
+                localVal.classId < 0 &&
+                !localVal.isDefNull &&
+                localVal.taint == 0L
             val needChannelFallback = objVal.objId < 0 ||
                 (!isFreshLocal && !isFinalInitField &&
-                    (localVal == null || (objVal.objId == path.entryThisObjId && fid !in path.localWrittenThisFields)))
+                    (localVal == null || isSymbolicLocalVal || (objVal.objId == path.entryThisObjId && fid !in path.localWrittenThisFields)))
 
             if (ins.canThrow && !objVal.isDefNonNull) {
                 enqueueImplicitExceptionEdges(ep, path, pc, allowArrayOob = false)
@@ -2964,6 +3142,13 @@ class UnifiedEngine(
                 val recvCid = obj?.concreteClassId ?: -1
                 val ownerScope = resolveFieldOwnerScope(ep, obj, recvCid)
                 val localObj = localVal?.let { if (it.objId >= 0) path.heap[it.objId] else null }
+                val readerTag = extractFinalIntTag(obj)
+                val nextIns = path.ir.instructions.getOrNull(nextPc)
+                val expectedCastCid = if (nextIns != null && nextIns.op == IrOp.CHECK_CAST && nextIns.regA == ins.regA) {
+                    nextIns.refId
+                } else -1
+                val hasCatchAtNextPc = expectedCastCid >= 0 &&
+                    path.ir.tryBlocks.any { nextPc in it.startIdx until it.endIdxExclusive }
                 val cont = ChannelContinuation.RegWrite(
                     ep = ep,
                     basePath = path,
@@ -2975,15 +3160,20 @@ class UnifiedEngine(
                     localObjFlags = localObj?.flags ?: 0,
                     isStatic = false,
                     recvObjId = objVal.objId,
-                    fieldName = fMeta.name
+                    fieldName = fMeta.name,
+                    ownerTagField = readerTag?.first,
+                    ownerTagValue = readerTag?.second ?: 0L,
+                    expectedCastCid = expectedCastCid,
+                    hasCatchAtNextPc = hasCatchAtNextPc
                 )
                 val scopedFacts = channels.registerReader(ChannelStore.fieldKey(fid, recvCid, ownerScope), cont)
-                val facts = if (ownerScope >= 0) {
+                val rawFacts = if (ownerScope >= 0) {
                     val globalFacts = channels.registerReader(ChannelStore.fieldKey(fid, recvCid, -1), cont)
                     if (globalFacts.isEmpty()) scopedFacts else (scopedFacts + globalFacts).distinct()
                 } else {
                     scopedFacts
                 }
+                val facts = filterAndOrderFieldFacts(rawFacts, readerTag, expectedCastCid, hasCatchAtNextPc)
                 val isPreInitConstructed = obj != null &&
                     ((obj.flags and ObjFlags.PREINIT_CONSTRUCTED) != 0 ||
                         (objVal.objId == path.entryThisObjId && ep.preInitRan))
@@ -3016,7 +3206,7 @@ class UnifiedEngine(
                     deliverNextFromList(cont, facts, 0)
                     markActiveSummariesUncacheable(path)
                     val fallbackSecondary = path.isSecondary ||
-                        (obj != null && objVal.objId != path.entryThisObjId && localVal == null)
+                        (obj != null && (localVal == null || isSymbolicLocalVal))
                     enqueuePath(
                         ep,
                         path.copy(
@@ -3024,6 +3214,8 @@ class UnifiedEngine(
                             pc = nextPc,
                             regs = path.regs.withReg(ins.regA, baseOut),
                             isSecondary = fallbackSecondary,
+                            choiceRank = path.choiceRank + 1,
+                            channelHops = path.channelHops + 1,
                             lazyNext = null
                         )
                     )
@@ -3070,7 +3262,12 @@ class UnifiedEngine(
                     nextHeap = markStaticEscapedAndPublish(valReg.objId, nextHeap, path.channelHops)
                 }
                 val ownerScope = resolveFieldOwnerScope(ep, targetObj, recvCid)
-                publishFieldChannel(fid, recvCid, valReg, nextHeap, path.channelHops, ownerScope)
+                val writerTag = extractFinalIntTag(targetObj)
+                publishFieldChannel(
+                    fid, recvCid, valReg, nextHeap, path.channelHops, ownerScope,
+                    ownerTagField = writerTag?.first,
+                    ownerTagValue = writerTag?.second ?: 0L
+                )
             }
             val nextCrypto = if (valReg.objId >= 0) path.cryptoState.markSslSocketEscaped(valReg.objId) else path.cryptoState
             return fallthroughStep(
@@ -3172,6 +3369,25 @@ class UnifiedEngine(
                             nextAllocId = curAlloc
                         )
                     }
+                    if (ownerDesc == "Ljava/util/Collections;" &&
+                        (fMeta.name == "EMPTY_LIST" || fMeta.name == "EMPTY_SET" || fMeta.name == "EMPTY_MAP")
+                    ) {
+                        val cDesc = when (fMeta.name) {
+                            "EMPTY_SET" -> "Ljava/util/Set;"
+                            "EMPTY_MAP" -> "Ljava/util/Map;"
+                            else -> "Ljava/util/List;"
+                        }
+                        val emptyOid = p0.nextAllocId
+                        val emptyObj = HeapObj(concreteClassId = source.internClassId(cDesc), flags = ObjFlags.FRESH_LOCAL_NEW)
+                        val emptyVal = SymVal.obj(emptyOid)
+                        return fallthroughStep(
+                            ep, pc, p0,
+                            regs = p0.regs.withReg(ins.regA, emptyVal),
+                            heap = p0.heap.put(emptyOid, emptyObj),
+                            statics = p0.statics.put(fid, emptyVal),
+                            nextAllocId = emptyOid + 1
+                        )
+                    }
                     RuntimeModels.resolveBootEnumConstants(ownerDesc)?.let { bootConsts ->
                         val hit = bootConsts.firstOrNull { it.first == fMeta.name }
                         if (hit != null) {
@@ -3263,6 +3479,12 @@ class UnifiedEngine(
                 fallthroughStep(ep, pc, p0, regs = p0.regs.withReg(ins.regA, baseOut ?: SymVal.UNKNOWN))
             } else {
                 val baseObj = baseOut?.let { if (it.objId >= 0) p0.heap[it.objId] else null }
+                val nextIns = p0.ir.instructions.getOrNull(nextPc)
+                val expectedCastCid = if (nextIns != null && nextIns.op == IrOp.CHECK_CAST && nextIns.regA == ins.regA) {
+                    nextIns.refId
+                } else -1
+                val hasCatchAtNextPc = expectedCastCid >= 0 &&
+                    p0.ir.tryBlocks.any { nextPc in it.startIdx until it.endIdxExclusive }
                 val cont = ChannelContinuation.RegWrite(
                     ep = ep,
                     basePath = p0,
@@ -3272,9 +3494,12 @@ class UnifiedEngine(
                     liveTaintMask = p0.regs.liveTaintMask(),
                     localObjClassId = baseObj?.concreteClassId ?: -1,
                     localObjFlags = baseObj?.flags ?: 0,
-                    isStatic = true
+                    isStatic = true,
+                    expectedCastCid = expectedCastCid,
+                    hasCatchAtNextPc = hasCatchAtNextPc
                 )
-                val facts = channels.registerReader(ChannelStore.fieldKey(fid, -1, -1), cont)
+                val rawFacts = channels.registerReader(ChannelStore.fieldKey(fid, -1, -1), cont)
+                val facts = filterAndOrderFieldFacts(rawFacts, null, expectedCastCid, hasCatchAtNextPc)
                 if (facts.isEmpty()) {
                     fallthroughStep(ep, pc, p0, regs = p0.regs.withReg(ins.regA, baseOut ?: SymVal.UNKNOWN))
                 } else {
@@ -3571,7 +3796,10 @@ class UnifiedEngine(
             }
             ModelOutcome.NotModeled -> {
                 val pUpdated = path.copy(heap = curHeap, nextAllocId = allocCounter)
-                val (targets, linkageErrCid) = resolveDexTargetsOrError(targetInvokeKind, targetMid, callerClassId, adaptedArgs, curHeap)
+                val (targets, linkageErrCid) = resolveDexTargetsOrError(
+                    targetInvokeKind, targetMid, callerClassId, adaptedArgs, curHeap,
+                    curMethodId = pUpdated.methodId, callerStack = pUpdated.callerStack
+                )
                 if (linkageErrCid >= 0) return throwBootException(ep, pUpdated, pc, linkageErrCid)
                 if (targets.isNotEmpty()) {
                     return dispatchDexTargets(
@@ -3608,8 +3836,11 @@ class UnifiedEngine(
         } else {
             p0
         }
-        val effHeap = if (pAfterInit !== p0 && outcome.heap === p0.heap) pAfterInit.heap else outcome.heap
-        val effStatics = if (pAfterInit !== p0 && outcome.statics === p0.statics) pAfterInit.statics else outcome.statics
+        if (pAfterInit !== p0) {
+            return StepResult.Continue(pAfterInit, checkCoverage = false, skipCoverage = true)
+        }
+        val effHeap = outcome.heap
+        val effStatics = outcome.statics
         var allocCounter = initialAllocCounter
         if (pAfterInit.callerStack != null) {
             checkSummaryBootCall(pAfterInit, ownerDesc, mMeta.name, logicalArgs, outcome)
@@ -3719,7 +3950,7 @@ class UnifiedEngine(
                 deliverNextFromList(cont, existingFacts.toList(), 0)
             }
             val orderedRvs = outcome.returnVals.map { clampReturnRange(it, retDesc) }.let { list ->
-                if (list.size > 1) list.sortedByDescending { DomainOps.combinedTaint(it, baseAfter.heap) != 0L } else list
+                if (list.size > 1) list.sortedByDescending { TaintBits.hasSecurityTaint(DomainOps.combinedTaint(it, baseAfter.heap)) } else list
             }
             deliverNextSymValChoice(ep, baseAfter, destReg = -1, nextPc = nextPc, choices = orderedRvs, startIdx = 0)
             return StepResult.YieldedOrTerminated
@@ -3772,7 +4003,7 @@ class UnifiedEngine(
             return StepResult.Continue(baseAfter.copy(regs = baseAfter.regs.withResult(clampReturnRange(outcome.returnVals[0], retDesc))))
         }
         val orderedRvs = outcome.returnVals.map { clampReturnRange(it, retDesc) }
-            .sortedByDescending { DomainOps.combinedTaint(it, baseAfter.heap) != 0L }
+            .sortedByDescending { TaintBits.hasSecurityTaint(DomainOps.combinedTaint(it, baseAfter.heap)) }
         deliverNextSymValChoice(ep, baseAfter, destReg = -1, nextPc = nextPc, choices = orderedRvs, startIdx = 0)
         return StepResult.YieldedOrTerminated
     }
@@ -4050,7 +4281,8 @@ class UnifiedEngine(
                                     group = SchedGroup.NETWORK,
                                     emitSinks = false,
                                     receiverClassId = fm.definingClassId,
-                                    snapshot = snap
+                                    snapshot = snap,
+                                    vruntimeOffset = QUANTUM_STEPS * 8L
                                 )
                             }
                         }
@@ -4067,6 +4299,7 @@ class UnifiedEngine(
                     hHash = 31 * hHash + k.hashCode()
                     hHash = 31 * hHash + (DomainOps.stringOf(fv, outcome.heap)?.hashCode() ?: fv.classId)
                 }
+                val handlerOffset = if (ep.isStandaloneSnap) QUANTUM_STEPS * 8L else 0L
                 for (imId in source.classMeta(icid).methodIds) {
                     val im = source.methodMeta(imId)
                     if (im.isStatic || im.isConstructor || im.isClinit || !im.isAbstract) continue
@@ -4149,7 +4382,8 @@ class UnifiedEngine(
                         group = SchedGroup.NETWORK,
                         emitSinks = false,
                         receiverClassId = hCid,
-                        snapshot = snap
+                        snapshot = snap,
+                        vruntimeOffset = handlerOffset
                     )
                 }
             }
@@ -4266,26 +4500,7 @@ class UnifiedEngine(
                         val pInit = maybePushClinit(ep, p0, pc, tMeta.definingClassId)
                             ?: return StepResult.YieldedOrTerminated
                         if (pInit !== p0) {
-                            // Snapshot statics/initClasses applied from clinitCache
-                            return dispatchDexTargets(
-                                ep = ep,
-                                path = pInit.copy(
-                                    heap = outcome.heap,
-                                    statics = pInit.statics,
-                                    cryptoState = outcome.cryptoState,
-                                    nextAllocId = allocCounter
-                                ),
-                                pc = pc,
-                                targets = outcome.targetMethodIds,
-                                callArgs = outcome.callArgs,
-                                isVoidReturn = mMeta.returnDescriptor == "V",
-                                overrideReturnVal = outcome.overrideReturnVal,
-                                preInitMethodId = outcome.preInitMethodId,
-                                isThreadStart = outcome.isThreadStart,
-                                postReturn = outcome.postReturn,
-                                wrapInInvocationTargetException = outcome.wrapInInvocationTargetException,
-                                boxReturnPrimitive = outcome.boxReturnPrimitive
-                            )
+                            return StepResult.Continue(pInit, checkCoverage = false, skipCoverage = true)
                         }
                     }
                 }
@@ -4423,7 +4638,23 @@ class UnifiedEngine(
                                 val arrId = allocCtr++
                                 var elems = PersistentIntMap.empty<SymVal>()
                                 for (k in 0 until callArgCount) {
-                                    elems = elems.put(k, logicalArgs[k + 1])
+                                    val rawArg = logicalArgs[k + 1]
+                                    val pDesc = mMeta.paramDescriptors.getOrNull(k)
+                                    val boxDesc = if (pDesc != null && pDesc.length == 1) boxDescriptorForPrimitive(pDesc) else null
+                                    val boxedArg = if (boxDesc != null) {
+                                        val bid = allocCtr++
+                                        val inner = if (rawArg.nullness == Nullness.NON_NULL) rawArg else rawArg.copy(nullness = Nullness.NON_NULL)
+                                        hHeap = hHeap.put(
+                                            bid,
+                                            HeapObj(
+                                                concreteClassId = source.internClassId(boxDesc),
+                                                fields = mapOf("\$val" to inner),
+                                                flags = ObjFlags.FRESH_LOCAL_NEW
+                                            )
+                                        )
+                                        SymVal.obj(bid, rawArg.taint)
+                                    } else rawArg
+                                    elems = elems.put(k, boxedArg)
                                 }
                                 hHeap = hHeap.put(
                                     arrId,
@@ -4437,14 +4668,16 @@ class UnifiedEngine(
                                 SymVal.obj(arrId)
                             }
                             val pProxy = pInvoke.copy(heap = hHeap, nextAllocId = allocCtr)
+                            val retDesc = mMeta.returnDescriptor
                             return dispatchDexTargets(
                                 ep = ep,
                                 path = pProxy,
                                 pc = pc,
                                 targets = intArrayOf(handlerMid),
                                 callArgs = listOf(proxyHandler, recvVal!!, SymVal.obj(mObjId), argsArrSym),
-                                isVoidReturn = mMeta.returnDescriptor == "V",
-                                overrideReturnVal = null
+                                isVoidReturn = retDesc == "V",
+                                overrideReturnVal = null,
+                                proxyUnboxReturnDesc = if (retDesc.length == 1 && retDesc != "V") retDesc else null
                             )
                         }
                     }
@@ -4459,7 +4692,10 @@ class UnifiedEngine(
                 cc.refId
             } else -1
         } else -1
-        val (targets, linkageErrCid) = resolveDexTargetsOrError(kind, ins.refId, callerClassId, logicalArgs, pInvoke.heap, expectedCastCid)
+        val (targets, linkageErrCid) = resolveDexTargetsOrError(
+            kind, ins.refId, callerClassId, logicalArgs, pInvoke.heap, expectedCastCid,
+            curMethodId = pInvoke.methodId, callerStack = pInvoke.callerStack
+        )
         if (linkageErrCid >= 0) {
             return throwBootException(ep, pInvoke, pc, linkageErrCid)
         }
@@ -4552,7 +4788,9 @@ class UnifiedEngine(
         callerClassId: Int,
         args: List<SymVal>,
         heap: PersistentIntMap<HeapObj>,
-        expectedCastCid: Int = -1
+        expectedCastCid: Int = -1,
+        curMethodId: Int = -1,
+        callerStack: SavedFrame? = null
     ): Pair<IntArray, Int> {
         val mMeta = source.methodMeta(calleeMethodId)
         val sigId = source.methodSigId(calleeMethodId)
@@ -4634,7 +4872,8 @@ class UnifiedEngine(
                     }
                 }
                 // Zero MAX_POLY_TARGETS cap: return ALL concrete implementations, prioritized soundly by
-                // post-invoke CHECK_CAST type affinity, class instantiation, and bounded method size!
+                // non-throwing, non-active-stack, post-invoke CHECK_CAST type affinity, non-delegating leaves
+                // before recursive delegating wrappers, class instantiation, and bounded method size!
                 val searchBaseCid = if (recvCid >= 0 && source.isSubclassOfId(recvCid, mMeta.definingClassId)) {
                     recvCid
                 } else {
@@ -4642,9 +4881,21 @@ class UnifiedEngine(
                 }
                 val all = source.resolveAllConcreteImplementations(searchBaseCid, sigId)
                 if (all.size <= 1) return all to -1
+                var activeMids: HashSet<Int>? = null
+                if (curMethodId >= 0) {
+                    val set = HashSet<Int>(8)
+                    set.add(curMethodId)
+                    var sf = callerStack
+                    while (sf != null) {
+                        set.add(sf.callerMethodId)
+                        sf = sf.parent
+                    }
+                    activeMids = set
+                }
                 all.sortedWith(
                     compareBy<Int>(
                         { mid -> if (source.methodAlwaysThrows(mid)) 1 else 0 },
+                        { mid -> if (activeMids != null && mid in activeMids) 1 else 0 },
                         { mid ->
                             if (expectedCastCid >= 0) {
                                 val mm = source.methodMeta(mid)
@@ -4652,11 +4903,11 @@ class UnifiedEngine(
                                 when {
                                     retCid >= 0 && source.isSubclassOfId(retCid, expectedCastCid) -> 0
                                     source.classReferencesType(mm.definingClassId, expectedCastCid) -> 1
-                                    source.methodApproxInstructionCount(mid) <= 12 -> 2
-                                    else -> 3
+                                    else -> 2
                                 }
                             } else 0
                         },
+                        { mid -> if (source.methodDelegatesSameSig(mid)) 1 else 0 },
                         { mid ->
                             val cid = source.methodMeta(mid).definingClassId
                             when {
@@ -4674,7 +4925,11 @@ class UnifiedEngine(
     }
 
     private fun enqueueAsyncThreadPath(parentEp: EntrypointQueue, child: ExecPath) {
-        val targetGroup = if (parentEp.group == SchedGroup.BACKGROUND) SchedGroup.BACKGROUND else SchedGroup.CALLBACK
+        val targetGroup = when (parentEp.group) {
+            SchedGroup.BACKGROUND -> SchedGroup.BACKGROUND
+            SchedGroup.NETWORK -> SchedGroup.NETWORK
+            else -> SchedGroup.CALLBACK
+        }
         val bucket = schedGroups[targetGroup.ordinal]
         val key = (targetGroup.ordinal.toLong() shl 32) or (child.methodId.toLong() and 0xFFFFFFFFL)
         val childClassId = source.methodMeta(child.methodId).definingClassId
@@ -4713,12 +4968,16 @@ class UnifiedEngine(
         isThreadStart: Boolean = false,
         postReturn: ModelOutcome.PostReturnAction? = null,
         wrapInInvocationTargetException: Boolean = false,
-        boxReturnPrimitive: Boolean = false
+        boxReturnPrimitive: Boolean = false,
+        proxyUnboxReturnDesc: String? = null
     ): StepResult {
+        if (!isThreadStart && path.callDepth >= JVM_STACK_FRAME_LIMIT) {
+            return throwBootException(ep, path, pc, stackOverflowErrorClassId)
+        }
         var newSummaryEntry: SummaryMemoizer.SummaryEntry? = null
         if (!skipSummary && !isThreadStart && preInitMethodId < 0 && targets.size == 1 &&
             overrideReturnVal == null && postReturn == null &&
-            !wrapInInvocationTargetException && !boxReturnPrimitive
+            !wrapInInvocationTargetException && !boxReturnPrimitive && proxyUnboxReturnDesc == null
         ) {
             val targetMid = targets[0]
             when (val smRes = tryConsultSummary(ep, path, pc, targetMid, callArgs, isVoidReturn)) {
@@ -4768,7 +5027,8 @@ class UnifiedEngine(
             savedMonitors = if (isThreadStart) path.heldMonitors else null,
             postReturn = postReturn,
             wrapInInvocationTargetException = wrapInInvocationTargetException,
-            boxReturnPrimitive = boxReturnPrimitive
+            boxReturnPrimitive = boxReturnPrimitive,
+            proxyUnboxReturnDesc = proxyUnboxReturnDesc
         )
 
         if (targets.size == 1) {
@@ -5370,7 +5630,9 @@ class UnifiedEngine(
                 choiceRankAdd = i,
                 lazyNext = nextLazy
             )
-            val childPath = if (rawChild != null && widePoly && i >= 1 && !rawChild.isSecondary) {
+            val childPath = if (rawChild != null && i >= 1 && !rawChild.isSecondary &&
+                (widePoly || source.methodDelegatesSameSig(targetMid))
+            ) {
                 rawChild.copy(isSecondary = true)
             } else {
                 rawChild
@@ -5461,7 +5723,12 @@ class UnifiedEngine(
         pc: Int,
         classId: Int
     ): ExecPath? {
-        if (classId < 0 || classId in path.initClasses) return path
+        if (classId < 0) return path
+        if (path.failedInitClasses.isNotEmpty() && classId in path.failedInitClasses) {
+            throwBootException(ep, path, pc, noClassDefFoundErrorClassId)
+            return null
+        }
+        if (classId in path.initClasses) return path
         val cached = clinitCache[classId]
         if (cached != null) {
             return replayCachedClinit(path, classId, cached)
@@ -5830,6 +6097,42 @@ class UnifiedEngine(
                             SymVal.obj(oid, returnVal.taint)
                         } else returnVal
                     }
+                    parent.proxyUnboxReturnDesc != null -> {
+                        val wantPrim = parent.proxyUnboxReturnDesc
+                        val callerFramePath = path.copy(
+                            id = nextPathId++,
+                            methodId = parent.callerMethodId,
+                            ir = parent.callerIr,
+                            pc = parent.callPc,
+                            regs = parent.regs,
+                            heap = retHeap,
+                            nextAllocId = retAllocId,
+                            heldMonitors = restoredMonitors,
+                            syncLockOid = parent.callerSyncLockOid,
+                            callerStack = parent.parent,
+                            callDepth = maxOf(path.callDepth - 1, 0),
+                            emitSinks = parent.emitSinks,
+                            entryFpHi = parent.callerEntryFpHi,
+                            entryFpLo = parent.callerEntryFpLo
+                        )
+                        if (returnVal.isDefNull) {
+                            return throwBootException(ep, callerFramePath, parent.callPc, npeClassId)
+                        }
+                        if (returnVal.objId >= 0) {
+                            val rObj = retHeap[returnVal.objId]
+                            val rDesc = rObj?.concreteClassId?.takeIf { it >= 0 }?.let { source.classDescriptor(it) }
+                            val srcPrim = rDesc?.let { primitiveDescriptorForBox(it) }
+                            if (rDesc != null && srcPrim != wantPrim) {
+                                return throwBootException(ep, callerFramePath, parent.callPc, classCastExClassId)
+                            }
+                            val unboxed = rObj?.fields?.get("\$val") ?: SymVal.INT_UNKNOWN
+                            clampReturnRange(unboxed, wantPrim)
+                        } else if (returnVal.strVal != null || returnVal.classId >= 0) {
+                            return throwBootException(ep, callerFramePath, parent.callPc, classCastExClassId)
+                        } else {
+                            clampReturnRange(returnVal, wantPrim)
+                        }
+                    }
                     else -> returnVal
                 }
                 path.copy(
@@ -6101,6 +6404,7 @@ class UnifiedEngine(
         var curExCid = exCid
         var curHeap = path.heap
         var curNextAlloc = path.nextAllocId
+        var curFailedInits = path.failedInitClasses
         var curMonitors = releaseMonitorIfHeld(path.heldMonitors, path.syncLockOid)
         while (f != null) {
             depth = maxOf(depth - 1, 0)
@@ -6111,13 +6415,22 @@ class UnifiedEngine(
                 if (clinitInProgress[f.clinitClassId]?.ownerEpId == ep.id) {
                     clinitInProgress.remove(f.clinitClassId)
                 }
+                if (f.clinitClassId >= 0) {
+                    curFailedInits = curFailedInits.put(f.clinitClassId, Unit)
+                }
                 val isError = curExCid >= 0 && (
                     source.isSubclassOfId(curExCid, source.internClassId("Ljava/lang/Error;")) ||
                         isBootExceptionSubtype(curExCid, source.internClassId("Ljava/lang/Error;"))
                     )
                 if (!isError) {
                     val eiieOid = curNextAlloc++
-                    curHeap = curHeap.put(eiieOid, HeapObj(concreteClassId = exceptionInInitializerErrorClassId))
+                    curHeap = curHeap.put(
+                        eiieOid,
+                        HeapObj(
+                            concreteClassId = exceptionInInitializerErrorClassId,
+                            fields = mapOf("\$cause" to curExVal)
+                        )
+                    )
                     curExVal = SymVal.obj(eiieOid)
                     curExCid = exceptionInInitializerErrorClassId
                 }
@@ -6132,6 +6445,7 @@ class UnifiedEngine(
                             pc = match.handlerIdx,
                             regs = f.regs.withException(curExVal),
                             heap = curHeap,
+                            failedInitClasses = curFailedInits,
                             heldMonitors = curMonitors,
                             syncLockOid = f.callerSyncLockOid,
                             nextAllocId = curNextAlloc,
@@ -6155,6 +6469,7 @@ class UnifiedEngine(
                         pc = f.returnPc,
                         regs = f.regs,
                         heap = curHeap,
+                        failedInitClasses = curFailedInits,
                         heldMonitors = f.savedMonitors ?: curMonitors,
                         syncLockOid = f.callerSyncLockOid,
                         nextAllocId = curNextAlloc,
@@ -6194,6 +6509,7 @@ class UnifiedEngine(
                             pc = match.handlerIdx,
                             regs = f.regs.withException(curExVal),
                             heap = curHeap,
+                            failedInitClasses = curFailedInits,
                             heldMonitors = curMonitors,
                             syncLockOid = f.callerSyncLockOid,
                             nextAllocId = curNextAlloc,
@@ -6302,6 +6618,24 @@ class UnifiedEngine(
         if (hDesc == "Ljava/lang/Error;") {
             return eDesc.endsWith("Error;")
         }
+        if (hDesc == "Ljava/lang/VirtualMachineError;") {
+            return eDesc == "Ljava/lang/StackOverflowError;" ||
+                eDesc == "Ljava/lang/OutOfMemoryError;" ||
+                eDesc == "Ljava/lang/InternalError;" ||
+                eDesc == "Ljava/lang/UnknownError;"
+        }
+        if (hDesc == "Ljava/lang/LinkageError;") {
+            return eDesc == "Ljava/lang/NoClassDefFoundError;" ||
+                eDesc == "Ljava/lang/ExceptionInInitializerError;" ||
+                eDesc == "Ljava/lang/IncompatibleClassChangeError;" ||
+                eDesc == "Ljava/lang/NoSuchMethodError;" ||
+                eDesc == "Ljava/lang/NoSuchFieldError;" ||
+                eDesc == "Ljava/lang/AbstractMethodError;" ||
+                eDesc == "Ljava/lang/IllegalAccessError;" ||
+                eDesc == "Ljava/lang/InstantiationError;" ||
+                eDesc == "Ljava/lang/UnsatisfiedLinkError;" ||
+                eDesc == "Ljava/lang/VerifyError;"
+        }
         if (hDesc == "Ljava/lang/ReflectiveOperationException;") {
             return eDesc == "Ljava/lang/ClassNotFoundException;" ||
                 eDesc == "Ljava/lang/NoSuchMethodException;" ||
@@ -6401,7 +6735,7 @@ class UnifiedEngine(
         }
         val epComp = componentOwnerOf(ep.effectiveRootClassId)
         if (epComp >= 0) return epComp
-        return if (ep.effectiveRootClassId >= 0) ep.effectiveRootClassId else -1
+        return -1
     }
 
     private fun markStaticEscapedAndPublish(
@@ -6421,17 +6755,82 @@ class UnifiedEngine(
             h = h.put(oid, escaped)
             val cid = obj.concreteClassId
             if (cid >= 0 && source.isDefinedInDex(cid) && obj.fields.isNotEmpty()) {
+                val objTag = extractFinalIntTag(escaped)
                 for ((fname, fval) in obj.fields) {
                     if (fname.startsWith("$")) continue
                     val fid = findFieldIdInHierarchy(cid, fname)
                     if (fid >= 0) {
-                        publishFieldChannel(fid, cid, fval, h, sourceHops, ownerScopeId = -1)
+                        publishFieldChannel(
+                            fid, cid, fval, h, sourceHops, ownerScopeId = -1,
+                            ownerTagField = objTag?.first,
+                            ownerTagValue = objTag?.second ?: 0L
+                        )
                     }
                     if (fval.objId >= 0 && visited.add(fval.objId)) stack.add(fval.objId)
                 }
             }
         }
         return h
+    }
+
+    private fun extractFinalIntTag(obj: HeapObj?): Pair<String, Long>? {
+        if (obj == null || obj.concreteClassId < 0 || obj.fields.isEmpty()) return null
+        val cid = obj.concreteClassId
+        val fname = finalIntFieldNameByClass.getOrPut(cid) {
+            var cur = cid
+            var found: String? = null
+            val seen = HashSet<Int>(4)
+            while (cur >= 0 && seen.add(cur) && source.isDefinedInDex(cur) && found == null) {
+                for (fid in source.classMeta(cur).fieldIds) {
+                    val fm = source.fieldMeta(fid)
+                    if (!fm.isStatic && fm.isFinal && fm.typeDescriptor == "I") {
+                        found = fm.name
+                        break
+                    }
+                }
+                cur = source.classMeta(cur).superClassId
+            }
+            found
+        } ?: return null
+        val iv = obj.fields[fname]?.intVal ?: return null
+        return fname to iv
+    }
+
+    private fun isFactCompatibleWithCast(fact: ChannelStore.ChannelFact, expectedCastCid: Int): Boolean {
+        if (expectedCastCid < 0) return true
+        if (fact.value.isDefNull) return true
+        val cid = if (fact.concreteClassId >= 0) fact.concreteClassId else fact.value.exactClassId
+        if (cid < 0 || cid == objectClassId || cid == proxyClassId) return true
+        if (source.isSubclassOfId(cid, expectedCastCid)) return true
+        if (!source.isDefinedInDex(cid) && source.isSubclassOfId(expectedCastCid, cid)) return true
+        return false
+    }
+
+    private fun filterAndOrderFieldFacts(
+        rawFacts: List<ChannelStore.ChannelFact>,
+        readerTag: Pair<String, Long>?,
+        expectedCastCid: Int,
+        hasCatchAtNextPc: Boolean
+    ): List<ChannelStore.ChannelFact> {
+        if (rawFacts.isEmpty()) return rawFacts
+        if (readerTag == null && expectedCastCid < 0) return rawFacts
+        val compatible = ArrayList<ChannelStore.ChannelFact>(rawFacts.size)
+        var incompatible: ArrayList<ChannelStore.ChannelFact>? = null
+        for (f in rawFacts) {
+            if (readerTag != null && f.ownerTagField == readerTag.first && f.ownerTagValue != readerTag.second) {
+                continue
+            }
+            if (expectedCastCid >= 0 && !isFactCompatibleWithCast(f, expectedCastCid)) {
+                if (hasCatchAtNextPc) {
+                    (incompatible ?: ArrayList<ChannelStore.ChannelFact>(2).also { incompatible = it }).add(f)
+                }
+                continue
+            }
+            compatible.add(f)
+        }
+        val inc = incompatible
+        if (inc != null) compatible.addAll(inc)
+        return compatible
     }
 
     private fun findFieldIdInHierarchy(classId: Int, fieldName: String): Int {
@@ -6453,12 +6852,20 @@ class UnifiedEngine(
         value: SymVal,
         heap: PersistentIntMap<HeapObj>,
         sourceHops: Int,
-        ownerScopeId: Int = -1
+        ownerScopeId: Int = -1,
+        ownerTagField: String? = null,
+        ownerTagValue: Long = 0L
     ) {
-        publishChannel(ChannelStore.fieldKey(fieldId, receiverClassId, ownerScopeId), value, heap, sourceHops)
+        publishChannel(
+            ChannelStore.fieldKey(fieldId, receiverClassId, ownerScopeId),
+            value, heap, sourceHops, ownerTagField, ownerTagValue
+        )
         if (receiverClassId >= 0) {
             // Also publish to wildcard (-1) receiver class within the same owner scope
-            publishChannel(ChannelStore.fieldKey(fieldId, -1, ownerScopeId), value, heap, sourceHops)
+            publishChannel(
+                ChannelStore.fieldKey(fieldId, -1, ownerScopeId),
+                value, heap, sourceHops, ownerTagField, ownerTagValue
+            )
         }
     }
 
@@ -6488,9 +6895,11 @@ class UnifiedEngine(
         key: ChannelStore.ChannelKey,
         value: SymVal,
         heap: PersistentIntMap<HeapObj>,
-        sourceHops: Int
+        sourceHops: Int,
+        ownerTagField: String? = null,
+        ownerTagValue: Long = 0L
     ) {
-        channels.publish(key, value, heap)?.let { pub ->
+        channels.publish(key, value, heap, ownerTagField, ownerTagValue)?.let { pub ->
             val curEpId = currentExecutingEp?.id ?: -1L
             for (r in pub.readers) {
                 if (r is ChannelContinuation) {
@@ -6588,13 +6997,23 @@ class UnifiedEngine(
             val nextLazy = if (i + 1 < choices.size) {
                 LazyNext.SymValChoices(ep, basePath, destReg, nextPc, choices, i + 1)
             } else null
-            val isTainted = DomainOps.combinedTaint(ev, basePath.heap) != 0L
+            val isTainted = TaintBits.hasSecurityTaint(DomainOps.combinedTaint(ev, basePath.heap))
             val rankAdd = if (isTainted) 0 else i
+            val isSymArrayAlt = ev.objId >= 0 && basePath.heap[ev.objId]?.let { o ->
+                o.arrayLength == null && o.arrayElems.isEmpty() &&
+                    (o.flags and ObjFlags.FRESH_LOCAL_NEW) == 0 &&
+                    o.concreteClassId >= 0 && source.classDescriptor(o.concreteClassId).startsWith("[")
+            } == true
+            val isSymbolicAlt = i > 0 && !isTainted && (
+                isSymArrayAlt ||
+                    (ev.intVal == null && ev.strVal == null && ev.objId < 0 && ev.classId < 0 && !ev.isDefNull)
+                )
             val nextRegs = if (destReg >= 0) basePath.regs.withReg(destReg, ev) else basePath.regs.withResult(ev)
             val spawned = basePath.copy(
                 id = nextPathId++,
                 pc = nextPc,
                 regs = nextRegs,
+                isSecondary = basePath.isSecondary || isSymbolicAlt,
                 choiceRank = basePath.choiceRank + rankAdd,
                 lazyNext = nextLazy
             )
@@ -6658,6 +7077,9 @@ class UnifiedEngine(
 
     private fun isEmptyUntaintedHollowShell(fact: ChannelStore.ChannelFact): Boolean {
         val cleanFlags = fact.flags and (ObjFlags.FRESH_LOCAL_NEW or ObjFlags.PREINIT_CONSTRUCTED).inv()
+        if (fact.concreteClassId >= 0 && source.classDescriptor(fact.concreteClassId) in EXACT_COLLECTION_CLASSES) {
+            return false
+        }
         return fact.concreteClassId >= 0 &&
             fact.value.taint == 0L &&
             fact.value.strVal == null &&
@@ -6670,6 +7092,7 @@ class UnifiedEngine(
             fact.fields.isEmpty() &&
             fact.listEntries.isEmpty() &&
             fact.arrayLength == null &&
+            fact.arrayElems.isEmpty() &&
             cleanFlags == 0
     }
 
@@ -6681,9 +7104,20 @@ class UnifiedEngine(
         lazyNext: LazyNext?
     ): Boolean {
         val isHollowShell = fact.value.taint == 0L && isEmptyUntaintedHollowShell(fact)
-        val rankAdd = if (fact.value.taint != 0L) 0 else factIndex
+        val rankAdd = if (TaintBits.hasSecurityTaint(fact.value.taint)) 0 else factIndex
         return when (cont) {
             is ChannelContinuation.RegWrite -> {
+                if (cont.ownerTagField != null &&
+                    fact.ownerTagField == cont.ownerTagField &&
+                    fact.ownerTagValue != cont.ownerTagValue
+                ) {
+                    return false
+                }
+                if (cont.expectedCastCid >= 0 && !cont.hasCatchAtNextPc &&
+                    !isFactCompatibleWithCast(fact, cont.expectedCastCid)
+                ) {
+                    return false
+                }
                 if (cont.localObjClassId >= 0 &&
                     fact.concreteClassId == cont.localObjClassId &&
                     fact.value.taint == 0L &&
@@ -6695,6 +7129,7 @@ class UnifiedEngine(
                     fact.fields.isEmpty() &&
                     fact.listEntries.isEmpty() &&
                     fact.arrayLength == null &&
+                    fact.arrayElems.isEmpty() &&
                     ((fact.flags and ObjFlags.FRESH_LOCAL_NEW.inv()) and cont.localObjFlags.inv()) == 0
                 ) {
                     return false
@@ -6726,6 +7161,7 @@ class UnifiedEngine(
                     }
                 }
                 val nextHops = maxOf(cont.basePath.channelHops, sourceHops) + 1
+                val regWriteHollow = isHollowShell && (cont.recvObjId < 0 || cont.localObjClassId >= 0)
                 val spawned = cont.basePath.copy(
                     id = nextPathId++,
                     pc = cont.nextPc,
@@ -6735,7 +7171,7 @@ class UnifiedEngine(
                     nextAllocId = nextAlloc,
                     localWrittenThisFields = nextWrittenThis,
                     localWrittenStatics = nextWrittenStatics,
-                    isSecondary = cont.basePath.isSecondary || isHollowShell,
+                    isSecondary = cont.basePath.isSecondary || regWriteHollow,
                     choiceRank = cont.basePath.choiceRank + rankAdd,
                     channelHops = nextHops,
                     lazyNext = lazyNext
@@ -6819,10 +7255,10 @@ class UnifiedEngine(
     ): Triple<SymVal, PersistentIntMap<HeapObj>, Int> {
         val mergedTaint = fact.value.taint or baseTaint
         val mergedTags = if (baseTag != null) fact.value.sourceTags + baseTag else fact.value.sourceTags
-        val preserveFresh = fact.hasExactList && (
+        val preserveFresh = (fact.hasExactList && (
             fact.listEntries.isNotEmpty() ||
                 (fact.concreteClassId >= 0 && source.classDescriptor(fact.concreteClassId) in EXACT_COLLECTION_CLASSES)
-            )
+            )) || (fact.arrayLength != null && (fact.flags and ObjFlags.FRESH_LOCAL_NEW) != 0 && fact.arrayElems.isNotEmpty())
         val cleanFlags = if (preserveFresh) {
             fact.flags and ObjFlags.PREINIT_CONSTRUCTED.inv()
         } else {
@@ -6830,7 +7266,7 @@ class UnifiedEngine(
         }
         val needsObj = fact.concreteClassId >= 0 || cleanFlags != ObjFlags.NONE ||
             fact.mapEntries.isNotEmpty() || fact.fields.isNotEmpty() || fact.listEntries.isNotEmpty() ||
-            fact.cryptoAlgo != null || fact.arrayLength != null || forceIncomingParcelable
+            fact.cryptoAlgo != null || fact.arrayLength != null || fact.arrayElems.isNotEmpty() || forceIncomingParcelable
         if (!needsObj) {
             val v = fact.value.copy(taint = mergedTaint, sourceTags = mergedTags)
                 .withExtraProvenance(extraKey ?: fact.value.extraKeyTag, if (extraKey != null) ownerClassId else fact.value.extraOwnerClassId)
@@ -6841,13 +7277,16 @@ class UnifiedEngine(
         val oid = curAlloc++
         val matList = if (fact.listEntries.isNotEmpty()) {
             val out = ArrayList<SymVal>(fact.listEntries.size)
-            for ((lv, lcid) in fact.listEntries) {
+            for (entry in fact.listEntries) {
+                val lv = entry.value
+                val lcid = entry.concreteClassId
                 if (lcid >= 0) {
                     val elemOid = curAlloc++
                     curHeap = curHeap.put(
                         elemOid,
                         HeapObj(
                             concreteClassId = lcid,
+                            fields = entry.fields,
                             taint = lv.taint,
                             sourceTags = lv.sourceTags,
                             stringContent = lv.strVal
@@ -6860,12 +7299,38 @@ class UnifiedEngine(
             }
             out
         } else emptyList()
+        val matArrayElems = if (fact.arrayElems.isNotEmpty()) {
+            var arr = PersistentIntMap.empty<SymVal>()
+            for ((idx, entry) in fact.arrayElems) {
+                val av = entry.value
+                val acid = entry.concreteClassId
+                val elemVal = if (acid >= 0 && (acid != stringClassId || av.strVal == null || entry.fields.isNotEmpty())) {
+                    val elemOid = curAlloc++
+                    curHeap = curHeap.put(
+                        elemOid,
+                        HeapObj(
+                            concreteClassId = acid,
+                            fields = entry.fields,
+                            taint = av.taint,
+                            sourceTags = av.sourceTags,
+                            stringContent = av.strVal
+                        )
+                    )
+                    av.copy(nullness = Nullness.NON_NULL, objId = elemOid)
+                } else {
+                    av
+                }
+                arr = arr.put(idx, elemVal)
+            }
+            arr
+        } else PersistentIntMap.empty()
         val objFlags = cleanFlags or
             (if (forceIncomingParcelable) ObjFlags.INTENT_INCOMING else 0) or
             (if (forceStaticEscaped) ObjFlags.STATIC_ESCAPED else 0)
         val obj = HeapObj(
             concreteClassId = fact.concreteClassId,
             fields = fact.fields,
+            arrayElems = matArrayElems,
             arrayLength = fact.arrayLength,
             mapEntries = fact.mapEntries,
             listEntries = matList,
@@ -7056,7 +7521,7 @@ class UnifiedEngine(
             if (arrDesc.startsWith("[")) {
                 return when (arrDesc.substring(1)) {
                     "Z", "B", "S", "C", "I", "J", "F", "D" -> SymVal.intConst(0L, arrObj.taint, arrObj.sourceTags)
-                    else -> if (arrObj.taint == 0L) SymVal.NULL else SymVal(taint = arrObj.taint, sourceTags = arrObj.sourceTags)
+                    else -> SymVal.NULL
                 }
             }
         }
@@ -7114,6 +7579,9 @@ class UnifiedEngine(
         }
         return dc.startsWith("Landroid/") ||
             dc.startsWith("Ldalvik/") ||
+            dc.startsWith("Lcom/android/org/conscrypt/") ||
+            dc.startsWith("Lcom/android/org/bouncycastle/") ||
+            dc.startsWith("Lcom/android/internal/") ||
             dc == "Lsun/misc/Unsafe;" ||
             dc == "Ljdk/internal/misc/Unsafe;" ||
             dc.startsWith("Lorg/apache/http/") ||
@@ -7162,14 +7630,41 @@ class UnifiedEngine(
             dc == "Ljava/io/File;" && fieldName == "separator" -> SymVal.strConst("/")
             dc == "Ljava/io/File;" && fieldName == "separatorChar" -> SymVal.intConst('/'.code.toLong())
             dc == "Ljava/io/File;" && fieldName == "pathSeparator" -> SymVal.strConst(":")
-            dc == "Landroid/os/Build\$VERSION;" && fieldName == "SDK_INT" ->
-                SymVal.intConst(maxOf(34, resources.manifest.targetSdkVersion).toLong())
-            dc == "Landroid/os/Build\$VERSION;" && fieldName == "CODENAME" -> SymVal.strConst("REL")
-            dc == "Landroid/os/Build\$VERSION;" && fieldName == "PREVIEW_SDK_INT" -> SymVal.intConst(0L)
+            dc == "Landroid/os/Build\$VERSION;" -> {
+                val sdk = maxOf(34, resources.manifest.targetSdkVersion)
+                val release = when {
+                    sdk >= 36 -> "16"
+                    sdk == 35 -> "15"
+                    else -> "14"
+                }
+                when (fieldName) {
+                    "SDK_INT" -> SymVal.intConst(sdk.toLong())
+                    "CODENAME" -> SymVal.strConst("REL")
+                    "PREVIEW_SDK_INT" -> SymVal.intConst(0L)
+                    "RELEASE", "RELEASE_OR_CODENAME", "RELEASE_OR_PREVIEW_DISPLAY" -> SymVal.strConst(release)
+                    "SDK" -> SymVal.strConst(sdk.toString())
+                    "INCREMENTAL" -> SymVal.strConst("1")
+                    "BASE_OS" -> SymVal.strConst("")
+                    "SECURITY_PATCH" -> SymVal.strConst("2026-01-01")
+                    else -> null
+                }
+            }
             dc == "Ljavax/crypto/Cipher;" && fieldName == "ENCRYPT_MODE" -> SymVal.intConst(1L)
             dc == "Ljavax/crypto/Cipher;" && fieldName == "DECRYPT_MODE" -> SymVal.intConst(2L)
-            dc == "Landroid/os/Build;" && fieldName == "SERIAL" ->
-                SymVal.tainted(TaintBits.SENSITIVE_DEVICE_ID, "Build.SERIAL")
+            dc == "Landroid/os/Build;" -> when (fieldName) {
+                "SERIAL" -> SymVal.tainted(TaintBits.SENSITIVE_DEVICE_ID, "Build.SERIAL")
+                "MODEL", "MANUFACTURER", "BRAND" -> SymVal.strConst("Android")
+                "DEVICE" -> SymVal.strConst("generic")
+                "PRODUCT" -> SymVal.strConst("sdk")
+                "HARDWARE" -> SymVal.strConst("ranchu")
+                "BOARD" -> SymVal.strConst("unknown")
+                "CPU_ABI" -> SymVal.strConst("arm64-v8a")
+                "CPU_ABI2" -> SymVal.strConst("")
+                "TYPE" -> SymVal.strConst("user")
+                "TAGS" -> SymVal.strConst("release-keys")
+                "FINGERPRINT" -> SymVal.strConst("Android/sdk/generic:14/REL/1:user/release-keys")
+                else -> null
+            }
             else -> null
         }
     }
@@ -7448,7 +7943,8 @@ class UnifiedEngine(
         val postReturn: ModelOutcome.PostReturnAction? = null,
         val clinitEntryCryptoState: PathCryptoState? = null,
         val wrapInInvocationTargetException: Boolean = false,
-        val boxReturnPrimitive: Boolean = false
+        val boxReturnPrimitive: Boolean = false,
+        val proxyUnboxReturnDesc: String? = null
     ) : Fingerprint128 {
         private var fpComputed: Boolean = false
         private var _fpHi: Long = 0L
@@ -7478,6 +7974,7 @@ class UnifiedEngine(
             h1 = Hash128.combineHi(h1, regs.fpHi)
             if (overrideReturnVal != null) h1 = Hash128.combineHi(h1, overrideReturnVal.fpHi)
             if (postReturn != null) h1 = Hash128.combineHi(h1, postReturn.hashCode().toLong())
+            if (proxyUnboxReturnDesc != null) h1 = Hash128.combineHi(h1, Hash128.stringHi(proxyUnboxReturnDesc))
             if (parent != null) h1 = Hash128.combineHi(h1, parent.fpHi)
 
             var h2 = Hash128.combineLo(Hash128.SEED_LO, (callerMethodId.toLong() shl 32) xor returnPc.toLong())
@@ -7485,6 +7982,7 @@ class UnifiedEngine(
             h2 = Hash128.combineLo(h2, regs.fpLo)
             if (overrideReturnVal != null) h2 = Hash128.combineLo(h2, overrideReturnVal.fpLo)
             if (postReturn != null) h2 = Hash128.combineLo(h2, postReturn.hashCode().toLong() xor 0x9E3779B97F4A7C15UL.toLong())
+            if (proxyUnboxReturnDesc != null) h2 = Hash128.combineLo(h2, Hash128.stringLo(proxyUnboxReturnDesc))
             if (parent != null) h2 = Hash128.combineLo(h2, parent.fpLo)
 
             _fpHi = h1
@@ -7557,10 +8055,11 @@ class UnifiedEngine(
         val pendingCharSafeReg: Int = -1,
         val lastGcHeapSize: Int = 0,
         val heldMonitors: Map<Int, Int> = emptyMap(),
-        val syncLockOid: Int = Int.MIN_VALUE
+        val syncLockOid: Int = Int.MIN_VALUE,
+        val failedInitClasses: PersistentIntMap<Unit> = PersistentIntMap.empty()
     ) : Comparable<ExecPath> {
         val band: Int
-            get() = if (!isSecondary && revisitCount == 0) BAND_NOVEL else BAND_EXPLORED
+            get() = bandOf(isSecondary, revisitCount)
 
         val bfsCost: Long
             get() = steps.toLong() +
@@ -7628,7 +8127,11 @@ class UnifiedEngine(
             val localObjFlags: Int = 0,
             val isStatic: Boolean = false,
             val recvObjId: Int = -1,
-            val fieldName: String = ""
+            val fieldName: String = "",
+            val ownerTagField: String? = null,
+            val ownerTagValue: Long = 0L,
+            val expectedCastCid: Int = -1,
+            val hasCatchAtNextPc: Boolean = false
         ) : ChannelContinuation {
             override fun equals(other: Any?): Boolean {
                 if (this === other) return true
@@ -7638,7 +8141,9 @@ class UnifiedEngine(
                     nextPc == other.nextPc &&
                     destReg == other.destReg &&
                     fieldId == other.fieldId &&
-                    liveTaintMask == other.liveTaintMask
+                    liveTaintMask == other.liveTaintMask &&
+                    ownerTagField == other.ownerTagField &&
+                    ownerTagValue == other.ownerTagValue
             }
 
             override fun hashCode(): Int {
@@ -7648,6 +8153,8 @@ class UnifiedEngine(
                 h = 31 * h + destReg
                 h = 31 * h + fieldId
                 h = 31 * h + liveTaintMask.hashCode()
+                h = 31 * h + (ownerTagField?.hashCode() ?: 0)
+                h = 31 * h + ownerTagValue.hashCode()
                 return h
             }
         }
@@ -7709,11 +8216,22 @@ class UnifiedEngine(
         private const val EXEC_QUANTA_PER_BG_SCAN = 2
         private const val BG_SCAN_BATCH = 8
         private const val CHANNEL_HOP_STEPS = 16L
-        private const val CHOICE_RANK_STEPS = 8L
+        private const val CHOICE_RANK_STEPS = 512L
         private const val REVISIT_PENALTY_STEPS = 32L
         private const val SECONDARY_PENALTY_STEPS = 2_048L
         private const val BAND_NOVEL = 0
-        private const val BAND_EXPLORED = 1
+        private const val BAND_PRIMARY_LOOP = 1
+        private const val BAND_EXPLORED = 2
+        private const val BAND_SECONDARY = 3
+        private const val PRIMARY_LOOP_BAND_THRESHOLD = 256
+
+        private fun bandOf(isSecondary: Boolean, revisitCount: Int): Int = when {
+            isSecondary -> BAND_SECONDARY
+            revisitCount == 0 -> BAND_NOVEL
+            revisitCount <= PRIMARY_LOOP_BAND_THRESHOLD -> BAND_PRIMARY_LOOP
+            else -> BAND_EXPLORED
+        }
+        private const val JVM_STACK_FRAME_LIMIT = 512
         private val EMPTY_INTS = IntArray(0)
 
         private val CORE_INHERITED_ENTRYPOINT_NAMES = setOf(
@@ -7778,7 +8296,10 @@ class UnifiedEngine(
             "Ljava/util/Stack;", "Ljava/util/ArrayDeque;", "Ljava/util/concurrent/CopyOnWriteArrayList;",
             "Ljava/util/HashSet;", "Ljava/util/LinkedHashSet;", "Ljava/util/TreeSet;",
             "Ljava/util/concurrent/CopyOnWriteArraySet;", "Ljava/util/List;", "Ljava/util/Set;",
-            "Ljava/util/Collection;"
+            "Ljava/util/Collection;",
+            "Ljava/util/HashMap;", "Ljava/util/LinkedHashMap;", "Ljava/util/TreeMap;",
+            "Ljava/util/Hashtable;", "Ljava/util/IdentityHashMap;", "Ljava/util/WeakHashMap;",
+            "Ljava/util/concurrent/ConcurrentHashMap;", "Ljava/util/Map;"
         )
 
         private val ENTRYPOINT_NAMES = setOf(

@@ -8,6 +8,7 @@ import com.android.tools.smali.dexlib2.Opcode
 import com.android.tools.smali.dexlib2.dexbacked.DexBackedClassDef
 import com.android.tools.smali.dexlib2.dexbacked.DexBackedDexFile
 import com.android.tools.smali.dexlib2.dexbacked.DexBackedMethod
+import com.android.tools.smali.dexlib2.dexbacked.instruction.DexBackedInstruction
 import com.android.tools.smali.dexlib2.iface.Annotation
 import com.android.tools.smali.dexlib2.iface.instruction.DualReferenceInstruction
 import com.android.tools.smali.dexlib2.iface.instruction.FiveRegisterInstruction
@@ -95,11 +96,20 @@ class DexBytecodeSource private constructor(
     private val noArgInitByClass = HashMap<Int, Int>(1024)
     private val methodApproxSizeCache = HashMap<Int, Int>(1024)
     private val methodAlwaysThrowsCache = HashMap<Int, Boolean>(1024)
+    private val methodDelegatesSameSigCache = HashMap<Int, Boolean>(1024)
     private val fieldAnnotationsCache = HashMap<Long, List<IrAnnotation>>(128)
     private val proxyFactoryIfacesCache = HashMap<Int, IntArray>(16)
     private val simplestInitCache = HashMap<Int, Int>(1024)
     private val proxyFactoryCallersCache = HashMap<Int, IntArray>(16)
     private val methodsReturningClassCache = HashMap<Int, IntArray>(32)
+    private val dexSignalTables = java.util.IdentityHashMap<DexBackedDexFile, DexSignalTables>(8)
+
+    private class DexSignalTables(
+        val stringFlags: ByteArray,
+        val methodFlags: ByteArray,
+        val anyStringSignal: Boolean,
+        val anyMethodSignal: Boolean
+    )
 
     /** All DEX-defined class IDs (uniformly includes all bytecode in base + split APKs). */
     val dexClassIds: IntArray
@@ -223,13 +233,7 @@ class DexBytecodeSource private constructor(
         val m = backedMethods.getOrNull(methodId) ?: return EMPTY_PARAM_ANNOS
         val params = m.parameters
         if (params.isEmpty()) return EMPTY_PARAM_ANNOS
-        var anyNonEmpty = false
-        val out = Array(params.size) { idx ->
-            val converted = convertAnnotations(params[idx].annotations)
-            if (converted.isNotEmpty()) anyNonEmpty = true
-            converted
-        }
-        return if (anyNonEmpty) out else EMPTY_PARAM_ANNOS
+        return Array(params.size) { idx -> convertAnnotations(params[idx].annotations) }
     }
 
     /** Lazily decodes runtime-visible annotations on class [classId]. */
@@ -1105,6 +1109,81 @@ class DexBytecodeSource private constructor(
         return false
     }
 
+    private fun signalTablesFor(df: DexBackedDexFile): DexSignalTables {
+        dexSignalTables[df]?.let { return it }
+        val strSection = df.stringSection
+        val sFlags = ByteArray(strSection.size)
+        var anyStr = false
+        for (i in 0 until strSection.size) {
+            val s = strSection[i]
+            val f = when {
+                isHttpUrlLiteral(s) -> SIGNAL_HTTP_URL
+                isRelativeApiPathLiteral(s) -> SIGNAL_API_PATH
+                else -> 0
+            }
+            if (f != 0) {
+                sFlags[i] = f.toByte()
+                anyStr = true
+            }
+        }
+        val typeSection = df.typeSection
+        // Type tags: 1 = direct boot net, 2 = Proxy, 3 = direct URI/JSON, 4 = android.net.Uri
+        val typeTag = ByteArray(typeSection.size)
+        var anyTypeHit = false
+        for (i in 0 until typeSection.size) {
+            val td = typeSection[i]
+            val tag = when (td) {
+                "Ljava/net/URL;",
+                "Ljava/net/URLConnection;",
+                "Ljava/net/HttpURLConnection;",
+                "Ljavax/net/ssl/HttpsURLConnection;",
+                "Ljava/net/Socket;",
+                "Ljavax/net/ssl/SSLSocket;" -> 1
+                "Ljava/lang/reflect/Proxy;" -> 2
+                "Ljava/net/URI;",
+                "Landroid/util/JsonWriter;",
+                "Landroid/net/Uri\$Builder;" -> 3
+                "Landroid/net/Uri;" -> 4
+                else -> if (td.startsWith("Lorg/apache/http/") && !isDefinedInDex(classIdOf(td))) 1 else 0
+            }
+            if (tag != 0) {
+                typeTag[i] = tag.toByte()
+                anyTypeHit = true
+            }
+        }
+        val methSection = df.methodSection
+        val mFlags = ByteArray(methSection.size)
+        var anyMeth = false
+        if (anyTypeHit) {
+            val buf = df.buffer
+            for (i in 0 until methSection.size) {
+                val off = methSection.getOffset(i)
+                val classIdx = buf.readUshort(off)
+                if (classIdx !in typeTag.indices) continue
+                val tag = typeTag[classIdx].toInt()
+                if (tag == 0) continue
+                val f = when (tag) {
+                    1 -> SIGNAL_BOOT_NET
+                    2 -> {
+                        val nameIdx = buf.readSmallUint(off + 4)
+                        if (nameIdx in 0 until strSection.size && strSection[nameIdx] == "newProxyInstance") SIGNAL_BOOT_NET else 0
+                    }
+                    3 -> SIGNAL_URI_OR_JSON
+                    4 -> {
+                        val nameIdx = buf.readSmallUint(off + 4)
+                        if (nameIdx in 0 until strSection.size && strSection[nameIdx] == "parse") SIGNAL_URI_OR_JSON else 0
+                    }
+                    else -> 0
+                }
+                if (f != 0) {
+                    mFlags[i] = f.toByte()
+                    anyMeth = true
+                }
+            }
+        }
+        return DexSignalTables(sFlags, mFlags, anyStr, anyMeth).also { dexSignalTables[df] = it }
+    }
+
     /**
      * Pure-bytecode scheduling signal applied uniformly to all DEX methods (zero library names
      * or package filters): returns bitmask of [SIGNAL_HTTP_URL] (loads non-XML `http(s)://` literal)
@@ -1114,17 +1193,27 @@ class DexBytecodeSource private constructor(
     fun bootNetworkSignalFlags(methodId: Int): Int {
         val m = backedMethods.getOrNull(methodId) ?: return 0
         val impl = m.implementation ?: return 0
+        val df = impl.dexFile
+        val tables = signalTablesFor(df)
+        if (!tables.anyStringSignal && !tables.anyMethodSignal) return 0
+        val dataBuf = df.dataBuffer
+        val sFlags = tables.stringFlags
+        val mFlags = tables.methodFlags
+        val allMask = SIGNAL_HTTP_URL or SIGNAL_BOOT_NET or SIGNAL_URI_OR_JSON or SIGNAL_API_PATH
         var flags = 0
         for (ins in impl.instructions) {
-            when (ins.opcode) {
-                Opcode.CONST_STRING, Opcode.CONST_STRING_JUMBO -> {
-                    if ((flags and (SIGNAL_HTTP_URL or SIGNAL_API_PATH)) != (SIGNAL_HTTP_URL or SIGNAL_API_PATH)) {
-                        val s = ((ins as? ReferenceInstruction)?.reference as? StringReference)?.string ?: continue
-                        if ((flags and SIGNAL_HTTP_URL) == 0 && isHttpUrlLiteral(s)) {
-                            flags = flags or SIGNAL_HTTP_URL
-                        } else if ((flags and SIGNAL_API_PATH) == 0 && isRelativeApiPathLiteral(s)) {
-                            flags = flags or SIGNAL_API_PATH
-                        }
+            val op = ins.opcode
+            when (op) {
+                Opcode.CONST_STRING -> {
+                    if (tables.anyStringSignal && ins is DexBackedInstruction) {
+                        val idx = dataBuf.readUshort(ins.instructionStart + 2)
+                        if (idx in sFlags.indices) flags = flags or (sFlags[idx].toInt() and 0xFF)
+                    }
+                }
+                Opcode.CONST_STRING_JUMBO -> {
+                    if (tables.anyStringSignal && ins is DexBackedInstruction) {
+                        val idx = dataBuf.readSmallUint(ins.instructionStart + 2)
+                        if (idx in sFlags.indices) flags = flags or (sFlags[idx].toInt() and 0xFF)
                     }
                 }
                 Opcode.INVOKE_VIRTUAL, Opcode.INVOKE_VIRTUAL_RANGE,
@@ -1132,33 +1221,14 @@ class DexBytecodeSource private constructor(
                 Opcode.INVOKE_DIRECT, Opcode.INVOKE_DIRECT_RANGE,
                 Opcode.INVOKE_STATIC, Opcode.INVOKE_STATIC_RANGE,
                 Opcode.INVOKE_INTERFACE, Opcode.INVOKE_INTERFACE_RANGE -> {
-                    val r = (ins as? ReferenceInstruction)?.reference as? MethodReference ?: continue
-                    if ((flags and SIGNAL_BOOT_NET) == 0) {
-                        val netHit = when (r.definingClass) {
-                            "Ljava/net/URL;",
-                            "Ljava/net/URLConnection;",
-                            "Ljava/net/HttpURLConnection;",
-                            "Ljavax/net/ssl/HttpsURLConnection;",
-                            "Ljava/net/Socket;",
-                            "Ljavax/net/ssl/SSLSocket;" -> true
-                            "Ljava/lang/reflect/Proxy;" -> r.name == "newProxyInstance"
-                            else -> r.definingClass.startsWith("Lorg/apache/http/") && !isDefinedInDex(classIdOf(r.definingClass))
-                        }
-                        if (netHit) flags = flags or SIGNAL_BOOT_NET
-                    }
-                    if ((flags and SIGNAL_URI_OR_JSON) == 0) {
-                        val uriHit = when (r.definingClass) {
-                            "Ljava/net/URI;",
-                            "Landroid/util/JsonWriter;",
-                            "Landroid/net/Uri\$Builder;" -> true
-                            "Landroid/net/Uri;" -> r.name == "parse"
-                            else -> false
-                        }
-                        if (uriHit) flags = flags or SIGNAL_URI_OR_JSON
+                    if (tables.anyMethodSignal && ins is DexBackedInstruction) {
+                        val idx = dataBuf.readUshort(ins.instructionStart + 2)
+                        if (idx in mFlags.indices) flags = flags or (mFlags[idx].toInt() and 0xFF)
                     }
                 }
                 else -> Unit
             }
+            if (flags == allMask) break
         }
         return flags
     }
@@ -1202,6 +1272,47 @@ class DexBytecodeSource private constructor(
         }
         methodAlwaysThrowsCache[methodId] = sawThrow
         return sawThrow
+    }
+
+    /**
+     * Pure bytecode check: returns `true` iff [methodId] invokes a virtual/interface method with
+     * the exact same signature (`name + params + return`) as itself (e.g., delegating wrappers
+     * such as `ContextWrapper`, `DispatchedContinuation`, `SafeContinuation`, `ForwardingSink`).
+     * Used strictly for polymorphic target ordering so non-delegating leaf implementations are
+     * explored before recursive delegating wrappers without dropping any target.
+     */
+    fun methodDelegatesSameSig(methodId: Int): Boolean {
+        methodDelegatesSameSigCache[methodId]?.let { return it }
+        val impl = backedMethods.getOrNull(methodId)?.implementation ?: return false
+        val selfMeta = methods[methodId]
+        val selfName = selfMeta.name
+        val selfRet = selfMeta.returnDescriptor
+        val selfParams = selfMeta.paramDescriptors
+        var delegates = false
+        for (ins in impl.instructions) {
+            when (ins.opcode) {
+                Opcode.INVOKE_VIRTUAL, Opcode.INVOKE_VIRTUAL_RANGE,
+                Opcode.INVOKE_INTERFACE, Opcode.INVOKE_INTERFACE_RANGE -> {
+                    val r = (ins as? ReferenceInstruction)?.reference as? MethodReference ?: continue
+                    if (r.name == selfName && r.returnType == selfRet && r.parameterTypes.size == selfParams.size) {
+                        var match = true
+                        for (i in selfParams.indices) {
+                            if (r.parameterTypes[i].toString() != selfParams[i]) {
+                                match = false
+                                break
+                            }
+                        }
+                        if (match) {
+                            delegates = true
+                            break
+                        }
+                    }
+                }
+                else -> Unit
+            }
+        }
+        methodDelegatesSameSigCache[methodId] = delegates
+        return delegates
     }
 
     private fun isInvokeOpcode(op: Opcode): Boolean = when (op) {

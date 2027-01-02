@@ -56,8 +56,14 @@ object TaintBits {
     // --- Storage-root provenance (bit 33; not attacker/sensitive data) ---
     const val EXTERNAL_STORAGE_PATH: Long = 1L shl 33
 
+    // --- Security-relevant taint (excludes crypto byte-origin & sanitization flags) ---
+    const val SECURITY_TAINT_MASK: Long =
+        ATTACKER_MASK or EXTERNAL_STORAGE_DATA or SENSITIVE_DATA_MASK or
+            SENSITIVE_KEY_LITERAL or EXTERNAL_STORAGE_PATH
+
     fun hasAttackerInput(bits: Long): Boolean = (bits and ATTACKER_MASK) != 0L
     fun hasSensitiveData(bits: Long): Boolean = (bits and SENSITIVE_DATA_MASK) != 0L
+    fun hasSecurityTaint(bits: Long): Boolean = (bits and SECURITY_TAINT_MASK) != 0L
     fun byteOriginOf(bits: Long): Long = bits and BYTE_ORIGIN_MASK
 
     fun highestSensitivityTier(bits: Long): Int = when {
@@ -940,8 +946,37 @@ object DomainOps {
         return SymVal.intConst(res, taint, tags)
     }
 
+    fun isInstanceOfProxy(obj: HeapObj, targetClassId: Int, source: DexBytecodeSource): Boolean {
+        val targetDesc = source.classDescriptor(targetClassId)
+        if (targetDesc == "Ljava/lang/Object;" || targetDesc == "Ljava/lang/reflect/Proxy;") return true
+        val ifacesCsv = obj.fields["\$proxyInterfaces"]?.strVal
+        if (ifacesCsv != null && ifacesCsv.isNotEmpty()) {
+            var start = 0
+            while (start <= ifacesCsv.length) {
+                val comma = ifacesCsv.indexOf(',', start)
+                val end = if (comma < 0) ifacesCsv.length else comma
+                if (end > start) {
+                    val icid = ifacesCsv.substring(start, end).toIntOrNull()
+                    if (icid != null && icid >= 0 && source.isSubclassOfId(icid, targetClassId)) {
+                        return true
+                    }
+                }
+                if (comma < 0) break
+                start = comma + 1
+            }
+            return false
+        }
+        return obj.concreteClassId >= 0 && source.isSubclassOfId(obj.concreteClassId, targetClassId)
+    }
+
     fun evalInstanceOf(v: SymVal, targetClassId: Int, heap: PersistentIntMap<HeapObj>, source: DexBytecodeSource): SymVal {
         if (v.isDefNull) return SymVal.intConst(0L)
+        if (v.objId >= 0) {
+            val obj = heap[v.objId]
+            if (obj != null && obj.fields["\$proxyHandler"] != null) {
+                return SymVal.intConst(if (isInstanceOfProxy(obj, targetClassId, source)) 1L else 0L)
+            }
+        }
         val exactCid = when {
             v.objId >= 0 -> heap[v.objId]?.concreteClassId ?: -1
             v.exactClassId >= 0 -> v.exactClassId
@@ -1014,7 +1049,12 @@ object DomainOps {
             if (a.objId < 0 && b.objId < 0 && a.strVal != null && b.strVal != null && a.isDefNonNull && b.isDefNonNull) {
                 return if (cond == CmpCond.EQ) a.strVal == b.strVal else a.strVal != b.strVal
             }
-            if (((a.objId >= 0 && b.objId < 0 && b.strVal != null) || (b.objId >= 0 && a.objId < 0 && a.strVal != null)) &&
+            if (((a.objId >= 0 && b.objId < 0 && b.strVal != null) ||
+                    (b.objId >= 0 && a.objId < 0 && a.strVal != null) ||
+                    (a.objId >= 0 && a.classId < 0 && b.classId >= 0) ||
+                    (b.objId >= 0 && b.classId < 0 && a.classId >= 0) ||
+                    (a.strVal != null && a.classId < 0 && b.classId >= 0) ||
+                    (b.strVal != null && b.classId < 0 && a.classId >= 0)) &&
                 a.isDefNonNull && b.isDefNonNull
             ) {
                 return cond == CmpCond.NE

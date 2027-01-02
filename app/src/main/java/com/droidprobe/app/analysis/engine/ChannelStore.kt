@@ -18,6 +18,13 @@ class ChannelStore {
         val idC: Int = -1
     )
 
+    /** Heap-independent flattened list element retaining concrete class and scalar fields. */
+    data class ListEntryFact(
+        val value: SymVal,
+        val concreteClassId: Int = -1,
+        val fields: Map<String, SymVal> = emptyMap()
+    )
+
     /** Heap-independent exact value published across callbacks/components. */
     data class ChannelFact(
         val value: SymVal,
@@ -26,10 +33,13 @@ class ChannelStore {
         val flags: Int = ObjFlags.NONE,
         val mapEntries: Map<String, SymVal> = emptyMap(),
         val fields: Map<String, SymVal> = emptyMap(),
-        val listEntries: List<Pair<SymVal, Int>> = emptyList(),
+        val listEntries: List<ListEntryFact> = emptyList(),
         val hasExactList: Boolean = false,
         val cryptoAlgo: String? = null,
-        val arrayLength: Int? = null
+        val arrayLength: Int? = null,
+        val arrayElems: Map<Int, ListEntryFact> = emptyMap(),
+        val ownerTagField: String? = null,
+        val ownerTagValue: Long = 0L
     )
 
     /** Opaque continuation handle registered by [UnifiedEngine] when a path reads a channel. */
@@ -66,8 +76,10 @@ class ChannelStore {
     fun publish(
         key: ChannelKey,
         v: SymVal,
-        heap: PersistentIntMap<HeapObj>
-    ): PublishResult? = publishFact(key, flatten(v, heap))
+        heap: PersistentIntMap<HeapObj>,
+        ownerTagField: String? = null,
+        ownerTagValue: Long = 0L
+    ): PublishResult? = publishFact(key, flatten(v, heap, ownerTagField, ownerTagValue))
 
     /**
      * Publishes an already-flattened [ChannelFact] directly to [key] (used for reactive channel bridges).
@@ -183,7 +195,12 @@ class ChannelStore {
         prefChangeListenersByFile[fileName].orEmpty() + prefChangeListenersByFile["*"].orEmpty()
 
     /** Flattens a path-local [SymVal] into a self-contained heap-independent [ChannelFact]. */
-    fun flatten(v: SymVal, heap: PersistentIntMap<HeapObj>): ChannelFact {
+    fun flatten(
+        v: SymVal,
+        heap: PersistentIntMap<HeapObj>,
+        ownerTagField: String? = null,
+        ownerTagValue: Long = 0L
+    ): ChannelFact {
         val obj = if (v.objId >= 0) heap[v.objId] else null
         val t = DomainOps.combinedTaint(v, heap)
         val tags = DomainOps.combinedSourceTags(v, heap)
@@ -222,10 +239,36 @@ class ChannelStore {
         } else emptyMap()
         val flatList = if (obj != null && obj.listEntries.isNotEmpty()) {
             obj.listEntries.map { lv ->
-                val lCid = if (lv.objId >= 0) heap[lv.objId]?.concreteClassId ?: -1 else -1
-                flattenShallowVal(lv, heap) to lCid
+                val lObj = if (lv.objId >= 0) heap[lv.objId] else null
+                val lCid = lObj?.concreteClassId ?: -1
+                val lFields = if (lObj != null && lObj.fields.isNotEmpty()) {
+                    val fOut = LinkedHashMap<String, SymVal>(lObj.fields.size)
+                    for ((fk, fv) in lObj.fields) {
+                        if (fk.startsWith("$") || fv.objId >= 0) continue
+                        fOut[fk] = flattenShallowVal(fv, heap)
+                    }
+                    fOut
+                } else emptyMap()
+                ListEntryFact(flattenShallowVal(lv, heap), lCid, lFields)
             }
         } else emptyList()
+        val flatArray = if (obj != null && !obj.arrayElems.isEmpty()) {
+            val out = LinkedHashMap<Int, ListEntryFact>(obj.arrayElems.size)
+            obj.arrayElems.forEach { idx, av ->
+                val aObj = if (av.objId >= 0) heap[av.objId] else null
+                val aCid = aObj?.concreteClassId ?: -1
+                val aFields = if (aObj != null && aObj.fields.isNotEmpty()) {
+                    val fOut = LinkedHashMap<String, SymVal>(aObj.fields.size)
+                    for ((fk, fv) in aObj.fields) {
+                        if (fk.startsWith("$") || fv.objId >= 0) continue
+                        fOut[fk] = flattenShallowVal(fv, heap)
+                    }
+                    fOut
+                } else emptyMap()
+                out[idx] = ListEntryFact(flattenShallowVal(av, heap), aCid, aFields)
+            }
+            out
+        } else emptyMap()
         val hasExactList = obj != null &&
             (obj.flags and ObjFlags.FRESH_LOCAL_NEW) != 0 &&
             obj.listUnknown == null
@@ -239,7 +282,10 @@ class ChannelStore {
             listEntries = flatList,
             hasExactList = hasExactList,
             cryptoAlgo = obj?.cryptoAlgo,
-            arrayLength = obj?.arrayLength
+            arrayLength = obj?.arrayLength,
+            arrayElems = flatArray,
+            ownerTagField = ownerTagField,
+            ownerTagValue = ownerTagValue
         )
     }
 

@@ -21,18 +21,44 @@ object Hash128 {
 
     fun stringHi(s: String?): Long {
         if (s == null) return 0L
-        var h = SEED_HI xor s.length.toLong()
-        for (i in s.indices) {
-            h = (h * 0x100000001b3L) xor s[i].code.toLong()
+        val len = s.length
+        var h = SEED_HI xor len.toLong()
+        if (len <= 64) {
+            for (i in 0 until len) {
+                h = (h * 0x100000001b3L) xor s[i].code.toLong()
+            }
+        } else {
+            h = mix64(h xor (s.hashCode().toLong() * 0x9e3779b97f4a7c15uL.toLong()))
+            for (i in 0 until 24) h = (h * 0x100000001b3L) xor s[i].code.toLong()
+            val step = maxOf(1, (len - 48) / 16)
+            var pos = 24
+            for (k in 0 until 16) {
+                h = (h * 0x100000001b3L) xor s[pos].code.toLong()
+                pos += step
+            }
+            for (i in (len - 24) until len) h = (h * 0x100000001b3L) xor s[i].code.toLong()
         }
         return mix64(h)
     }
 
     fun stringLo(s: String?): Long {
         if (s == null) return 0L
-        var h = SEED_LO xor (s.length.toLong() shl 32)
-        for (i in s.indices) {
-            h = (h * 0x9e3779b185ebca87uL.toLong()) + s[i].code.toLong() + 1L
+        val len = s.length
+        var h = SEED_LO xor (len.toLong() shl 32)
+        if (len <= 64) {
+            for (i in 0 until len) {
+                h = (h * 0x9e3779b185ebca87uL.toLong()) + s[i].code.toLong() + 1L
+            }
+        } else {
+            h = mix64(h xor (s.hashCode().toLong() * 0x517cc1b727220a95L))
+            for (i in 0 until 24) h = (h * 0x9e3779b185ebca87uL.toLong()) + s[i].code.toLong() + 1L
+            val step = maxOf(1, (len - 48) / 16)
+            var pos = 24
+            for (k in 0 until 16) {
+                h = (h * 0x9e3779b185ebca87uL.toLong()) + s[pos].code.toLong() + 1L
+                pos += step
+            }
+            for (i in (len - 24) until len) h = (h * 0x9e3779b185ebca87uL.toLong()) + s[i].code.toLong() + 1L
         }
         return mix64(h)
     }
