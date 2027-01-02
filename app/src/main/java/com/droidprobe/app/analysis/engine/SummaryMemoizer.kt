@@ -110,10 +110,12 @@ internal object SummaryMemoizer {
         val entryNextAllocId: Int,
         val entryChannelHops: Int,
         val initialThisFields: Map<String, SymVal>,
-        val entryInitClasses: Set<Int>,
+        val entryInitClasses: PersistentIntMap<Unit>,
         val entryCryptoState: PathCryptoState = PathCryptoState.EMPTY
     ) {
         var uncacheable: Boolean = false
+        var forkedOrPending: Boolean = false
+        var isCompleteSinglePure: Boolean = false
         val dispatchedVirtualSigs = HashMap<Int, Int>(4)
         val instanceOfChecks = HashMap<Int, Boolean>(2)
         val writtenStaticFids = HashSet<Int>(4)
@@ -566,7 +568,7 @@ internal object SummaryMemoizer {
         returnVal: SymVal,
         heap: PersistentIntMap<HeapObj>,
         statics: PersistentIntMap<SymVal>,
-        initClasses: Set<Int>
+        initClasses: PersistentIntMap<Unit>
     ): MethodReturnSummary? {
         val thisFieldsWritten = HashMap<String, SymVal>()
         if (entry.thisObjId >= 0) {
@@ -600,7 +602,7 @@ internal object SummaryMemoizer {
         val instKeys = entry.instanceOfChecks.keys.toIntArray().also { it.sort() }
         val instVals = BooleanArray(instKeys.size) { entry.instanceOfChecks[instKeys[it]]!! }
         val newlyInit = ArrayList<Int>(4)
-        for (c in initClasses) {
+        initClasses.forEach { c, _ ->
             if (c !in entry.entryInitClasses) newlyInit.add(c)
         }
         val initArr = newlyInit.toIntArray().also { it.sort() }

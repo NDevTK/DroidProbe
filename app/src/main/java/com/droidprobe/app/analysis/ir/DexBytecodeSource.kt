@@ -73,6 +73,7 @@ class DexBytecodeSource private constructor(
     private val classAnnotationsCache = HashMap<Int, List<IrAnnotation>>(128)
     private val annotationDefaultsCache = HashMap<Int, Map<String, Any?>>(64)
     private val methodThrowsCache = HashMap<Int, Array<String>>(128)
+    private val classGenericSigCache = HashMap<Int, String>(128)
     private val methodGenericSigCache = HashMap<Int, String>(128)
     private val fieldGenericSigCache = HashMap<Long, String>(128)
 
@@ -290,6 +291,15 @@ class DexBytecodeSource private constructor(
         val result = out?.toTypedArray() ?: EMPTY_STRINGS
         methodThrowsCache[methodId] = result
         return result
+    }
+
+    /** Lazily decodes JVMS class generic signature from `dalvik.annotation.Signature` on class [classId]. */
+    fun classGenericSignature(classId: Int): String? {
+        classGenericSigCache[classId]?.let { return it.ifEmpty { null } }
+        val cls = backedClasses.getOrNull(classId)
+        val sig = if (cls != null) extractDalvikSignature(cls.annotations) else null
+        classGenericSigCache[classId] = sig ?: ""
+        return sig
     }
 
     /** Lazily decodes JVMS generic signature from `dalvik.annotation.Signature` on method [methodId]. */

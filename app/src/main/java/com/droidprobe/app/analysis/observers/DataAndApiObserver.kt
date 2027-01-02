@@ -101,20 +101,6 @@ class DataAndApiObserver(
         val bodyExamples: LinkedHashSet<String> = LinkedHashSet()
     )
 
-    private class PendingHttpBuilder {
-        var httpMethod: String? = null
-        var hasBody: Boolean = false
-        val queryParams = LinkedHashSet<String>()
-        val headerParams = LinkedHashSet<String>()
-        val queryParamExamples = LinkedHashMap<String, LinkedHashSet<String>>()
-        val headerParamExamples = LinkedHashMap<String, LinkedHashSet<String>>()
-        val bodyParams = LinkedHashSet<String>()
-        val bodyParamExamples = LinkedHashMap<String, LinkedHashSet<String>>()
-        val bodyParamTypes = LinkedHashMap<String, String>()
-        var bodyContentType: String? = null
-        val bodyExamples = LinkedHashSet<String>()
-    }
-
     private val rawContentUris = LinkedHashSet<String>()
     private val deepLinkUriStrings = LinkedHashSet<String>()
     private val allUrlStrings = LinkedHashSet<String>()
@@ -131,8 +117,6 @@ class DataAndApiObserver(
     private val crudEntries = LinkedHashMap<Triple<Int, String, String?>, MutableCrudEntry>()
 
     private val dynamicHttpEndpoints = LinkedHashMap<HttpEndpointKey, MutableHttpEndpoint>()
-    private val endpointByBuilderKey = HashMap<Long, MutableHttpEndpoint>()
-    private val pendingByBuilderKey = HashMap<Long, PendingHttpBuilder>()
     private var exampleDiscoveryCount = 0
     private val sensitiveByValue = LinkedHashMap<String, SensitiveString>()
     private val keyAssociatedUrls = HashMap<String, LinkedHashSet<String>>()
@@ -268,13 +252,7 @@ class DataAndApiObserver(
                     providerEntries.putIfAbsent(key, MutableProviderEntry(auth, u, null, callerDesc, callerMethodName))
                 } else if (isValidHttpUrl(u)) {
                     allUrlStrings.add(u)
-                    val ep = recordHttpEndpoint(u, null, callerDesc, callerMethodName, "Uri")
-                    val recvId = ev.args.firstOrNull()?.objId ?: -1
-                    if (dc == "Landroid/net/Uri\$Builder;" && recvId >= 0) {
-                        pendingByBuilderKey.remove(builderKey(ev.callerMethodId, recvId))?.let {
-                            mergePendingIntoEndpoint(it, ep)
-                        }
-                    }
+                    recordHttpEndpoint(u, null, callerDesc, callerMethodName, "Uri")
                     linkKeysInString(u, u)
                 } else if ("://" in u) {
                     val scheme = u.substringBefore("://")
@@ -287,17 +265,6 @@ class DataAndApiObserver(
                         )
                     }
                 }
-            }
-            return
-        }
-        if (dc == "Landroid/net/Uri\$Builder;" && mn == "appendQueryParameter") {
-            val qk = DomainOps.stringOf(ev.args.getOrNull(1), ev.heap)
-            val qv = DomainOps.stringOf(ev.args.getOrNull(2), ev.heap)
-            val recvId = ev.args.firstOrNull()?.objId ?: -1
-            if (!qk.isNullOrBlank() && recvId >= 0) {
-                val p = pendingByBuilderKey.getOrPut(builderKey(ev.callerMethodId, recvId)) { PendingHttpBuilder() }
-                p.queryParams.add(qk)
-                if (!qv.isNullOrBlank()) p.queryParamExamples.getOrPut(qk) { LinkedHashSet() }.add(qv)
             }
             return
         }
@@ -385,8 +352,6 @@ class DataAndApiObserver(
         }
 
         // 6. Bootclasspath URL / URI / HttpURLConnection / Socket HTTP wire / legacy org.apache.http
-        val recvOid = ev.args.firstOrNull()?.objId ?: -1
-        val bKey = if (recvOid >= 0) builderKey(ev.callerMethodId, recvOid) else -1L
         if ((dc == "Ljava/net/URL;" && mn == "<init>") ||
             (dc == "Ljava/net/URI;" && (mn == "<init>" || mn == "create" || mn == "resolve"))
         ) {
@@ -398,17 +363,13 @@ class DataAndApiObserver(
             }
             if (u != null && isValidHttpUrl(u)) {
                 allUrlStrings.add(u)
-                val ep = recordHttpEndpoint(
+                recordHttpEndpoint(
                     fullUrl = u,
                     httpMethod = null,
                     sourceClass = callerDesc,
                     methodName = callerMethodName,
                     sourceType = if (dc == "Ljava/net/URI;") "URI" else "HttpURLConnection"
                 )
-                if (bKey >= 0L) {
-                    endpointByBuilderKey[bKey] = ep
-                    pendingByBuilderKey.remove(bKey)?.let { mergePendingIntoEndpoint(it, ep) }
-                }
                 linkKeysInString(u, u)
             }
             return
@@ -557,42 +518,6 @@ class DataAndApiObserver(
         if (paramSide.extraOwnerClassId < 0) return
         if (paramSide.sourceTags.none { it.startsWith("Uri.getQueryParameter") }) return
         queryParamValuesByClassKey.getOrPut(paramSide.extraOwnerClassId to key) { LinkedHashSet() }.add(s)
-    }
-
-    private fun builderKey(callerMethodId: Int, recvObjId: Int): Long =
-        (callerMethodId.toLong() shl 32) or (recvObjId.toLong() and 0xFFFFFFFFL)
-
-    private fun mergePendingIntoEndpoint(pending: PendingHttpBuilder, ep: MutableHttpEndpoint) {
-        if (ep.httpMethod == null && pending.httpMethod != null) ep.httpMethod = pending.httpMethod
-        if (pending.hasBody) ep.hasBody = true
-        if (ep.bodyContentType == null && pending.bodyContentType != null) ep.bodyContentType = pending.bodyContentType
-        ep.queryParams.addAll(pending.queryParams)
-        ep.headerParams.addAll(pending.headerParams)
-        ep.bodyParams.addAll(pending.bodyParams)
-        for ((k, vals) in pending.queryParamExamples) {
-            val dest = ep.queryParamExamples.getOrPut(k) { LinkedHashSet() }
-            for (v in vals) if (dest.add(v)) exampleDiscoveryCount++
-        }
-        for ((k, vals) in pending.headerParamExamples) {
-            val dest = ep.headerParamExamples.getOrPut(k) { LinkedHashSet() }
-            for (v in vals) {
-                if (dest.add(v)) exampleDiscoveryCount++
-                linkKeysInString(v, ep.fullUrl)
-            }
-        }
-        for ((k, vals) in pending.bodyParamExamples) {
-            val dest = ep.bodyParamExamples.getOrPut(k) { LinkedHashSet() }
-            for (v in vals) {
-                if (dest.add(v)) exampleDiscoveryCount++
-                linkKeysInString(v, ep.fullUrl)
-            }
-        }
-        for ((k, t) in pending.bodyParamTypes) {
-            ep.bodyParamTypes.putIfAbsent(k, t)
-        }
-        for (b in pending.bodyExamples) {
-            if (ep.bodyExamples.size < 5 && ep.bodyExamples.add(b)) exampleDiscoveryCount++
-        }
     }
 
     private fun recordHttpEndpoint(

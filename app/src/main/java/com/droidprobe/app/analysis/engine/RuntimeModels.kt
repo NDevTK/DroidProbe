@@ -323,6 +323,19 @@ class RuntimeModels(
     }
 
     private class CallCtx(
+        val callerMethodId: Int,
+        val callerClassId: Int,
+        val rootMethodId: Int,
+        val rootClassId: Int,
+        val instrIdx: Int,
+        val dc: String,
+        val mn: String,
+        val params: Array<String>,
+        val retDesc: String,
+        val isStaticInvoke: Boolean,
+        val args: List<SymVal>,
+        val emitSinks: Boolean,
+        val allocSiteId: () -> Int,
         var heap: PersistentIntMap<HeapObj>,
         var statics: PersistentIntMap<SymVal>,
         var crypto: PathCryptoState,
@@ -395,6 +408,107 @@ class RuntimeModels(
         }
     }
 
+    private fun emitOne(ctx: CallCtx, ret: SymVal): ModelOutcome {
+        if (ctx.throwsClassId >= 0) {
+            emitEvent(
+                ObserverEvent.InvokeEvent(
+                    ctx.callerMethodId, ctx.callerClassId, ctx.rootMethodId, ctx.rootClassId, ctx.instrIdx,
+                    ctx.dc, ctx.mn, ctx.params, ctx.retDesc, ctx.args, ctx.heap, SymVal.UNKNOWN, ctx.emitSinks, ctx.crypto
+                )
+            )
+            return ModelOutcome.Throws(ctx.throwsClassId, ctx.heap, ctx.statics, ctx.crypto)
+        }
+        emitEvent(
+            ObserverEvent.InvokeEvent(
+                ctx.callerMethodId, ctx.callerClassId, ctx.rootMethodId, ctx.rootClassId, ctx.instrIdx,
+                ctx.dc, ctx.mn, ctx.params, ctx.retDesc, ctx.args, ctx.heap, ret, ctx.emitSinks, ctx.crypto
+            )
+        )
+        return ModelOutcome.Handled(
+            returnVals = listOf(ret),
+            heap = ctx.heap,
+            statics = ctx.statics,
+            cryptoState = ctx.crypto,
+            publishedChannels = ctx.publishedOrEmpty,
+            readChannelKeys = ctx.readKeysOrEmpty,
+            readBaseTaint = ctx.readBaseTaint,
+            readBaseTag = ctx.readBaseTag,
+            readExtraKey = ctx.readExtraKey,
+            readOwnerClassId = ctx.readOwnerClassId,
+            readAsIncomingParcelable = ctx.readAsIncomingParcelable,
+            wakeupPrefListeners = ctx.wakeupPrefListenersOrEmpty,
+            registeredDynamicReceiverClassId = ctx.registeredDynamicReceiverClassId,
+            registeredJsBridgeClassId = ctx.registeredJsBridgeClassId,
+            registeredJsBridgeObjId = ctx.registeredJsBridgeObjId,
+            registeredLifecycleCallbackClassId = ctx.registeredLifecycleCallbackClassId,
+            registeredLifecycleCallbackObjId = ctx.registeredLifecycleCallbackObjId,
+            registeredCallbacks = ctx.registeredCallbacksOrEmpty,
+            mayThrow = ctx.mayThrow,
+            mayThrowArrayOob = ctx.mayThrowArrayOob,
+            channelBridges = ctx.channelBridgesOrEmpty,
+            attachedFragments = ctx.attachedFragmentsOrEmpty,
+            registeredProxies = ctx.registeredProxiesOrEmpty
+        )
+    }
+
+    private fun emitMany(ctx: CallCtx, rets: List<SymVal>): ModelOutcome.Handled {
+        val list = if (rets.isEmpty()) listOf(SymVal.UNKNOWN) else rets
+        emitEvent(
+            ObserverEvent.InvokeEvent(
+                ctx.callerMethodId, ctx.callerClassId, ctx.rootMethodId, ctx.rootClassId, ctx.instrIdx,
+                ctx.dc, ctx.mn, ctx.params, ctx.retDesc, ctx.args, ctx.heap, list.first(), ctx.emitSinks, ctx.crypto
+            )
+        )
+        return ModelOutcome.Handled(
+            returnVals = list,
+            heap = ctx.heap,
+            statics = ctx.statics,
+            cryptoState = ctx.crypto,
+            publishedChannels = ctx.publishedOrEmpty,
+            readChannelKeys = ctx.readKeysOrEmpty,
+            readBaseTaint = ctx.readBaseTaint,
+            readBaseTag = ctx.readBaseTag,
+            readExtraKey = ctx.readExtraKey,
+            readOwnerClassId = ctx.readOwnerClassId,
+            readAsIncomingParcelable = ctx.readAsIncomingParcelable,
+            wakeupPrefListeners = ctx.wakeupPrefListenersOrEmpty,
+            registeredDynamicReceiverClassId = ctx.registeredDynamicReceiverClassId,
+            registeredJsBridgeClassId = ctx.registeredJsBridgeClassId,
+            registeredJsBridgeObjId = ctx.registeredJsBridgeObjId,
+            registeredLifecycleCallbackClassId = ctx.registeredLifecycleCallbackClassId,
+            registeredLifecycleCallbackObjId = ctx.registeredLifecycleCallbackObjId,
+            registeredCallbacks = ctx.registeredCallbacksOrEmpty,
+            mayThrow = ctx.mayThrow,
+            mayThrowArrayOob = ctx.mayThrowArrayOob,
+            channelBridges = ctx.channelBridgesOrEmpty,
+            attachedFragments = ctx.attachedFragmentsOrEmpty,
+            registeredProxies = ctx.registeredProxiesOrEmpty
+        )
+    }
+
+    private fun emitReflectHandled(
+        ctx: CallCtx,
+        ret: SymVal,
+        mayThrow: Boolean = true,
+        initClassId: Int = -1
+    ): ModelOutcome.Handled {
+        emitEvent(
+            ObserverEvent.InvokeEvent(
+                ctx.callerMethodId, ctx.callerClassId, ctx.rootMethodId, ctx.rootClassId, ctx.instrIdx,
+                ctx.dc, ctx.mn, ctx.params, ctx.retDesc, ctx.args, ctx.heap, ret, ctx.emitSinks
+            )
+        )
+        return ModelOutcome.Handled(
+            returnVals = listOf(ret),
+            heap = ctx.heap,
+            statics = ctx.statics,
+            cryptoState = ctx.crypto,
+            mayThrow = mayThrow,
+            registeredProxies = ctx.registeredProxiesOrEmpty,
+            initClassId = initClassId
+        )
+    }
+
     internal fun modelBootclasspathSpecific(
         callerMethodId: Int,
         callerClassId: Int,
@@ -413,85 +527,11 @@ class RuntimeModels(
         emitSinks: Boolean,
         allocSiteId: () -> Int
     ): ModelOutcome? {
-        val ctx = CallCtx(heap, statics, cryptoState)
-
-        fun emitOne(ret: SymVal): ModelOutcome {
-            if (ctx.throwsClassId >= 0) {
-                emitEvent(
-                    ObserverEvent.InvokeEvent(
-                        callerMethodId, callerClassId, rootMethodId, rootClassId, instrIdx,
-                        dc, mn, params, retDesc, args, ctx.heap, SymVal.UNKNOWN, emitSinks, ctx.crypto
-                    )
-                )
-                return ModelOutcome.Throws(ctx.throwsClassId, ctx.heap, ctx.statics, ctx.crypto)
-            }
-            emitEvent(
-                ObserverEvent.InvokeEvent(
-                    callerMethodId, callerClassId, rootMethodId, rootClassId, instrIdx,
-                    dc, mn, params, retDesc, args, ctx.heap, ret, emitSinks, ctx.crypto
-                )
-            )
-            return ModelOutcome.Handled(
-                returnVals = listOf(ret),
-                heap = ctx.heap,
-                statics = ctx.statics,
-                cryptoState = ctx.crypto,
-                publishedChannels = ctx.publishedOrEmpty,
-                readChannelKeys = ctx.readKeysOrEmpty,
-                readBaseTaint = ctx.readBaseTaint,
-                readBaseTag = ctx.readBaseTag,
-                readExtraKey = ctx.readExtraKey,
-                readOwnerClassId = ctx.readOwnerClassId,
-                readAsIncomingParcelable = ctx.readAsIncomingParcelable,
-                wakeupPrefListeners = ctx.wakeupPrefListenersOrEmpty,
-                registeredDynamicReceiverClassId = ctx.registeredDynamicReceiverClassId,
-                registeredJsBridgeClassId = ctx.registeredJsBridgeClassId,
-                registeredJsBridgeObjId = ctx.registeredJsBridgeObjId,
-                registeredLifecycleCallbackClassId = ctx.registeredLifecycleCallbackClassId,
-                registeredLifecycleCallbackObjId = ctx.registeredLifecycleCallbackObjId,
-                registeredCallbacks = ctx.registeredCallbacksOrEmpty,
-                mayThrow = ctx.mayThrow,
-                mayThrowArrayOob = ctx.mayThrowArrayOob,
-                channelBridges = ctx.channelBridgesOrEmpty,
-                attachedFragments = ctx.attachedFragmentsOrEmpty,
-                registeredProxies = ctx.registeredProxiesOrEmpty
-            )
-        }
-
-        fun emitMany(rets: List<SymVal>): ModelOutcome.Handled {
-            val list = if (rets.isEmpty()) listOf(SymVal.UNKNOWN) else rets
-            emitEvent(
-                ObserverEvent.InvokeEvent(
-                    callerMethodId, callerClassId, rootMethodId, rootClassId, instrIdx,
-                    dc, mn, params, retDesc, args, ctx.heap, list.first(), emitSinks, ctx.crypto
-                )
-            )
-            return ModelOutcome.Handled(
-                returnVals = list,
-                heap = ctx.heap,
-                statics = ctx.statics,
-                cryptoState = ctx.crypto,
-                publishedChannels = ctx.publishedOrEmpty,
-                readChannelKeys = ctx.readKeysOrEmpty,
-                readBaseTaint = ctx.readBaseTaint,
-                readBaseTag = ctx.readBaseTag,
-                readExtraKey = ctx.readExtraKey,
-                readOwnerClassId = ctx.readOwnerClassId,
-                readAsIncomingParcelable = ctx.readAsIncomingParcelable,
-                wakeupPrefListeners = ctx.wakeupPrefListenersOrEmpty,
-                registeredDynamicReceiverClassId = ctx.registeredDynamicReceiverClassId,
-                registeredJsBridgeClassId = ctx.registeredJsBridgeClassId,
-                registeredJsBridgeObjId = ctx.registeredJsBridgeObjId,
-                registeredLifecycleCallbackClassId = ctx.registeredLifecycleCallbackClassId,
-                registeredLifecycleCallbackObjId = ctx.registeredLifecycleCallbackObjId,
-                registeredCallbacks = ctx.registeredCallbacksOrEmpty,
-                mayThrow = ctx.mayThrow,
-                mayThrowArrayOob = ctx.mayThrowArrayOob,
-                channelBridges = ctx.channelBridgesOrEmpty,
-                attachedFragments = ctx.attachedFragmentsOrEmpty,
-                registeredProxies = ctx.registeredProxiesOrEmpty
-            )
-        }
+        val ctx = CallCtx(
+            callerMethodId, callerClassId, rootMethodId, rootClassId, instrIdx,
+            dc, mn, params, retDesc, isStaticInvoke, args, emitSinks, allocSiteId,
+            heap, statics, cryptoState
+        )
 
         // ==================== 0. O(1) Hot Bootclasspath Dispatch ====================
         if (!isStaticInvoke && mn == "clone" && params.isEmpty()) {
@@ -500,41 +540,92 @@ class RuntimeModels(
             if (srcObj != null) {
                 val id = allocSiteId()
                 ctx.heap = ctx.heap.put(id, srcObj.copy())
-                return emitOne(SymVal.obj(id, srcObj.taint).copy(sourceTags = srcObj.sourceTags))
+                return emitOne(ctx, SymVal.obj(id, srcObj.taint).copy(sourceTags = srcObj.sourceTags))
             }
-            return emitOne(recv ?: SymVal.UNKNOWN)
+            return emitOne(ctx, recv ?: SymVal.UNKNOWN)
         }
         when (dc) {
             "Ljava/lang/String;", "Ljava/lang/CharSequence;" -> {
-                modelString(callerMethodId, callerClassId, mn, isStaticInvoke, params, args, ctx, allocSiteId)?.let { return emitOne(it) }
+                modelString(callerMethodId, callerClassId, mn, isStaticInvoke, params, args, ctx, allocSiteId)?.let { return emitOne(ctx, it) }
             }
             "Ljava/lang/StringBuilder;", "Ljava/lang/StringBuffer;" -> {
-                modelStringBuilder(dc, mn, params, args, ctx, allocSiteId)?.let { return emitOne(it) }
+                modelStringBuilder(dc, mn, params, args, ctx, allocSiteId)?.let { return emitOne(ctx, it) }
+            }
+            "Ljava/lang/Object;" -> {
+                modelObjectCore(ctx)?.let { return it }
             }
             "Ljava/lang/Integer;", "Ljava/lang/Long;", "Ljava/lang/Boolean;", "Ljava/lang/Character;",
-            "Ljava/lang/Byte;", "Ljava/lang/Short;", "Ljava/lang/Float;", "Ljava/lang/Double;",
-            "Ljava/lang/Math;", "Ljava/lang/StrictMath;", "Ljava/lang/System;" -> {
-                modelBoxedMathArraySystem(dc, mn, isStaticInvoke, params, args, ctx, allocSiteId, ::emitOne)?.let { return it }
+            "Ljava/lang/Byte;", "Ljava/lang/Short;", "Ljava/lang/Float;", "Ljava/lang/Double;" -> {
+                modelBoxedPrimitives(ctx)?.let { return it }
+            }
+            "Ljava/lang/Math;", "Ljava/lang/StrictMath;", "Ljava/lang/System;",
+            "Ljava/lang/reflect/Array;", "Ljava/lang/Runtime;" -> {
+                modelMathArraySystem(ctx)?.let { return it }
             }
             "Ljava/util/HashMap;", "Ljava/util/LinkedHashMap;", "Ljava/util/TreeMap;", "Ljava/util/Map;",
             "Ljava/util/concurrent/ConcurrentHashMap;", "Ljava/util/Hashtable;", "Ljava/util/IdentityHashMap;",
             "Ljava/util/WeakHashMap;", "Ljava/util/AbstractMap;", "Ljava/util/SortedMap;",
             "Ljava/util/NavigableMap;", "Ljava/util/concurrent/ConcurrentMap;" -> {
-                modelMap(mn, params, args, ctx, allocSiteId)?.let { return emitMany(it) }
+                modelMap(mn, params, args, ctx, allocSiteId)?.let { return emitMany(ctx, it) }
             }
             "Ljava/util/ArrayList;", "Ljava/util/LinkedList;", "Ljava/util/List;",
             "Ljava/util/HashSet;", "Ljava/util/LinkedHashSet;", "Ljava/util/TreeSet;",
             "Ljava/util/Set;", "Ljava/util/Collection;", "Ljava/util/ArrayDeque;",
             "Ljava/util/Vector;", "Ljava/util/Stack;", "Ljava/util/AbstractList;",
             "Ljava/util/AbstractSet;", "Ljava/util/AbstractCollection;" -> {
-                modelList(dc, mn, params, args, ctx, allocSiteId, ::emitMany)?.let { return it }
+                modelList(ctx)?.let { return it }
+            }
+            "Ljava/util/Arrays;" -> {
+                modelArrays(ctx)?.let { return it }
+            }
+            "Ljava/util/Collections;" -> {
+                modelCollections(ctx)?.let { return it }
+            }
+            "Ljava/nio/ByteBuffer;", "Ljava/nio/CharBuffer;" -> {
+                modelByteBuffer(dc, mn, args, ctx, allocSiteId)?.let { return emitOne(ctx, it) }
+            }
+            "Landroid/content/Intent;" -> {
+                modelIntent(rootClassId, callerClassId, mn, params, retDesc, args, ctx, allocSiteId)?.let { return emitOne(ctx, it) }
+            }
+            "Landroid/os/Bundle;", "Landroid/os/BaseBundle;" -> {
+                modelBundle(rootClassId, callerMethodId, callerClassId, mn, retDesc, args, ctx, allocSiteId)?.let { return emitOne(ctx, it) }
+            }
+            "Landroid/net/Uri;", "Landroid/net/Uri\$Builder;" -> {
+                modelUri(callerClassId, dc, mn, args, ctx, allocSiteId)?.let { return emitOne(ctx, it) }
+            }
+            "Ljava/lang/Class;", "Ljava/lang/ClassLoader;",
+            "Ldalvik/system/DexClassLoader;", "Ldalvik/system/PathClassLoader;",
+            "Ljava/lang/reflect/Method;", "Ljava/lang/reflect/Field;",
+            "Ljava/lang/reflect/Constructor;", "Ljava/lang/reflect/Proxy;",
+            "Ljava/lang/reflect/AccessibleObject;", "Ljava/lang/reflect/Modifier;",
+            "Ljava/lang/reflect/Executable;",
+            "Ljava/lang/reflect/Type;", "Ljava/lang/reflect/ParameterizedType;",
+            "Ljava/lang/reflect/GenericArrayType;", "Ljava/lang/reflect/TypeVariable;",
+            "Ljava/lang/reflect/WildcardType;" -> {
+                modelReflection(ctx)?.let { return it }
+            }
+            "Ljava/util/regex/Pattern;", "Ljava/util/regex/Matcher;" -> {
+                modelRegex(ctx)?.let { return it }
             }
         }
 
-        // ==================== 3. Object, Enum & Boxed Primitives ====================
+        return modelBootclasspathEnumsAndTime(ctx)
+            ?: modelBootclasspathUtil(ctx)
+            ?: modelBootclasspathAndroidCore(ctx)
+            ?: modelBootclasspathAndroidComponents(ctx)
+            ?: modelBootclasspathMisc(ctx)
+    }
+
+    private fun modelObjectCore(ctx: CallCtx): ModelOutcome? {
+        val dc = ctx.dc
+        val mn = ctx.mn
+        val isStaticInvoke = ctx.isStaticInvoke
+        val args = ctx.args
+        val callerMethodId = ctx.callerMethodId
+        val callerClassId = ctx.callerClassId
         if (dc == "Ljava/lang/Object;" && mn == "<init>") {
             ctx.mayThrow = false
-            return emitOne(SymVal.UNKNOWN)
+            return emitOne(ctx, SymVal.UNKNOWN)
         }
         if (dc == "Ljava/lang/Object;" && mn == "getClass" && args.isNotEmpty()) {
             ctx.mayThrow = false
@@ -544,7 +635,7 @@ class RuntimeModels(
                 recv.strVal != null -> source.classIdOf("Ljava/lang/String;")
                 else -> -1
             }
-            return emitOne(if (cid >= 0) SymVal.classConst(cid) else SymVal.NON_NULL_UNKNOWN)
+            return emitOne(ctx, if (cid >= 0) SymVal.classConst(cid) else SymVal.NON_NULL_UNKNOWN)
         }
         if (dc == "Ljava/lang/Object;" && mn == "toString" && !isStaticInvoke && args.isNotEmpty()) {
             val recv = args[0]
@@ -563,17 +654,17 @@ class RuntimeModels(
             val s = DomainOps.stringOf(recv, ctx.heap) ?: formatObjectToString(recv, ctx.heap)
             val out = if (s != null) SymVal.strConst(s, t).copy(sourceTags = tags)
             else SymVal(nullness = Nullness.NON_NULL, exactClassId = source.classIdOf("Ljava/lang/String;"), taint = t, sourceTags = tags)
-            return emitOne(out.withExtraProvenance(recv.extraKeyTag, recv.extraOwnerClassId))
+            return emitOne(ctx, out.withExtraProvenance(recv.extraKeyTag, recv.extraOwnerClassId))
         }
         if (dc == "Ljava/lang/Object;" && mn == "hashCode" && !isStaticInvoke && args.isNotEmpty()) {
             val recv = args[0]
             if (recv.isDefNonNull) ctx.mayThrow = false
             val s = DomainOps.exactStringOf(recv, ctx.heap)
-            if (s != null) return emitOne(SymVal.intConst(s.hashCode().toLong()))
+            if (s != null) return emitOne(ctx, SymVal.intConst(s.hashCode().toLong()))
             val obj = if (recv.objId >= 0) ctx.heap[recv.objId] else null
-            obj?.fields?.get("\$typeKey")?.strVal?.let { return emitOne(SymVal.intConst(it.hashCode().toLong())) }
-            if (recv.classId >= 0) return emitOne(SymVal.intConst(source.classDescriptor(recv.classId).hashCode().toLong()))
-            return emitOne(SymVal.INT_UNKNOWN)
+            obj?.fields?.get("\$typeKey")?.strVal?.let { return emitOne(ctx, SymVal.intConst(it.hashCode().toLong())) }
+            if (recv.classId >= 0) return emitOne(ctx, SymVal.intConst(source.classDescriptor(recv.classId).hashCode().toLong()))
+            return emitOne(ctx, SymVal.INT_UNKNOWN)
         }
         if (dc == "Ljava/lang/Object;" && mn == "equals" && args.size >= 2) {
             val a0 = args[0]
@@ -590,212 +681,20 @@ class RuntimeModels(
             val tk1 = o1?.fields?.get("\$typeKey")?.strVal
             if (tk0 != null) {
                 val eq = if (a1.isDefNull) false else if (tk1 != null) tk0 == tk1 else if (o1 != null || a1.classId >= 0 || a1.strVal != null) false else null
-                if (eq != null) return emitOne(SymVal.intConst(if (eq) 1L else 0L))
+                if (eq != null) return emitOne(ctx, SymVal.intConst(if (eq) 1L else 0L))
             }
             val eq = evalExactEquals(a0, a1, ctx.heap, nullSafe = false)
-            return emitOne(if (eq != null) SymVal.intConst(if (eq) 1L else 0L) else SymVal.BOOL_UNKNOWN)
+            return emitOne(ctx, if (eq != null) SymVal.intConst(if (eq) 1L else 0L) else SymVal.BOOL_UNKNOWN)
         }
-        if (dc == "Ljava/lang/Comparable;" && mn == "compareTo" && args.size >= 2) {
-            val a0 = args[0]
-            val a1 = args[1]
-            val o0 = a0.objId.takeIf { it >= 0 }?.let { ctx.heap[it]?.fields?.get("\$enumOrdinal")?.intVal }
-            val o1 = a1.objId.takeIf { it >= 0 }?.let { ctx.heap[it]?.fields?.get("\$enumOrdinal")?.intVal }
-            if (o0 != null && o1 != null) return emitOne(SymVal.intConst(o0 - o1))
-            val s0 = DomainOps.exactStringOf(a0, ctx.heap)
-            val s1 = DomainOps.exactStringOf(a1, ctx.heap)
-            if (s0 != null && s1 != null) return emitOne(SymVal.intConst(s0.compareTo(s1).toLong()))
-            val i0 = a0.intVal ?: a0.objId.takeIf { it >= 0 }?.let { ctx.heap[it]?.fields?.get("\$val")?.intVal }
-            val i1 = a1.intVal ?: a1.objId.takeIf { it >= 0 }?.let { ctx.heap[it]?.fields?.get("\$val")?.intVal }
-            if (i0 != null && i1 != null) return emitOne(SymVal.intConst(i0.compareTo(i1).toLong()))
-            return emitOne(SymVal.INT_UNKNOWN)
-        }
-        if (dc == "Ljava/lang/Enum;") {
-            when (mn) {
-                "<init>" -> {
-                    ctx.mayThrow = false
-                    if (args.size >= 3 && args[0].objId >= 0) {
-                        ctx.updateObj(args[0].objId) {
-                            it.copy(fields = it.fields + ("\$enumName" to args[1]) + ("\$enumOrdinal" to args[2]))
-                        }
-                    }
-                    return emitOne(SymVal.UNKNOWN)
-                }
-                "ordinal" -> {
-                    ctx.mayThrow = false
-                    val ord = args.firstOrNull()?.objId?.takeIf { it >= 0 }?.let { ctx.heap[it]?.fields?.get("\$enumOrdinal") }
-                    return emitOne(ord ?: SymVal.INT_UNKNOWN)
-                }
-                "name", "toString" -> {
-                    ctx.mayThrow = false
-                    val nm = args.firstOrNull()?.objId?.takeIf { it >= 0 }?.let { ctx.heap[it]?.fields?.get("\$enumName") }
-                    return emitOne(nm ?: SymVal.NON_NULL_UNKNOWN)
-                }
-                "compareTo" -> {
-                    if (args.size >= 2) {
-                        val o0 = args[0].objId.takeIf { it >= 0 }?.let { ctx.heap[it]?.fields?.get("\$enumOrdinal")?.intVal }
-                        val o1 = args[1].objId.takeIf { it >= 0 }?.let { ctx.heap[it]?.fields?.get("\$enumOrdinal")?.intVal }
-                        if (o0 != null && o1 != null) return emitOne(SymVal.intConst(o0 - o1))
-                    }
-                    return emitOne(SymVal.INT_UNKNOWN)
-                }
-                "equals" -> {
-                    ctx.mayThrow = false
-                    if (args.size >= 2) {
-                        val eq = evalExactEquals(args[0], args[1], ctx.heap, nullSafe = false)
-                        if (eq != null) return emitOne(SymVal.intConst(if (eq) 1L else 0L))
-                    }
-                    return emitOne(SymVal.INT_UNKNOWN)
-                }
-            }
-        }
-        if (dc.startsWith("L") && (mn == "values" || mn == "valueOf" || mn == "name" || mn == "ordinal" || mn == "toString" || mn == "compareTo" || mn == "equals")) {
-            val bootEnumConsts = if (!source.isDefinedInDex(source.classIdOf(dc))) resolveBootEnumConstants(dc) else null
-            if (bootEnumConsts != null) {
-                val enumCid = source.internClassId(dc)
-                when {
-                    isStaticInvoke && mn == "values" && params.isEmpty() -> {
-                        ctx.mayThrow = false
-                        val arrId = allocSiteId()
-                        var elems = PersistentIntMap.empty<SymVal>()
-                        for ((idx, pair) in bootEnumConsts.withIndex()) {
-                            val eOid = allocSiteId()
-                            ctx.heap = ctx.heap.put(
-                                eOid,
-                                HeapObj(
-                                    concreteClassId = enumCid,
-                                    fields = mapOf(
-                                        "\$enumName" to SymVal.strConst(pair.first),
-                                        "\$enumOrdinal" to SymVal.intConst(pair.second.toLong())
-                                    ),
-                                    stringContent = pair.first
-                                )
-                            )
-                            elems = elems.put(idx, SymVal.obj(eOid))
-                        }
-                        ctx.heap = ctx.heap.put(
-                            arrId,
-                            HeapObj(
-                                concreteClassId = source.internClassId("[$dc"),
-                                arrayElems = elems,
-                                arrayLength = bootEnumConsts.size,
-                                flags = ObjFlags.FRESH_LOCAL_NEW
-                            )
-                        )
-                        return emitOne(SymVal.obj(arrId))
-                    }
-                    isStaticInvoke && mn == "valueOf" && params.size == 1 && params[0] == "Ljava/lang/String;" -> {
-                        val nameArg = args.firstOrNull()
-                        if (nameArg?.isDefNull == true) {
-                            return ModelOutcome.Throws(source.internClassId("Ljava/lang/NullPointerException;"), ctx.heap, ctx.statics, ctx.crypto)
-                        }
-                        val wanted = DomainOps.exactStringOf(nameArg, ctx.heap)
-                        if (wanted != null) {
-                            val hit = bootEnumConsts.firstOrNull { it.first == wanted }
-                            if (hit != null) {
-                                ctx.mayThrow = false
-                                val eOid = allocSiteId()
-                                ctx.heap = ctx.heap.put(
-                                    eOid,
-                                    HeapObj(
-                                        concreteClassId = enumCid,
-                                        fields = mapOf(
-                                            "\$enumName" to SymVal.strConst(hit.first),
-                                            "\$enumOrdinal" to SymVal.intConst(hit.second.toLong())
-                                        ),
-                                        stringContent = hit.first
-                                    )
-                                )
-                                return emitOne(SymVal.obj(eOid))
-                            }
-                            return ModelOutcome.Throws(source.internClassId("Ljava/lang/IllegalArgumentException;"), ctx.heap, ctx.statics, ctx.crypto)
-                        }
-                        return emitOne(SymVal(nullness = Nullness.NON_NULL, exactClassId = enumCid))
-                    }
-                    !isStaticInvoke && mn == "ordinal" && params.isEmpty() -> {
-                        ctx.mayThrow = false
-                        val ord = args.firstOrNull()?.objId?.takeIf { it >= 0 }?.let { ctx.heap[it]?.fields?.get("\$enumOrdinal") }
-                        return emitOne(ord ?: SymVal.NON_NEG_INT)
-                    }
-                    !isStaticInvoke && (mn == "name" || mn == "toString") && params.isEmpty() -> {
-                        ctx.mayThrow = false
-                        val nm = args.firstOrNull()?.objId?.takeIf { it >= 0 }?.let { ctx.heap[it]?.fields?.get("\$enumName") }
-                        return emitOne(nm ?: SymVal.NON_NULL_UNKNOWN)
-                    }
-                    !isStaticInvoke && mn == "compareTo" && args.size >= 2 -> {
-                        val o0 = args[0].objId.takeIf { it >= 0 }?.let { ctx.heap[it]?.fields?.get("\$enumOrdinal")?.intVal }
-                        val o1 = args[1].objId.takeIf { it >= 0 }?.let { ctx.heap[it]?.fields?.get("\$enumOrdinal")?.intVal }
-                        if (o0 != null && o1 != null) {
-                            ctx.mayThrow = false
-                            return emitOne(SymVal.intConst(o0 - o1))
-                        }
-                        return emitOne(SymVal.INT_UNKNOWN)
-                    }
-                    !isStaticInvoke && mn == "equals" && args.size >= 2 -> {
-                        ctx.mayThrow = false
-                        val eq = evalExactEquals(args[0], args[1], ctx.heap, nullSafe = false)
-                        if (eq != null) return emitOne(SymVal.intConst(if (eq) 1L else 0L))
-                        return emitOne(SymVal.BOOL_UNKNOWN)
-                    }
-                }
-            }
-        }
-        modelBoxedMathArraySystem(dc, mn, isStaticInvoke, params, args, ctx, allocSiteId, ::emitOne)?.let { return it }
-        if (dc == "Ljava/util/Date;" || dc == "Ljava/sql/Date;" || dc == "Ljava/sql/Timestamp;" || dc == "Ljava/sql/Time;") {
-            when (mn) {
-                "<init>" -> {
-                    val argTaint = DomainOps.combinedTaint(args.getOrNull(1), ctx.heap)
-                    val argTags = DomainOps.combinedSourceTags(args.getOrNull(1), ctx.heap)
-                    ctx.updateOrCreateObj(args.getOrNull(0)?.objId ?: -1, source.classIdOf(dc)) {
-                        it.copy(
-                            taint = it.taint or argTaint or TaintBits.BYTE_PREDICTABLE_SEED,
-                            sourceTags = it.sourceTags + argTags
-                        )
-                    }
-                    return emitOne(SymVal.UNKNOWN)
-                }
-                "getTime" -> {
-                    val t = DomainOps.combinedTaint(args.firstOrNull(), ctx.heap) or TaintBits.BYTE_PREDICTABLE_SEED
-                    return emitOne(SymVal(nullness = Nullness.NON_NULL, taint = t))
-                }
-                "toString" -> {
-                    val t = DomainOps.combinedTaint(args.firstOrNull(), ctx.heap) or TaintBits.BYTE_PREDICTABLE_SEED
-                    val tags = DomainOps.combinedSourceTags(args.firstOrNull(), ctx.heap)
-                    return emitOne(SymVal(nullness = Nullness.NON_NULL, taint = t, sourceTags = tags))
-                }
-            }
-        }
-        if (dc == "Ljava/util/Calendar;" || dc == "Ljava/util/GregorianCalendar;") {
-            when (mn) {
-                "getInstance" -> {
-                    val id = allocSiteId()
-                    ctx.heap = ctx.heap.put(id, HeapObj(source.classIdOf(dc), taint = TaintBits.BYTE_PREDICTABLE_SEED))
-                    return emitOne(SymVal.obj(id, TaintBits.BYTE_PREDICTABLE_SEED))
-                }
-                "getTime" -> {
-                    val t = DomainOps.combinedTaint(args.firstOrNull(), ctx.heap) or TaintBits.BYTE_PREDICTABLE_SEED
-                    val id = allocSiteId()
-                    ctx.heap = ctx.heap.put(id, HeapObj(source.classIdOf("Ljava/util/Date;"), taint = t))
-                    return emitOne(SymVal.obj(id, t))
-                }
-                "getTimeInMillis" -> {
-                    val t = DomainOps.combinedTaint(args.firstOrNull(), ctx.heap) or TaintBits.BYTE_PREDICTABLE_SEED
-                    return emitOne(SymVal(nullness = Nullness.NON_NULL, taint = t))
-                }
-            }
-        }
-        if ((dc == "Ljava/text/DateFormat;" || dc == "Ljava/text/SimpleDateFormat;" || dc == "Ljava/text/Format;") &&
-            mn == "format" && args.size >= 2
-        ) {
-            val t = DomainOps.combinedTaint(args[1], ctx.heap) or DomainOps.combinedTaint(args[0], ctx.heap)
-            val tags = DomainOps.combinedSourceTags(args[1], ctx.heap) + DomainOps.combinedSourceTags(args[0], ctx.heap)
-            if (args.size >= 3 && args[2].objId >= 0) {
-                ctx.updateObj(args[2].objId) {
-                    it.copy(taint = it.taint or t, sourceTags = it.sourceTags + tags, stringContent = null)
-                }
-                return emitOne(args[2])
-            }
-            return emitOne(SymVal(nullness = Nullness.NON_NULL, taint = t, sourceTags = tags))
-        }
+        return null
+    }
+
+    private fun modelArrays(ctx: CallCtx): ModelOutcome? {
+        val dc = ctx.dc
+        val mn = ctx.mn
+        val params = ctx.params
+        val args = ctx.args
+        val allocSiteId = ctx.allocSiteId
         if (dc == "Ljava/util/Arrays;") {
             when (mn) {
                 "copyOf", "copyOfRange" -> {
@@ -849,7 +748,7 @@ class RuntimeModels(
                                     flags = ObjFlags.FRESH_LOCAL_NEW
                                 )
                             )
-                            return emitOne(SymVal.obj(id, srcObj.taint).copy(sourceTags = srcObj.sourceTags))
+                            return emitOne(ctx, SymVal.obj(id, srcObj.taint).copy(sourceTags = srcObj.sourceTags))
                         }
                         ctx.heap = ctx.heap.put(
                             id,
@@ -860,7 +759,7 @@ class RuntimeModels(
                                 flags = ObjFlags.FRESH_LOCAL_NEW
                             )
                         )
-                        return emitOne(SymVal.obj(id, srcObj.taint).copy(sourceTags = srcObj.sourceTags))
+                        return emitOne(ctx, SymVal.obj(id, srcObj.taint).copy(sourceTags = srcObj.sourceTags))
                     }
                     val t = DomainOps.combinedTaint(src, ctx.heap)
                     val tags = DomainOps.combinedSourceTags(src, ctx.heap)
@@ -868,7 +767,7 @@ class RuntimeModels(
                     val newLen = if (fromIdx != null && toOrLen != null && toOrLen >= fromIdx) toOrLen - fromIdx else null
                     val unk = if (newLen == null) SymVal(taint = t, sourceTags = tags) else null
                     ctx.heap = ctx.heap.put(id, HeapObj(outCid, arrayLength = newLen, arrayUnknown = unk, taint = t, sourceTags = tags, flags = ObjFlags.FRESH_LOCAL_NEW))
-                    return emitOne(SymVal.obj(id, t).copy(sourceTags = tags))
+                    return emitOne(ctx, SymVal.obj(id, t).copy(sourceTags = tags))
                 }
                 "fill" -> {
                     val arr = args.getOrNull(0)
@@ -904,7 +803,7 @@ class RuntimeModels(
                             }
                         }
                     }
-                    return emitOne(SymVal.UNKNOWN)
+                    return emitOne(ctx, SymVal.UNKNOWN)
                 }
                 "sort" -> {
                     val arr = args.getOrNull(0)
@@ -927,7 +826,7 @@ class RuntimeModels(
                             }
                         }
                     }
-                    return emitOne(SymVal.UNKNOWN)
+                    return emitOne(ctx, SymVal.UNKNOWN)
                 }
                 "asList" -> {
                     val arr = args.getOrNull(0)
@@ -957,7 +856,7 @@ class RuntimeModels(
                             sourceTags = tags
                         )
                     )
-                    return emitOne(SymVal.obj(id, t).copy(sourceTags = tags))
+                    return emitOne(ctx, SymVal.obj(id, t).copy(sourceTags = tags))
                 }
                 "toString", "deepToString" -> {
                     ctx.mayThrow = false
@@ -965,7 +864,7 @@ class RuntimeModels(
                     val t = DomainOps.combinedTaint(src, ctx.heap)
                     val tags = DomainOps.combinedSourceTags(src, ctx.heap)
                     if (src?.isDefNull == true) {
-                        return emitOne(SymVal.strConst("null", t).copy(sourceTags = tags))
+                        return emitOne(ctx, SymVal.strConst("null", t).copy(sourceTags = tags))
                     }
                     val isDeep = mn == "deepToString"
                     fun formatArray(arrVal: SymVal, fallbackDesc: String, depth: Int): String? {
@@ -1010,9 +909,9 @@ class RuntimeModels(
                     }
                     val formatted = if (src != null) formatArray(src, params.firstOrNull() ?: "", 0) else null
                     if (formatted != null) {
-                        return emitOne(SymVal.strConst(formatted, t).copy(sourceTags = tags))
+                        return emitOne(ctx, SymVal.strConst(formatted, t).copy(sourceTags = tags))
                     }
-                    return emitOne(
+                    return emitOne(ctx, 
                         SymVal(
                             nullness = Nullness.NON_NULL,
                             exactClassId = source.classIdOf("Ljava/lang/String;"),
@@ -1023,9 +922,419 @@ class RuntimeModels(
                 }
             }
         }
-        if (dc == "Ljava/nio/ByteBuffer;" || dc == "Ljava/nio/CharBuffer;") {
-            val res = modelByteBuffer(dc, mn, args, ctx, allocSiteId)
-            if (res != null) return emitOne(res)
+        return null
+    }
+
+    private fun modelCollections(ctx: CallCtx): ModelOutcome? {
+        val dc = ctx.dc
+        val mn = ctx.mn
+        val args = ctx.args
+        val allocSiteId = ctx.allocSiteId
+        if (dc == "Ljava/util/Collections;") {
+            when (mn) {
+                "emptyList", "emptySet" -> {
+                    ctx.mayThrow = false
+                    val id = allocSiteId()
+                    ctx.heap = ctx.heap.put(id, HeapObj(source.classIdOf(if (mn == "emptySet") "Ljava/util/Set;" else "Ljava/util/List;")))
+                    return emitOne(ctx, SymVal.obj(id))
+                }
+                "emptyMap" -> {
+                    ctx.mayThrow = false
+                    val id = allocSiteId()
+                    ctx.heap = ctx.heap.put(id, HeapObj(source.classIdOf("Ljava/util/Map;")))
+                    return emitOne(ctx, SymVal.obj(id))
+                }
+                "emptyIterator", "emptyListIterator" -> {
+                    ctx.mayThrow = false
+                    val id = allocSiteId()
+                    ctx.heap = ctx.heap.put(
+                        id,
+                        HeapObj(
+                            concreteClassId = source.classIdOf("Ljava/util/Iterator;"),
+                            fields = mapOf("\$iterIdx" to SymVal.intConst(0L))
+                        )
+                    )
+                    return emitOne(ctx, SymVal.obj(id))
+                }
+                "singletonList", "singleton" -> {
+                    ctx.mayThrow = false
+                    val elem = args.getOrNull(0) ?: SymVal.UNKNOWN
+                    val id = allocSiteId()
+                    ctx.heap = ctx.heap.put(
+                        id,
+                        HeapObj(
+                            concreteClassId = source.classIdOf(if (mn == "singleton") "Ljava/util/Set;" else "Ljava/util/List;"),
+                            listEntries = listOf(elem),
+                            taint = DomainOps.combinedTaint(elem, ctx.heap),
+                            sourceTags = DomainOps.combinedSourceTags(elem, ctx.heap)
+                        )
+                    )
+                    return emitOne(ctx, SymVal.obj(id))
+                }
+                "swap" -> {
+                    val container = args.getOrNull(0)
+                    val idxI = args.getOrNull(1)?.intVal?.toInt()
+                    val idxJ = args.getOrNull(2)?.intVal?.toInt()
+                    if (container == null || container.isDefNull) {
+                        return ModelOutcome.Throws(source.internClassId("Ljava/lang/NullPointerException;"), ctx.heap, ctx.statics, ctx.crypto)
+                    }
+                    val obj = if (container.objId >= 0) ctx.heap[container.objId] else null
+                    if (obj != null && idxI != null && idxJ != null) {
+                        if (obj.arrayLength != null || (obj.concreteClassId >= 0 && source.classDescriptor(obj.concreteClassId).startsWith("["))) {
+                            val len = obj.arrayLength
+                            if (idxI < 0 || idxJ < 0 || (len != null && (idxI >= len || idxJ >= len))) {
+                                return ModelOutcome.Throws(source.internClassId("Ljava/lang/ArrayIndexOutOfBoundsException;"), ctx.heap, ctx.statics, ctx.crypto)
+                            }
+                            ctx.mayThrow = false
+                            val vi = obj.arrayElems[idxI] ?: obj.arrayUnknown ?: SymVal.NULL
+                            val vj = obj.arrayElems[idxJ] ?: obj.arrayUnknown ?: SymVal.NULL
+                            val updatedElems = obj.arrayElems.put(idxI, vj).put(idxJ, vi)
+                            ctx.heap = ctx.heap.put(container.objId, obj.copy(arrayElems = updatedElems))
+                            return emitOne(ctx, SymVal.UNKNOWN)
+                        } else if (idxI in obj.listEntries.indices && idxJ in obj.listEntries.indices) {
+                            ctx.mayThrow = false
+                            val mut = obj.listEntries.toMutableList()
+                            val tmp = mut[idxI]
+                            mut[idxI] = mut[idxJ]
+                            mut[idxJ] = tmp
+                            ctx.heap = ctx.heap.put(container.objId, obj.copy(listEntries = mut))
+                            return emitOne(ctx, SymVal.UNKNOWN)
+                        }
+                    }
+                    ctx.mayThrow = false
+                    return emitOne(ctx, SymVal.UNKNOWN)
+                }
+                "singletonMap" -> {
+                    ctx.mayThrow = false
+                    val k = mapKeyOf(args.getOrNull(0), ctx.heap)
+                    val v = args.getOrNull(1) ?: SymVal.UNKNOWN
+                    val id = allocSiteId()
+                    ctx.heap = ctx.heap.put(
+                        id,
+                        HeapObj(
+                            concreteClassId = source.classIdOf("Ljava/util/Map;"),
+                            mapEntries = if (k != null) mapOf(k to v) else emptyMap(),
+                            mapUnknown = if (k == null) v else null,
+                            taint = DomainOps.combinedTaint(v, ctx.heap),
+                            sourceTags = DomainOps.combinedSourceTags(v, ctx.heap)
+                        )
+                    )
+                    return emitOne(ctx, SymVal.obj(id))
+                }
+                "unmodifiableList", "unmodifiableSet", "unmodifiableCollection", "unmodifiableMap",
+                "synchronizedList", "synchronizedSet", "synchronizedCollection", "synchronizedMap" -> {
+                    val arg0 = args.getOrNull(0)
+                    if (arg0?.isDefNonNull == true) ctx.mayThrow = false
+                    return emitOne(ctx, arg0 ?: SymVal.UNKNOWN)
+                }
+                "list" -> {
+                    val enumArg = args.getOrNull(0)
+                    if (enumArg?.isDefNull == true) {
+                        return ModelOutcome.Throws(source.internClassId("Ljava/lang/NullPointerException;"), ctx.heap, ctx.statics, ctx.crypto)
+                    }
+                    if (enumArg?.isDefNonNull == true) ctx.mayThrow = false
+                    val enumObj = enumArg?.objId?.takeIf { it >= 0 }?.let { ctx.heap[it] }
+                    val iterIdx = enumObj?.fields?.get("\$iterIdx")?.intVal?.toInt() ?: 0
+                    val drained = if (enumObj != null) {
+                        val safeStart = iterIdx.coerceIn(0, enumObj.listEntries.size)
+                        val rem = enumObj.listEntries.subList(safeStart, enumObj.listEntries.size).toList()
+                        ctx.updateObj(enumArg.objId) { o ->
+                            o.copy(fields = o.fields + ("\$iterIdx" to SymVal.intConst(o.listEntries.size.toLong())))
+                        }
+                        rem
+                    } else emptyList()
+                    val id = allocSiteId()
+                    ctx.heap = ctx.heap.put(
+                        id,
+                        HeapObj(
+                            concreteClassId = source.classIdOf("Ljava/util/ArrayList;"),
+                            listEntries = drained,
+                            listUnknown = if (enumObj == null) SymVal.UNKNOWN else enumObj.listUnknown,
+                            taint = enumObj?.taint ?: 0L,
+                            sourceTags = enumObj?.sourceTags.orEmpty(),
+                            flags = ObjFlags.FRESH_LOCAL_NEW
+                        )
+                    )
+                    return emitOne(ctx, SymVal.obj(id))
+                }
+                "addAll" -> {
+                    val coll = args.getOrNull(0)
+                    val arr = args.getOrNull(1)
+                    val collObj = if (coll != null && coll.objId >= 0) ctx.heap[coll.objId] else null
+                    val arrObj = if (arr != null && arr.objId >= 0) ctx.heap[arr.objId] else null
+                    if (coll != null && coll.objId >= 0 && collObj != null && arrObj != null) {
+                        val isSet = collObj.concreteClassId >= 0 && source.classDescriptor(collObj.concreteClassId) in SET_CLASSES
+                        val addedList = ArrayList(collObj.listEntries)
+                        var changed = false
+                        val n = arrObj.arrayLength
+                        if (n != null && n >= 0) {
+                            for (k in 0 until minOf(n, 512)) {
+                                val ev = arrObj.arrayElems[k] ?: arrObj.arrayUnknown ?: SymVal.NULL
+                                if (!isSet || addedList.none { symValEqualsExact(it, ev, ctx.heap) == true }) {
+                                    addedList.add(ev)
+                                    changed = true
+                                }
+                            }
+                        } else {
+                            arrObj.arrayElems.forEach { _, ev ->
+                                if (!isSet || addedList.none { symValEqualsExact(it, ev, ctx.heap) == true }) {
+                                    addedList.add(ev)
+                                    changed = true
+                                }
+                            }
+                        }
+                        ctx.heap = ctx.heap.put(
+                            coll.objId,
+                            collObj.copy(
+                                listEntries = addedList,
+                                listUnknown = if (n == null) (arrObj.arrayUnknown ?: collObj.listUnknown) else collObj.listUnknown,
+                                taint = collObj.taint or arrObj.taint,
+                                sourceTags = collObj.sourceTags + arrObj.sourceTags
+                            )
+                        )
+                        ctx.mayThrow = false
+                        return emitOne(ctx, SymVal.intConst(if (changed) 1L else 0L))
+                    }
+                    return emitOne(ctx, SymVal.BOOL_UNKNOWN)
+                }
+                "reverse" -> {
+                    val listArg = args.getOrNull(0)
+                    val listObj = if (listArg != null && listArg.objId >= 0) ctx.heap[listArg.objId] else null
+                    if (listArg != null && listArg.objId >= 0 && listObj != null && listObj.listUnknown == null) {
+                        ctx.heap = ctx.heap.put(listArg.objId, listObj.copy(listEntries = listObj.listEntries.reversed()))
+                        ctx.mayThrow = false
+                    }
+                    return emitOne(ctx, SymVal.UNKNOWN)
+                }
+                "sort" -> {
+                    val listArg = args.getOrNull(0)
+                    val cmpArg = args.getOrNull(1)
+                    if (listArg != null && listArg.objId >= 0) {
+                        startListSort(listArg.objId, cmpArg, ctx)?.let { return it }
+                    }
+                    return emitOne(ctx, SymVal.UNKNOWN)
+                }
+                "binarySearch" -> {
+                    val listArg = args.getOrNull(0)
+                    val keyArg = args.getOrNull(1)
+                    val cmpArg = args.getOrNull(2)
+                    if (listArg != null && listArg.objId >= 0 && keyArg != null) {
+                        startListBinarySearch(listArg.objId, keyArg, cmpArg, ctx)?.let { return it }
+                    }
+                    return emitOne(ctx, SymVal.INT_UNKNOWN)
+                }
+            }
+        }
+        return null
+    }
+
+    private fun modelBootclasspathEnumsAndTime(ctx: CallCtx): ModelOutcome? {
+        val dc = ctx.dc
+        val mn = ctx.mn
+        val params = ctx.params
+        val retDesc = ctx.retDesc
+        val isStaticInvoke = ctx.isStaticInvoke
+        val args = ctx.args
+        val allocSiteId = ctx.allocSiteId
+        if (dc == "Ljava/lang/Comparable;" && mn == "compareTo" && args.size >= 2) {
+            val a0 = args[0]
+            val a1 = args[1]
+            val o0 = a0.objId.takeIf { it >= 0 }?.let { ctx.heap[it]?.fields?.get("\$enumOrdinal")?.intVal }
+            val o1 = a1.objId.takeIf { it >= 0 }?.let { ctx.heap[it]?.fields?.get("\$enumOrdinal")?.intVal }
+            if (o0 != null && o1 != null) return emitOne(ctx, SymVal.intConst(o0 - o1))
+            val s0 = DomainOps.exactStringOf(a0, ctx.heap)
+            val s1 = DomainOps.exactStringOf(a1, ctx.heap)
+            if (s0 != null && s1 != null) return emitOne(ctx, SymVal.intConst(s0.compareTo(s1).toLong()))
+            val i0 = a0.intVal ?: a0.objId.takeIf { it >= 0 }?.let { ctx.heap[it]?.fields?.get("\$val")?.intVal }
+            val i1 = a1.intVal ?: a1.objId.takeIf { it >= 0 }?.let { ctx.heap[it]?.fields?.get("\$val")?.intVal }
+            if (i0 != null && i1 != null) return emitOne(ctx, SymVal.intConst(i0.compareTo(i1).toLong()))
+            return emitOne(ctx, SymVal.INT_UNKNOWN)
+        }
+        if (dc == "Ljava/lang/Enum;") {
+            when (mn) {
+                "<init>" -> {
+                    ctx.mayThrow = false
+                    if (args.size >= 3 && args[0].objId >= 0) {
+                        ctx.updateObj(args[0].objId) {
+                            it.copy(fields = it.fields + ("\$enumName" to args[1]) + ("\$enumOrdinal" to args[2]))
+                        }
+                    }
+                    return emitOne(ctx, SymVal.UNKNOWN)
+                }
+                "ordinal" -> {
+                    ctx.mayThrow = false
+                    val ord = args.firstOrNull()?.objId?.takeIf { it >= 0 }?.let { ctx.heap[it]?.fields?.get("\$enumOrdinal") }
+                    return emitOne(ctx, ord ?: SymVal.INT_UNKNOWN)
+                }
+                "name", "toString" -> {
+                    ctx.mayThrow = false
+                    val nm = args.firstOrNull()?.objId?.takeIf { it >= 0 }?.let { ctx.heap[it]?.fields?.get("\$enumName") }
+                    return emitOne(ctx, nm ?: SymVal.NON_NULL_UNKNOWN)
+                }
+                "compareTo" -> {
+                    if (args.size >= 2) {
+                        val o0 = args[0].objId.takeIf { it >= 0 }?.let { ctx.heap[it]?.fields?.get("\$enumOrdinal")?.intVal }
+                        val o1 = args[1].objId.takeIf { it >= 0 }?.let { ctx.heap[it]?.fields?.get("\$enumOrdinal")?.intVal }
+                        if (o0 != null && o1 != null) return emitOne(ctx, SymVal.intConst(o0 - o1))
+                    }
+                    return emitOne(ctx, SymVal.INT_UNKNOWN)
+                }
+                "equals" -> {
+                    ctx.mayThrow = false
+                    if (args.size >= 2) {
+                        val eq = evalExactEquals(args[0], args[1], ctx.heap, nullSafe = false)
+                        if (eq != null) return emitOne(ctx, SymVal.intConst(if (eq) 1L else 0L))
+                    }
+                    return emitOne(ctx, SymVal.INT_UNKNOWN)
+                }
+            }
+        }
+        if (dc.startsWith("L") && (mn == "values" || mn == "valueOf" || mn == "name" || mn == "ordinal" || mn == "toString" || mn == "compareTo" || mn == "equals")) {
+            val bootEnumConsts = if (!source.isDefinedInDex(source.classIdOf(dc))) resolveBootEnumConstants(dc) else null
+            if (bootEnumConsts != null) {
+                val enumCid = source.internClassId(dc)
+                when {
+                    isStaticInvoke && mn == "values" && params.isEmpty() -> {
+                        ctx.mayThrow = false
+                        val arrId = allocSiteId()
+                        var elems = PersistentIntMap.empty<SymVal>()
+                        for ((idx, pair) in bootEnumConsts.withIndex()) {
+                            val eOid = allocSiteId()
+                            ctx.heap = ctx.heap.put(
+                                eOid,
+                                HeapObj(
+                                    concreteClassId = enumCid,
+                                    fields = mapOf(
+                                        "\$enumName" to SymVal.strConst(pair.first),
+                                        "\$enumOrdinal" to SymVal.intConst(pair.second.toLong())
+                                    ),
+                                    stringContent = pair.first
+                                )
+                            )
+                            elems = elems.put(idx, SymVal.obj(eOid))
+                        }
+                        ctx.heap = ctx.heap.put(
+                            arrId,
+                            HeapObj(
+                                concreteClassId = source.internClassId("[$dc"),
+                                arrayElems = elems,
+                                arrayLength = bootEnumConsts.size,
+                                flags = ObjFlags.FRESH_LOCAL_NEW
+                            )
+                        )
+                        return emitOne(ctx, SymVal.obj(arrId))
+                    }
+                    isStaticInvoke && mn == "valueOf" && params.size == 1 && params[0] == "Ljava/lang/String;" -> {
+                        val nameArg = args.firstOrNull()
+                        if (nameArg?.isDefNull == true) {
+                            return ModelOutcome.Throws(source.internClassId("Ljava/lang/NullPointerException;"), ctx.heap, ctx.statics, ctx.crypto)
+                        }
+                        val wanted = DomainOps.exactStringOf(nameArg, ctx.heap)
+                        if (wanted != null) {
+                            val hit = bootEnumConsts.firstOrNull { it.first == wanted }
+                            if (hit != null) {
+                                ctx.mayThrow = false
+                                val eOid = allocSiteId()
+                                ctx.heap = ctx.heap.put(
+                                    eOid,
+                                    HeapObj(
+                                        concreteClassId = enumCid,
+                                        fields = mapOf(
+                                            "\$enumName" to SymVal.strConst(hit.first),
+                                            "\$enumOrdinal" to SymVal.intConst(hit.second.toLong())
+                                        ),
+                                        stringContent = hit.first
+                                    )
+                                )
+                                return emitOne(ctx, SymVal.obj(eOid))
+                            }
+                            return ModelOutcome.Throws(source.internClassId("Ljava/lang/IllegalArgumentException;"), ctx.heap, ctx.statics, ctx.crypto)
+                        }
+                        return emitOne(ctx, SymVal(nullness = Nullness.NON_NULL, exactClassId = enumCid))
+                    }
+                    !isStaticInvoke && mn == "ordinal" && params.isEmpty() -> {
+                        ctx.mayThrow = false
+                        val ord = args.firstOrNull()?.objId?.takeIf { it >= 0 }?.let { ctx.heap[it]?.fields?.get("\$enumOrdinal") }
+                        return emitOne(ctx, ord ?: SymVal.NON_NEG_INT)
+                    }
+                    !isStaticInvoke && (mn == "name" || mn == "toString") && params.isEmpty() -> {
+                        ctx.mayThrow = false
+                        val nm = args.firstOrNull()?.objId?.takeIf { it >= 0 }?.let { ctx.heap[it]?.fields?.get("\$enumName") }
+                        return emitOne(ctx, nm ?: SymVal.NON_NULL_UNKNOWN)
+                    }
+                    !isStaticInvoke && mn == "compareTo" && args.size >= 2 -> {
+                        val o0 = args[0].objId.takeIf { it >= 0 }?.let { ctx.heap[it]?.fields?.get("\$enumOrdinal")?.intVal }
+                        val o1 = args[1].objId.takeIf { it >= 0 }?.let { ctx.heap[it]?.fields?.get("\$enumOrdinal")?.intVal }
+                        if (o0 != null && o1 != null) {
+                            ctx.mayThrow = false
+                            return emitOne(ctx, SymVal.intConst(o0 - o1))
+                        }
+                        return emitOne(ctx, SymVal.INT_UNKNOWN)
+                    }
+                    !isStaticInvoke && mn == "equals" && args.size >= 2 -> {
+                        ctx.mayThrow = false
+                        val eq = evalExactEquals(args[0], args[1], ctx.heap, nullSafe = false)
+                        if (eq != null) return emitOne(ctx, SymVal.intConst(if (eq) 1L else 0L))
+                        return emitOne(ctx, SymVal.BOOL_UNKNOWN)
+                    }
+                }
+            }
+        }
+        if (dc == "Ljava/util/Date;" || dc == "Ljava/sql/Date;" || dc == "Ljava/sql/Timestamp;" || dc == "Ljava/sql/Time;") {
+            when (mn) {
+                "<init>" -> {
+                    val argTaint = DomainOps.combinedTaint(args.getOrNull(1), ctx.heap)
+                    val argTags = DomainOps.combinedSourceTags(args.getOrNull(1), ctx.heap)
+                    ctx.updateOrCreateObj(args.getOrNull(0)?.objId ?: -1, source.classIdOf(dc)) {
+                        it.copy(
+                            taint = it.taint or argTaint or TaintBits.BYTE_PREDICTABLE_SEED,
+                            sourceTags = it.sourceTags + argTags
+                        )
+                    }
+                    return emitOne(ctx, SymVal.UNKNOWN)
+                }
+                "getTime" -> {
+                    val t = DomainOps.combinedTaint(args.firstOrNull(), ctx.heap) or TaintBits.BYTE_PREDICTABLE_SEED
+                    return emitOne(ctx, SymVal(nullness = Nullness.NON_NULL, taint = t))
+                }
+                "toString" -> {
+                    val t = DomainOps.combinedTaint(args.firstOrNull(), ctx.heap) or TaintBits.BYTE_PREDICTABLE_SEED
+                    val tags = DomainOps.combinedSourceTags(args.firstOrNull(), ctx.heap)
+                    return emitOne(ctx, SymVal(nullness = Nullness.NON_NULL, taint = t, sourceTags = tags))
+                }
+            }
+        }
+        if (dc == "Ljava/util/Calendar;" || dc == "Ljava/util/GregorianCalendar;") {
+            when (mn) {
+                "getInstance" -> {
+                    val id = allocSiteId()
+                    ctx.heap = ctx.heap.put(id, HeapObj(source.classIdOf(dc), taint = TaintBits.BYTE_PREDICTABLE_SEED))
+                    return emitOne(ctx, SymVal.obj(id, TaintBits.BYTE_PREDICTABLE_SEED))
+                }
+                "getTime" -> {
+                    val t = DomainOps.combinedTaint(args.firstOrNull(), ctx.heap) or TaintBits.BYTE_PREDICTABLE_SEED
+                    val id = allocSiteId()
+                    ctx.heap = ctx.heap.put(id, HeapObj(source.classIdOf("Ljava/util/Date;"), taint = t))
+                    return emitOne(ctx, SymVal.obj(id, t))
+                }
+                "getTimeInMillis" -> {
+                    val t = DomainOps.combinedTaint(args.firstOrNull(), ctx.heap) or TaintBits.BYTE_PREDICTABLE_SEED
+                    return emitOne(ctx, SymVal(nullness = Nullness.NON_NULL, taint = t))
+                }
+            }
+        }
+        if ((dc == "Ljava/text/DateFormat;" || dc == "Ljava/text/SimpleDateFormat;" || dc == "Ljava/text/Format;") &&
+            mn == "format" && args.size >= 2
+        ) {
+            val t = DomainOps.combinedTaint(args[1], ctx.heap) or DomainOps.combinedTaint(args[0], ctx.heap)
+            val tags = DomainOps.combinedSourceTags(args[1], ctx.heap) + DomainOps.combinedSourceTags(args[0], ctx.heap)
+            if (args.size >= 3 && args[2].objId >= 0) {
+                ctx.updateObj(args[2].objId) {
+                    it.copy(taint = it.taint or t, sourceTags = it.sourceTags + tags, stringContent = null)
+                }
+                return emitOne(ctx, args[2])
+            }
+            return emitOne(ctx, SymVal(nullness = Nullness.NON_NULL, taint = t, sourceTags = tags))
         }
         if (dc == "Landroid/util/Base64;" || dc == "Ljava/util/Base64\$Decoder;" || dc == "Ljava/util/Base64\$Encoder;") {
             val dataArg = if (isStaticInvoke) args.getOrNull(0) else args.getOrNull(1)
@@ -1034,15 +1343,21 @@ class RuntimeModels(
             if (retDesc == "[B") {
                 val id = allocSiteId()
                 ctx.heap = ctx.heap.put(id, HeapObj(source.classIdOf("[B"), taint = t, sourceTags = tags))
-                return emitOne(SymVal.obj(id, t).copy(sourceTags = tags))
+                return emitOne(ctx, SymVal.obj(id, t).copy(sourceTags = tags))
             }
-            return emitOne(SymVal(nullness = Nullness.NON_NULL, taint = t, sourceTags = tags))
+            return emitOne(ctx, SymVal(nullness = Nullness.NON_NULL, taint = t, sourceTags = tags))
         }
+        return null
+    }
 
-        // ==================== 5. Collections, Maps & Iterators ====================
+    private fun modelBootclasspathUtil(ctx: CallCtx): ModelOutcome? {
+        val dc = ctx.dc
+        val mn = ctx.mn
+        val params = ctx.params
+        val args = ctx.args
+        val allocSiteId = ctx.allocSiteId
         if (dc in LIST_CLASSES) {
-            val res = modelList(dc, mn, params, args, ctx, allocSiteId, ::emitMany)
-            if (res != null) return res
+            modelList(ctx)?.let { return it }
         }
         if (dc == "Ljava/util/Iterator;" || dc == "Ljava/util/ListIterator;" || dc == "Ljava/util/Enumeration;") {
             val recv = args.firstOrNull()
@@ -1050,12 +1365,12 @@ class RuntimeModels(
             return when (mn) {
                 "hasNext", "hasMoreElements" -> {
                     if (recv?.isDefNonNull == true) ctx.mayThrow = false
-                    if (obj == null) return emitOne(SymVal.INT_UNKNOWN)
+                    if (obj == null) return emitOne(ctx, SymVal.INT_UNKNOWN)
                     val idx = obj.fields["\$iterIdx"]?.intVal?.toInt() ?: 0
                     when {
-                        idx < obj.listEntries.size -> emitOne(SymVal.intConst(1L))
-                        obj.listUnknown != null -> emitOne(SymVal.INT_UNKNOWN)
-                        else -> emitOne(SymVal.intConst(0L))
+                        idx < obj.listEntries.size -> emitOne(ctx, SymVal.intConst(1L))
+                        obj.listUnknown != null -> emitOne(ctx, SymVal.INT_UNKNOWN)
+                        else -> emitOne(ctx, SymVal.intConst(0L))
                     }
                 }
                 "next", "nextElement" -> {
@@ -1067,18 +1382,18 @@ class RuntimeModels(
                             ctx.updateObj(recv!!.objId) {
                                 it.copy(fields = it.fields + ("\$iterIdx" to SymVal.intConst((idx + 1).toLong())))
                             }
-                            return emitOne(elem)
+                            return emitOne(ctx, elem)
                         }
-                        obj.listUnknown?.let { return emitOne(it) }
-                        return emitOne(SymVal(taint = obj.taint, sourceTags = obj.sourceTags))
+                        obj.listUnknown?.let { return emitOne(ctx, it) }
+                        return emitOne(ctx, SymVal(taint = obj.taint, sourceTags = obj.sourceTags))
                     }
-                    emitOne(SymVal.UNKNOWN)
+                    emitOne(ctx, SymVal.UNKNOWN)
                 }
                 "hasPrevious" -> {
                     if (recv?.isDefNonNull == true) ctx.mayThrow = false
-                    if (obj == null) return emitOne(SymVal.INT_UNKNOWN)
+                    if (obj == null) return emitOne(ctx, SymVal.INT_UNKNOWN)
                     val idx = obj.fields["\$iterIdx"]?.intVal?.toInt() ?: 0
-                    emitOne(SymVal.intConst(if (idx > 0) 1L else 0L))
+                    emitOne(ctx, SymVal.intConst(if (idx > 0) 1L else 0L))
                 }
                 "previous" -> {
                     if (obj != null) {
@@ -1089,13 +1404,13 @@ class RuntimeModels(
                             ctx.updateObj(recv!!.objId) {
                                 it.copy(fields = it.fields + ("\$iterIdx" to SymVal.intConst(idx.toLong())))
                             }
-                            return emitOne(elem)
+                            return emitOne(ctx, elem)
                         }
-                        obj.listUnknown?.let { return emitOne(it) }
+                        obj.listUnknown?.let { return emitOne(ctx, it) }
                     }
-                    emitOne(SymVal.UNKNOWN)
+                    emitOne(ctx, SymVal.UNKNOWN)
                 }
-                else -> emitOne(SymVal.UNKNOWN)
+                else -> emitOne(ctx, SymVal.UNKNOWN)
             }
         }
         if (dc == "Ljava/util/StringTokenizer;") {
@@ -1139,15 +1454,15 @@ class RuntimeModels(
                             }
                         }
                     }
-                    emitOne(SymVal.UNKNOWN)
+                    emitOne(ctx, SymVal.UNKNOWN)
                 }
                 "hasMoreTokens", "hasMoreElements" -> {
-                    if (obj == null) return emitOne(SymVal.BOOL_UNKNOWN)
+                    if (obj == null) return emitOne(ctx, SymVal.BOOL_UNKNOWN)
                     val idx = obj.fields["\$iterIdx"]?.intVal?.toInt() ?: 0
                     when {
-                        obj.listUnknown == null -> emitOne(SymVal.intConst(if (idx < obj.listEntries.size) 1L else 0L))
-                        idx < obj.listEntries.size -> emitOne(SymVal.BOOL_UNKNOWN)
-                        else -> emitOne(SymVal.intConst(0L))
+                        obj.listUnknown == null -> emitOne(ctx, SymVal.intConst(if (idx < obj.listEntries.size) 1L else 0L))
+                        idx < obj.listEntries.size -> emitOne(ctx, SymVal.BOOL_UNKNOWN)
+                        else -> emitOne(ctx, SymVal.intConst(0L))
                     }
                 }
                 "nextToken", "nextElement" -> {
@@ -1158,22 +1473,22 @@ class RuntimeModels(
                             ctx.updateObj(recv!!.objId) {
                                 it.copy(fields = it.fields + ("\$iterIdx" to SymVal.intConst((idx + 1).toLong())))
                             }
-                            return emitOne(elem)
+                            return emitOne(ctx, elem)
                         }
-                        obj.listUnknown?.let { return emitOne(it) }
-                        return emitOne(SymVal(nullness = Nullness.NON_NULL, taint = obj.taint, sourceTags = obj.sourceTags))
+                        obj.listUnknown?.let { return emitOne(ctx, it) }
+                        return emitOne(ctx, SymVal(nullness = Nullness.NON_NULL, taint = obj.taint, sourceTags = obj.sourceTags))
                     }
-                    emitOne(SymVal.UNKNOWN)
+                    emitOne(ctx, SymVal.UNKNOWN)
                 }
                 "countTokens" -> {
                     if (obj != null && obj.listUnknown == null) {
                         val idx = obj.fields["\$iterIdx"]?.intVal?.toInt() ?: 0
-                        emitOne(SymVal.intConst((obj.listEntries.size - idx).coerceAtLeast(0).toLong()))
+                        emitOne(ctx, SymVal.intConst((obj.listEntries.size - idx).coerceAtLeast(0).toLong()))
                     } else {
-                        emitOne(SymVal.NON_NEG_INT)
+                        emitOne(ctx, SymVal.NON_NEG_INT)
                     }
                 }
-                else -> emitOne(SymVal.UNKNOWN)
+                else -> emitOne(ctx, SymVal.UNKNOWN)
             }
         }
         if (dc == "Ljava/net/URLEncoder;" && mn == "encode" && args.isNotEmpty()) {
@@ -1191,7 +1506,7 @@ class RuntimeModels(
             } else null
             val out = if (encStr != null) SymVal.strConst(encStr, encTaint).copy(sourceTags = tags)
             else SymVal(nullness = Nullness.NON_NULL, taint = encTaint, sourceTags = tags)
-            return emitOne(out)
+            return emitOne(ctx, out)
         }
         if (dc == "Ljava/net/URLDecoder;" && mn == "decode" && args.isNotEmpty()) {
             val src = args[0]
@@ -1209,7 +1524,7 @@ class RuntimeModels(
             } else null
             val out = if (decStr != null) SymVal.strConst(decStr, decTaint).copy(sourceTags = tags)
             else SymVal(nullness = Nullness.NON_NULL, taint = decTaint, sourceTags = tags)
-            return emitOne(out)
+            return emitOne(ctx, out)
         }
         if (dc == "Ljava/nio/charset/Charset;" && mn == "forName" && args.isNotEmpty()) {
             val csName = DomainOps.exactStringOf(args[0], ctx.heap)
@@ -1217,9 +1532,9 @@ class RuntimeModels(
                 ctx.mayThrow = false
                 val id = allocSiteId()
                 ctx.heap = ctx.heap.put(id, HeapObj(source.classIdOf(dc), stringContent = csName))
-                return emitOne(SymVal.obj(id))
+                return emitOne(ctx, SymVal.obj(id))
             }
-            return emitOne(SymVal.NON_NULL_UNKNOWN)
+            return emitOne(ctx, SymVal.NON_NULL_UNKNOWN)
         }
         if (dc == "Ljava/util/Properties;") {
             val recv = args.firstOrNull()
@@ -1265,7 +1580,7 @@ class RuntimeModels(
                             )
                         }
                     }
-                    return emitOne(SymVal.UNKNOWN)
+                    return emitOne(ctx, SymVal.UNKNOWN)
                 }
                 "getProperty" -> {
                     ctx.mayThrow = false
@@ -1273,9 +1588,9 @@ class RuntimeModels(
                     val key = DomainOps.stringOf(args.getOrNull(1), ctx.heap)
                     val defVal = args.getOrNull(2) ?: SymVal.NULL
                     if (obj != null && key != null) {
-                        obj.mapEntries[key]?.let { return emitOne(it) }
-                        if (obj.mapUnknown == null) return emitOne(defVal)
-                        return emitMany(listOf(obj.mapUnknown, defVal).distinct())
+                        obj.mapEntries[key]?.let { return emitOne(ctx, it) }
+                        if (obj.mapUnknown == null) return emitOne(ctx, defVal)
+                        return emitMany(ctx, listOf(obj.mapUnknown, defVal).distinct())
                     }
                     val allVals = LinkedHashSet<SymVal>()
                     if (obj != null) {
@@ -1283,7 +1598,7 @@ class RuntimeModels(
                         obj.mapUnknown?.let { allVals.add(it) }
                     }
                     if (allVals.isEmpty()) allVals.add(defVal)
-                    return emitMany(allVals.toList())
+                    return emitMany(ctx, allVals.toList())
                 }
                 "setProperty" -> {
                     ctx.mayThrow = false
@@ -1303,273 +1618,49 @@ class RuntimeModels(
                             }
                         }
                     }
-                    return emitOne(prev)
+                    return emitOne(ctx, prev)
                 }
             }
         }
         if (dc in MAP_CLASSES) {
             val res = modelMap(mn, params, args, ctx, allocSiteId)
-            if (res != null) return emitMany(res)
+            if (res != null) return emitMany(ctx, res)
         }
         if (dc == "Ljava/util/Map\$Entry;") {
             val recv = args.firstOrNull()
             if (recv?.isDefNonNull == true) ctx.mayThrow = false
             val obj = recv?.let { if (it.objId >= 0) ctx.heap[it.objId] else null }
             return when (mn) {
-                "getKey" -> emitOne(obj?.fields?.get("\$key") ?: SymVal(taint = obj?.taint ?: 0L, sourceTags = obj?.sourceTags.orEmpty()))
-                "getValue" -> emitOne(obj?.fields?.get("\$val") ?: SymVal(taint = obj?.taint ?: 0L, sourceTags = obj?.sourceTags.orEmpty()))
+                "getKey" -> emitOne(ctx, obj?.fields?.get("\$key") ?: SymVal(taint = obj?.taint ?: 0L, sourceTags = obj?.sourceTags.orEmpty()))
+                "getValue" -> emitOne(ctx, obj?.fields?.get("\$val") ?: SymVal(taint = obj?.taint ?: 0L, sourceTags = obj?.sourceTags.orEmpty()))
                 else -> null
             }
         }
-        if (dc == "Ljava/util/Collections;") {
-            when (mn) {
-                "emptyList", "emptySet" -> {
-                    ctx.mayThrow = false
-                    val id = allocSiteId()
-                    ctx.heap = ctx.heap.put(id, HeapObj(source.classIdOf(if (mn == "emptySet") "Ljava/util/Set;" else "Ljava/util/List;")))
-                    return emitOne(SymVal.obj(id))
-                }
-                "emptyMap" -> {
-                    ctx.mayThrow = false
-                    val id = allocSiteId()
-                    ctx.heap = ctx.heap.put(id, HeapObj(source.classIdOf("Ljava/util/Map;")))
-                    return emitOne(SymVal.obj(id))
-                }
-                "emptyIterator", "emptyListIterator" -> {
-                    ctx.mayThrow = false
-                    val id = allocSiteId()
-                    ctx.heap = ctx.heap.put(
-                        id,
-                        HeapObj(
-                            concreteClassId = source.classIdOf("Ljava/util/Iterator;"),
-                            fields = mapOf("\$iterIdx" to SymVal.intConst(0L))
-                        )
-                    )
-                    return emitOne(SymVal.obj(id))
-                }
-                "singletonList", "singleton" -> {
-                    ctx.mayThrow = false
-                    val elem = args.getOrNull(0) ?: SymVal.UNKNOWN
-                    val id = allocSiteId()
-                    ctx.heap = ctx.heap.put(
-                        id,
-                        HeapObj(
-                            concreteClassId = source.classIdOf(if (mn == "singleton") "Ljava/util/Set;" else "Ljava/util/List;"),
-                            listEntries = listOf(elem),
-                            taint = DomainOps.combinedTaint(elem, ctx.heap),
-                            sourceTags = DomainOps.combinedSourceTags(elem, ctx.heap)
-                        )
-                    )
-                    return emitOne(SymVal.obj(id))
-                }
-                "swap" -> {
-                    val container = args.getOrNull(0)
-                    val idxI = args.getOrNull(1)?.intVal?.toInt()
-                    val idxJ = args.getOrNull(2)?.intVal?.toInt()
-                    if (container == null || container.isDefNull) {
-                        return ModelOutcome.Throws(source.internClassId("Ljava/lang/NullPointerException;"), ctx.heap, ctx.statics, ctx.crypto)
-                    }
-                    val obj = if (container.objId >= 0) ctx.heap[container.objId] else null
-                    if (obj != null && idxI != null && idxJ != null) {
-                        if (obj.arrayLength != null || (obj.concreteClassId >= 0 && source.classDescriptor(obj.concreteClassId).startsWith("["))) {
-                            val len = obj.arrayLength
-                            if (idxI < 0 || idxJ < 0 || (len != null && (idxI >= len || idxJ >= len))) {
-                                return ModelOutcome.Throws(source.internClassId("Ljava/lang/ArrayIndexOutOfBoundsException;"), ctx.heap, ctx.statics, ctx.crypto)
-                            }
-                            ctx.mayThrow = false
-                            val vi = obj.arrayElems[idxI] ?: obj.arrayUnknown ?: SymVal.NULL
-                            val vj = obj.arrayElems[idxJ] ?: obj.arrayUnknown ?: SymVal.NULL
-                            val updatedElems = obj.arrayElems.put(idxI, vj).put(idxJ, vi)
-                            ctx.heap = ctx.heap.put(container.objId, obj.copy(arrayElems = updatedElems))
-                            return emitOne(SymVal.UNKNOWN)
-                        } else if (idxI in obj.listEntries.indices && idxJ in obj.listEntries.indices) {
-                            ctx.mayThrow = false
-                            val mut = obj.listEntries.toMutableList()
-                            val tmp = mut[idxI]
-                            mut[idxI] = mut[idxJ]
-                            mut[idxJ] = tmp
-                            ctx.heap = ctx.heap.put(container.objId, obj.copy(listEntries = mut))
-                            return emitOne(SymVal.UNKNOWN)
-                        }
-                    }
-                    ctx.mayThrow = false
-                    return emitOne(SymVal.UNKNOWN)
-                }
-                "singletonMap" -> {
-                    ctx.mayThrow = false
-                    val k = mapKeyOf(args.getOrNull(0), ctx.heap)
-                    val v = args.getOrNull(1) ?: SymVal.UNKNOWN
-                    val id = allocSiteId()
-                    ctx.heap = ctx.heap.put(
-                        id,
-                        HeapObj(
-                            concreteClassId = source.classIdOf("Ljava/util/Map;"),
-                            mapEntries = if (k != null) mapOf(k to v) else emptyMap(),
-                            mapUnknown = if (k == null) v else null,
-                            taint = DomainOps.combinedTaint(v, ctx.heap),
-                            sourceTags = DomainOps.combinedSourceTags(v, ctx.heap)
-                        )
-                    )
-                    return emitOne(SymVal.obj(id))
-                }
-                "unmodifiableList", "unmodifiableSet", "unmodifiableCollection", "unmodifiableMap",
-                "synchronizedList", "synchronizedSet", "synchronizedCollection", "synchronizedMap" -> {
-                    val arg0 = args.getOrNull(0)
-                    if (arg0?.isDefNonNull == true) ctx.mayThrow = false
-                    return emitOne(arg0 ?: SymVal.UNKNOWN)
-                }
-                "list" -> {
-                    val enumArg = args.getOrNull(0)
-                    if (enumArg?.isDefNull == true) {
-                        return ModelOutcome.Throws(source.internClassId("Ljava/lang/NullPointerException;"), ctx.heap, ctx.statics, ctx.crypto)
-                    }
-                    if (enumArg?.isDefNonNull == true) ctx.mayThrow = false
-                    val enumObj = enumArg?.objId?.takeIf { it >= 0 }?.let { ctx.heap[it] }
-                    val iterIdx = enumObj?.fields?.get("\$iterIdx")?.intVal?.toInt() ?: 0
-                    val drained = if (enumObj != null) {
-                        val safeStart = iterIdx.coerceIn(0, enumObj.listEntries.size)
-                        val rem = enumObj.listEntries.subList(safeStart, enumObj.listEntries.size).toList()
-                        ctx.updateObj(enumArg.objId) { o ->
-                            o.copy(fields = o.fields + ("\$iterIdx" to SymVal.intConst(o.listEntries.size.toLong())))
-                        }
-                        rem
-                    } else emptyList()
-                    val id = allocSiteId()
-                    ctx.heap = ctx.heap.put(
-                        id,
-                        HeapObj(
-                            concreteClassId = source.classIdOf("Ljava/util/ArrayList;"),
-                            listEntries = drained,
-                            listUnknown = if (enumObj == null) SymVal.UNKNOWN else enumObj.listUnknown,
-                            taint = enumObj?.taint ?: 0L,
-                            sourceTags = enumObj?.sourceTags.orEmpty(),
-                            flags = ObjFlags.FRESH_LOCAL_NEW
-                        )
-                    )
-                    return emitOne(SymVal.obj(id))
-                }
-                "addAll" -> {
-                    val coll = args.getOrNull(0)
-                    val arr = args.getOrNull(1)
-                    val collObj = if (coll != null && coll.objId >= 0) ctx.heap[coll.objId] else null
-                    val arrObj = if (arr != null && arr.objId >= 0) ctx.heap[arr.objId] else null
-                    if (coll != null && coll.objId >= 0 && collObj != null && arrObj != null) {
-                        val isSet = collObj.concreteClassId >= 0 && source.classDescriptor(collObj.concreteClassId) in SET_CLASSES
-                        val addedList = ArrayList(collObj.listEntries)
-                        var changed = false
-                        val n = arrObj.arrayLength
-                        if (n != null && n >= 0) {
-                            for (k in 0 until minOf(n, 512)) {
-                                val ev = arrObj.arrayElems[k] ?: arrObj.arrayUnknown ?: SymVal.NULL
-                                if (!isSet || addedList.none { symValEqualsExact(it, ev, ctx.heap) == true }) {
-                                    addedList.add(ev)
-                                    changed = true
-                                }
-                            }
-                        } else {
-                            arrObj.arrayElems.forEach { _, ev ->
-                                if (!isSet || addedList.none { symValEqualsExact(it, ev, ctx.heap) == true }) {
-                                    addedList.add(ev)
-                                    changed = true
-                                }
-                            }
-                        }
-                        ctx.heap = ctx.heap.put(
-                            coll.objId,
-                            collObj.copy(
-                                listEntries = addedList,
-                                listUnknown = if (n == null) (arrObj.arrayUnknown ?: collObj.listUnknown) else collObj.listUnknown,
-                                taint = collObj.taint or arrObj.taint,
-                                sourceTags = collObj.sourceTags + arrObj.sourceTags
-                            )
-                        )
-                        ctx.mayThrow = false
-                        return emitOne(SymVal.intConst(if (changed) 1L else 0L))
-                    }
-                    return emitOne(SymVal.BOOL_UNKNOWN)
-                }
-                "reverse" -> {
-                    val listArg = args.getOrNull(0)
-                    val listObj = if (listArg != null && listArg.objId >= 0) ctx.heap[listArg.objId] else null
-                    if (listArg != null && listArg.objId >= 0 && listObj != null && listObj.listUnknown == null) {
-                        ctx.heap = ctx.heap.put(listArg.objId, listObj.copy(listEntries = listObj.listEntries.reversed()))
-                        ctx.mayThrow = false
-                    }
-                    return emitOne(SymVal.UNKNOWN)
-                }
-                "sort" -> {
-                    val listArg = args.getOrNull(0)
-                    val cmpArg = args.getOrNull(1)
-                    if (listArg != null && listArg.objId >= 0) {
-                        startListSort(listArg.objId, cmpArg, ctx)?.let { return it }
-                    }
-                    return emitOne(SymVal.UNKNOWN)
-                }
-                "binarySearch" -> {
-                    val listArg = args.getOrNull(0)
-                    val keyArg = args.getOrNull(1)
-                    val cmpArg = args.getOrNull(2)
-                    if (listArg != null && listArg.objId >= 0 && keyArg != null) {
-                        startListBinarySearch(listArg.objId, keyArg, cmpArg, ctx, ::emitOne)?.let { return it }
-                    }
-                    return emitOne(SymVal.INT_UNKNOWN)
-                }
-            }
-        }
-
-        // ==================== 6. Reflection (Class / Method / Field / Constructor / Modifier / Unsafe) ====================
-        if (dc == "Ljava/lang/Class;" || dc == "Ljava/lang/ClassLoader;" ||
-            dc == "Ldalvik/system/DexClassLoader;" || dc == "Ldalvik/system/PathClassLoader;" ||
-            dc == "Ljava/lang/reflect/Method;" || dc == "Ljava/lang/reflect/Field;" ||
-            dc == "Ljava/lang/reflect/Constructor;" || dc == "Ljava/lang/reflect/Proxy;" ||
-            dc == "Ljava/lang/reflect/AccessibleObject;" || dc == "Ljava/lang/reflect/Modifier;" ||
-            dc == "Ljava/lang/reflect/Executable;" ||
-            dc == "Ljava/lang/reflect/Type;" || dc == "Ljava/lang/reflect/ParameterizedType;" ||
-            dc == "Ljava/lang/reflect/GenericArrayType;" || dc == "Ljava/lang/reflect/TypeVariable;" ||
-            dc == "Ljava/lang/reflect/WildcardType;"
-        ) {
-            val res = modelReflection(
-                callerMethodId, callerClassId, rootMethodId, rootClassId, instrIdx,
-                dc, mn, params, retDesc, isStaticInvoke, args, ctx, emitSinks, allocSiteId
-            )
-            if (res != null) return res
-        }
         if (dc == "Lsun/misc/Unsafe;" || dc == "Ljdk/internal/misc/Unsafe;") {
-            modelUnsafe(mn, args, ctx, allocSiteId, ::emitOne)?.let { return it }
+            modelUnsafe(ctx)?.let { return it }
         }
         if (dc == "Ljava/lang/invoke/MethodHandles;" ||
             dc == "Ljava/lang/invoke/MethodHandles\$Lookup;" ||
             dc == "Ljava/lang/invoke/MethodType;"
         ) {
-            modelMethodHandles(dc, mn, params, args, ctx, allocSiteId, ::emitOne)?.let { return it }
+            modelMethodHandles(ctx)?.let { return it }
         }
+        return modelConcurrencyAndCallbacks(ctx)
+    }
 
-        // ==================== 7. Reference / Atomic / ThreadLocal / Thread / Executor / AsyncTask / Handler / Messenger ====================
-        modelConcurrencyAndCallbacks(
-            callerClassId, rootMethodId, rootClassId,
-            dc, mn, params, retDesc, isStaticInvoke, args, ctx, allocSiteId, ::emitOne, ::emitMany
-        )?.let { return it }
-
-        // ==================== 8. Android Intent & Bundle ====================
-        if (dc == "Landroid/content/Intent;") {
-            val res = modelIntent(rootClassId, callerClassId, mn, params, retDesc, args, ctx, allocSiteId)
-            if (res != null) return emitOne(res)
-        }
-        if (dc == "Landroid/os/Bundle;" || dc == "Landroid/os/BaseBundle;") {
-            val res = modelBundle(rootClassId, callerMethodId, callerClassId, mn, retDesc, args, ctx, allocSiteId)
-            if (res != null) return emitOne(res)
-        }
-
-        // ==================== 9. Uri / Uri.Builder / UriMatcher ====================
-        if (dc == "Landroid/net/Uri;" || dc == "Landroid/net/Uri\$Builder;") {
-            val res = modelUri(callerClassId, dc, mn, args, ctx, allocSiteId)
-            if (res != null) return emitOne(res)
-        }
+    private fun modelBootclasspathAndroidCore(ctx: CallCtx): ModelOutcome? {
+        val callerClassId = ctx.callerClassId
+        val rootClassId = ctx.rootClassId
+        val dc = ctx.dc
+        val mn = ctx.mn
+        val retDesc = ctx.retDesc
+        val args = ctx.args
+        val allocSiteId = ctx.allocSiteId
         if (dc == "Landroid/content/UriMatcher;") {
             if (mn == "match" && args.size >= 2) {
-                return emitOne(SymVal(nullness = Nullness.NON_NULL, taint = DomainOps.combinedTaint(args[1], ctx.heap)))
+                return emitOne(ctx, SymVal(nullness = Nullness.NON_NULL, taint = DomainOps.combinedTaint(args[1], ctx.heap)))
             }
-            return emitOne(SymVal.UNKNOWN)
+            return emitOne(ctx, SymVal.UNKNOWN)
         }
 
         // ==================== 10. Android Context / Activity / BroadcastReceiver ====================
@@ -1587,11 +1678,11 @@ class RuntimeModels(
                     ctx.registeredLifecycleCallbackObjId = cb.objId
                 }
             }
-            return emitOne(SymVal.UNKNOWN)
+            return emitOne(ctx, SymVal.UNKNOWN)
         }
         if (dc in CONTEXT_OR_ACTIVITY_CLASSES) {
             val res = modelContextOrActivity(rootClassId, callerClassId, mn, args, ctx, allocSiteId)
-            if (res != null) return emitOne(res)
+            if (res != null) return emitOne(ctx, res)
         }
         if (dc == "Landroid/content/BroadcastReceiver;") {
             when (mn) {
@@ -1601,23 +1692,23 @@ class RuntimeModels(
                     for (a in acts) ctx.readKeys.add(ChannelStore.orderedBroadcastKey(a))
                     ctx.readBaseTaint = TaintBits.INTENT_EXTRA
                     ctx.readBaseTag = "BroadcastReceiver.getResultData()"
-                    return emitOne(SymVal.tainted(TaintBits.INTENT_EXTRA, "BroadcastReceiver.getResultData()"))
+                    return emitOne(ctx, SymVal.tainted(TaintBits.INTENT_EXTRA, "BroadcastReceiver.getResultData()"))
                 }
                 "setResultData" -> {
                     val v = args.getOrNull(1) ?: SymVal.UNKNOWN
                     val acts = resources.receiverActionsByClassId[rootClassId]
                         ?: resources.receiverActionsByClassId[callerClassId].orEmpty()
                     for (a in acts) ctx.published.add(ChannelStore.orderedBroadcastKey(a) to v)
-                    return emitOne(SymVal.UNKNOWN)
+                    return emitOne(ctx, SymVal.UNKNOWN)
                 }
-                "setResultCode", "setResultExtras", "setResult", "abortBroadcast" -> return emitOne(SymVal.UNKNOWN)
+                "setResultCode", "setResultExtras", "setResult", "abortBroadcast" -> return emitOne(ctx, SymVal.UNKNOWN)
             }
         }
 
         // ==================== 11. SharedPreferences / ContentValues / ContentResolver / Cursor ====================
         if (dc == "Landroid/content/SharedPreferences;" || dc == "Landroid/content/SharedPreferences\$Editor;") {
             val res = modelSharedPrefs(dc, mn, args, ctx, allocSiteId)
-            if (res != null) return emitOne(res)
+            if (res != null) return emitOne(ctx, res)
         }
         if (dc == "Landroid/content/ContentValues;") {
             when (mn) {
@@ -1653,23 +1744,23 @@ class RuntimeModels(
                             sourceTags = obj?.sourceTags.orEmpty()
                         )
                     )
-                    return emitOne(SymVal.obj(id))
+                    return emitOne(ctx, SymVal.obj(id))
                 }
                 "get", "getAsString", "getAsInteger", "getAsLong", "getAsBoolean", "getAsByteArray" -> {
                     val obj = args.firstOrNull()?.let { if (it.objId >= 0) ctx.heap[it.objId] else null }
                     val key = DomainOps.stringOf(args.getOrNull(1), ctx.heap)
                     val found = if (obj != null && key != null) obj.mapEntries[key] else null
                     val out = found ?: obj?.mapUnknown ?: SymVal(taint = obj?.taint ?: 0L, sourceTags = obj?.sourceTags.orEmpty())
-                    return emitOne(out)
+                    return emitOne(ctx, out)
                 }
             }
-            return emitOne(SymVal.UNKNOWN)
+            return emitOne(ctx, SymVal.UNKNOWN)
         }
         if (dc == "Landroid/content/res/Resources;" && (mn == "getString" || mn == "getText") && args.size >= 2) {
             val resId = args[1].intVal?.toInt()
             val resolved = resId?.let { resources.resolveStringResource(it) }
-            if (resolved != null) return emitOne(SymVal.strConst(resolved))
-            return emitOne(SymVal.NON_NULL_UNKNOWN)
+            if (resolved != null) return emitOne(ctx, SymVal.strConst(resolved))
+            return emitOne(ctx, SymVal.NON_NULL_UNKNOWN)
         }
         if (dc == "Landroid/content/res/Resources;" && (mn == "getXml" || mn == "getLayout" || mn == "getAnimation")) {
             val oid = allocSiteId()
@@ -1680,7 +1771,7 @@ class RuntimeModels(
                     fields = mapOf("\$xmlRes" to SymVal.intConst(1L))
                 )
             )
-            return emitOne(SymVal.obj(oid))
+            return emitOne(ctx, SymVal.obj(oid))
         }
         if (dc == "Landroid/content/res/Resources;" && mn == "getConfiguration") {
             ctx.mayThrow = false
@@ -1709,7 +1800,7 @@ class RuntimeModels(
                     flags = ObjFlags.FRESH_LOCAL_NEW
                 )
             )
-            return emitOne(SymVal.obj(oid))
+            return emitOne(ctx, SymVal.obj(oid))
         }
         if (dc == "Landroid/content/res/Configuration;") {
             when (mn) {
@@ -1726,12 +1817,12 @@ class RuntimeModels(
                         )
                         ctx.updateObj(args[0].objId) { it.copy(fields = it.fields + initFields) }
                     }
-                    return emitOne(SymVal.UNKNOWN)
+                    return emitOne(ctx, SymVal.UNKNOWN)
                 }
                 "getLocales" -> {
                     ctx.mayThrow = false
                     val existing = args.firstOrNull()?.objId?.takeIf { it >= 0 }?.let { ctx.heap[it]?.fields?.get("\$locales") }
-                    if (existing != null) return emitOne(existing)
+                    if (existing != null) return emitOne(ctx, existing)
                     val locId = allocSiteId()
                     ctx.heap = ctx.heap.put(
                         locId,
@@ -1741,7 +1832,7 @@ class RuntimeModels(
                             flags = ObjFlags.FRESH_LOCAL_NEW
                         )
                     )
-                    return emitOne(SymVal.obj(locId))
+                    return emitOne(ctx, SymVal.obj(locId))
                 }
                 "setLocales" -> {
                     ctx.mayThrow = false
@@ -1749,7 +1840,7 @@ class RuntimeModels(
                     if (loc != null && args[0].objId >= 0) {
                         ctx.updateObj(args[0].objId) { it.copy(fields = it.fields + ("\$locales" to loc)) }
                     }
-                    return emitOne(SymVal.UNKNOWN)
+                    return emitOne(ctx, SymVal.UNKNOWN)
                 }
             }
         }
@@ -1767,7 +1858,7 @@ class RuntimeModels(
                             flags = ObjFlags.FRESH_LOCAL_NEW
                         )
                     )
-                    return emitOne(SymVal.obj(locId))
+                    return emitOne(ctx, SymVal.obj(locId))
                 }
                 "getEmptyLocaleList", "getAdjustedDefault", "getDefault" -> {
                     ctx.mayThrow = false
@@ -1781,17 +1872,17 @@ class RuntimeModels(
                             flags = ObjFlags.FRESH_LOCAL_NEW
                         )
                     )
-                    return emitOne(SymVal.obj(locId))
+                    return emitOne(ctx, SymVal.obj(locId))
                 }
                 "toLanguageTags" -> {
                     ctx.mayThrow = false
                     val tags = args.firstOrNull()?.objId?.takeIf { it >= 0 }?.let { ctx.heap[it]?.stringContent } ?: ""
-                    return emitOne(SymVal.strConst(tags))
+                    return emitOne(ctx, SymVal.strConst(tags))
                 }
                 "isEmpty" -> {
                     ctx.mayThrow = false
                     val tags = args.firstOrNull()?.objId?.takeIf { it >= 0 }?.let { ctx.heap[it]?.stringContent }
-                    return emitOne(if (tags != null) SymVal.intConst(if (tags.isEmpty()) 1L else 0L) else SymVal.INT_UNKNOWN)
+                    return emitOne(ctx, if (tags != null) SymVal.intConst(if (tags.isEmpty()) 1L else 0L) else SymVal.INT_UNKNOWN)
                 }
             }
         }
@@ -1810,7 +1901,7 @@ class RuntimeModels(
                             flags = ObjFlags.FRESH_LOCAL_NEW
                         )
                     )
-                    return emitOne(SymVal.obj(id))
+                    return emitOne(ctx, SymVal.obj(id))
                 }
                 "inflate" -> {
                     ctx.mayThrow = false
@@ -1823,12 +1914,12 @@ class RuntimeModels(
                         id,
                         HeapObj(concreteClassId = -1, flags = ObjFlags.FRESH_LOCAL_NEW)
                     )
-                    return emitOne(SymVal.obj(id))
+                    return emitOne(ctx, SymVal.obj(id))
                 }
                 "getFactory", "getFactory2" -> {
                     ctx.mayThrow = false
                     val f = args.firstOrNull()?.objId?.takeIf { it >= 0 }?.let { ctx.heap[it]?.fields?.get("\$$mn") }
-                    return emitOne(f ?: SymVal.NULL)
+                    return emitOne(ctx, f ?: SymVal.NULL)
                 }
                 "setFactory", "setFactory2" -> {
                     ctx.mayThrow = false
@@ -1837,13 +1928,18 @@ class RuntimeModels(
                         val key = if (mn == "setFactory2") "\$getFactory2" else "\$getFactory"
                         ctx.updateObj(args[0].objId) { it.copy(fields = it.fields + (key to f)) }
                     }
-                    return emitOne(SymVal.UNKNOWN)
+                    return emitOne(ctx, SymVal.UNKNOWN)
                 }
             }
         }
         if (dc == "Landroid/content/ComponentName;" && mn == "<init>") {
             ctx.mayThrow = false
-            return emitOne(SymVal.UNKNOWN)
+            if (args.size >= 3) {
+                ctx.updateOrCreateObj(args[0].objId, source.classIdOf(dc)) { obj ->
+                    obj.copy(fields = obj.fields + ("\$pkg" to args[1]) + ("\$cls" to args[2]))
+                }
+            }
+            return emitOne(ctx, SymVal.UNKNOWN)
         }
         if (dc == "Landroid/view/Window;") {
             val recv = args.firstOrNull()
@@ -1854,18 +1950,18 @@ class RuntimeModels(
                     if (cb != null) {
                         ctx.updateObj(args[0].objId) { it.copy(fields = it.fields + ("\$callback" to cb)) }
                     }
-                    return emitOne(SymVal.UNKNOWN)
+                    return emitOne(ctx, SymVal.UNKNOWN)
                 }
                 "getCallback" -> {
                     ctx.mayThrow = false
                     val cb = recv?.objId?.takeIf { it >= 0 }?.let { ctx.heap[it]?.fields?.get("\$callback") }
-                    return emitOne(cb ?: SymVal.NULL)
+                    return emitOne(ctx, cb ?: SymVal.NULL)
                 }
                 "getDecorView", "peekDecorView" -> {
                     ctx.mayThrow = false
                     val existing = recv?.objId?.takeIf { it >= 0 }?.let { ctx.heap[it]?.fields?.get("\$decorView") }
                     if (existing != null && existing.objId >= 0 && existing.objId in ctx.heap) {
-                        return emitOne(existing)
+                        return emitOne(ctx, existing)
                     }
                     val vid = allocSiteId()
                     ctx.heap = ctx.heap.put(
@@ -1876,7 +1972,7 @@ class RuntimeModels(
                     if (recv != null && recv.objId >= 0) {
                         ctx.updateObj(recv.objId) { it.copy(fields = it.fields + ("\$decorView" to v)) }
                     }
-                    return emitOne(v)
+                    return emitOne(ctx, v)
                 }
                 "getInsetsController" -> {
                     ctx.mayThrow = false
@@ -1888,7 +1984,7 @@ class RuntimeModels(
                             flags = ObjFlags.FRESH_LOCAL_NEW
                         )
                     )
-                    return emitOne(SymVal.obj(cid))
+                    return emitOne(ctx, SymVal.obj(cid))
                 }
                 "getAttributes" -> {
                     ctx.mayThrow = false
@@ -1900,33 +1996,49 @@ class RuntimeModels(
                             flags = ObjFlags.FRESH_LOCAL_NEW
                         )
                     )
-                    return emitOne(SymVal.obj(aid))
+                    return emitOne(ctx, SymVal.obj(aid))
                 }
                 "hasFeature" -> {
                     ctx.mayThrow = false
-                    return emitOne(SymVal.intConst(0L))
+                    return emitOne(ctx, SymVal.intConst(0L))
                 }
                 "setContentView" -> {
                     ctx.mayThrow = false
                     val resId = args.getOrNull(1)?.intVal?.toInt()
                     val hostVal = recv?.objId?.takeIf { it >= 0 }?.let { ctx.heap[it]?.fields?.get("\$callback") }
                     recordInflatedLayoutFragments(resId, hostVal, ctx)
-                    return emitOne(SymVal.UNKNOWN)
+                    return emitOne(ctx, SymVal.UNKNOWN)
                 }
                 "setStatusBarColor", "setNavigationBarColor", "setDecorFitsSystemWindows",
                 "setNavigationBarContrastEnforced", "setStatusBarContrastEnforced",
                 "setAttributes", "addFlags", "clearFlags", "setFlags", "requestFeature" -> {
                     ctx.mayThrow = false
-                    return emitOne(if (isIntReturn(retDesc)) SymVal.intConst(1L) else SymVal.UNKNOWN)
+                    return emitOne(ctx, if (isIntReturn(retDesc)) SymVal.intConst(1L) else SymVal.UNKNOWN)
                 }
             }
         }
         if (dc == "Landroid/view/WindowInsetsController;") {
             if (mn == "setSystemBarsAppearance" || mn == "show" || mn == "hide" || mn == "setSystemBarsBehavior") {
                 ctx.mayThrow = false
-                return emitOne(SymVal.UNKNOWN)
+                return emitOne(ctx, SymVal.UNKNOWN)
             }
         }
+        return null
+    }
+
+    private fun modelBootclasspathAndroidComponents(ctx: CallCtx): ModelOutcome? {
+        val callerMethodId = ctx.callerMethodId
+        val callerClassId = ctx.callerClassId
+        val rootMethodId = ctx.rootMethodId
+        val rootClassId = ctx.rootClassId
+        val instrIdx = ctx.instrIdx
+        val dc = ctx.dc
+        val mn = ctx.mn
+        val params = ctx.params
+        val retDesc = ctx.retDesc
+        val args = ctx.args
+        val emitSinks = ctx.emitSinks
+        val allocSiteId = ctx.allocSiteId
         if (dc == "Landroid/app/FragmentManager;") {
             val recv = args.firstOrNull()
             val fmObj = recv?.objId?.takeIf { it >= 0 }?.let { ctx.heap[it] }
@@ -1935,7 +2047,7 @@ class RuntimeModels(
                     ctx.mayThrow = false
                     val tag = DomainOps.stringOf(args.getOrNull(1), ctx.heap)
                     if (fmObj != null && tag != null) {
-                        fmObj.mapEntries[tag]?.let { return emitOne(it) }
+                        fmObj.mapEntries[tag]?.let { return emitOne(ctx, it) }
                         val xmlFrags = resources.layoutFragmentsByTag[tag]
                         if (!xmlFrags.isNullOrEmpty()) {
                             val hostAct = fmObj.fields["\$activity"]
@@ -1947,18 +2059,18 @@ class RuntimeModels(
                                 cands.add(SymVal.obj(fid))
                             }
                             cands.add(SymVal.NULL)
-                            return emitMany(cands)
+                            return emitMany(ctx, cands)
                         }
-                        if ((fmObj.flags and ObjFlags.FRESH_LOCAL_NEW) != 0) return emitOne(SymVal.NULL)
+                        if ((fmObj.flags and ObjFlags.FRESH_LOCAL_NEW) != 0) return emitOne(ctx, SymVal.NULL)
                     }
-                    return emitOne(SymVal.UNKNOWN)
+                    return emitOne(ctx, SymVal.UNKNOWN)
                 }
                 "findFragmentById" -> {
                     ctx.mayThrow = false
                     val viewIdInt = args.getOrNull(1)?.intVal?.toInt()
                     val viewId = viewIdInt?.toString()
                     if (fmObj != null && viewId != null) {
-                        fmObj.mapEntries["#id:$viewId"]?.let { return emitOne(it) }
+                        fmObj.mapEntries["#id:$viewId"]?.let { return emitOne(ctx, it) }
                         val xmlFrags = resources.layoutFragmentsByViewId[viewIdInt]
                         if (!xmlFrags.isNullOrEmpty()) {
                             val hostAct = fmObj.fields["\$activity"]
@@ -1970,11 +2082,11 @@ class RuntimeModels(
                                 cands.add(SymVal.obj(fid))
                             }
                             cands.add(SymVal.NULL)
-                            return emitMany(cands)
+                            return emitMany(ctx, cands)
                         }
-                        if ((fmObj.flags and ObjFlags.FRESH_LOCAL_NEW) != 0) return emitOne(SymVal.NULL)
+                        if ((fmObj.flags and ObjFlags.FRESH_LOCAL_NEW) != 0) return emitOne(ctx, SymVal.NULL)
                     }
-                    return emitOne(SymVal.UNKNOWN)
+                    return emitOne(ctx, SymVal.UNKNOWN)
                 }
                 "beginTransaction" -> {
                     ctx.mayThrow = false
@@ -1988,11 +2100,11 @@ class RuntimeModels(
                             flags = ObjFlags.FRESH_LOCAL_NEW
                         )
                     )
-                    return emitOne(SymVal.obj(txId))
+                    return emitOne(ctx, SymVal.obj(txId))
                 }
                 "executePendingTransactions" -> {
                     ctx.mayThrow = false
-                    return emitOne(SymVal.intConst(1L))
+                    return emitOne(ctx, SymVal.intConst(1L))
                 }
             }
         }
@@ -2022,11 +2134,11 @@ class RuntimeModels(
                             }
                         }
                     }
-                    return emitOne(recv ?: SymVal.UNKNOWN)
+                    return emitOne(ctx, recv ?: SymVal.UNKNOWN)
                 }
                 "remove", "attach", "detach", "show", "hide", "addToBackStack", "setTransition", "setReorderingAllowed" -> {
                     ctx.mayThrow = false
-                    return emitOne(recv ?: SymVal.UNKNOWN)
+                    return emitOne(ctx, recv ?: SymVal.UNKNOWN)
                 }
                 "commit", "commitAllowingStateLoss", "commitNow", "commitNowAllowingStateLoss" -> {
                     ctx.mayThrow = false
@@ -2049,25 +2161,25 @@ class RuntimeModels(
                             }
                         }
                     }
-                    return emitOne(SymVal.intConst(0L))
+                    return emitOne(ctx, SymVal.intConst(0L))
                 }
             }
         }
         if (dc == "Landroid/window/OnBackInvokedDispatcher;") {
             if (mn == "registerOnBackInvokedCallback" || mn == "unregisterOnBackInvokedCallback") {
                 ctx.mayThrow = false
-                return emitOne(SymVal.UNKNOWN)
+                return emitOne(ctx, SymVal.UNKNOWN)
             }
         }
         if (dc == "Landroid/util/Xml;" && mn == "asAttributeSet" && args.isNotEmpty()) {
-            return emitOne(args[0])
+            return emitOne(ctx, args[0])
         }
         if (dc == "Lorg/xmlpull/v1/XmlPullParser;" || dc == "Landroid/content/res/XmlResourceParser;" || dc == "Landroid/util/AttributeSet;") {
             val recvObj = args.firstOrNull()?.objId?.takeIf { it >= 0 }?.let { ctx.heap[it] }
             if (recvObj?.fields?.containsKey("\$xmlRes") == true) {
                 when (mn) {
-                    "next", "getEventType" -> return emitOne(SymVal.intConst(1L)) // XmlPullParser.END_DOCUMENT
-                    "getDepth", "getAttributeCount" -> return emitOne(SymVal.intConst(0L))
+                    "next", "getEventType" -> return emitOne(ctx, SymVal.intConst(1L)) // XmlPullParser.END_DOCUMENT
+                    "getDepth", "getAttributeCount" -> return emitOne(ctx, SymVal.intConst(0L))
                 }
             }
         }
@@ -2078,30 +2190,30 @@ class RuntimeModels(
                 id,
                 HeapObj(concreteClassId = source.internClassId("Landroid/content/res/TypedArray;"), flags = ObjFlags.FRESH_LOCAL_NEW)
             )
-            return emitOne(SymVal.obj(id))
+            return emitOne(ctx, SymVal.obj(id))
         }
         if (dc == "Landroid/content/res/TypedArray;") {
             when (mn) {
                 "hasValue", "getBoolean" -> {
                     ctx.mayThrow = false
-                    return emitOne(SymVal.INT_UNKNOWN)
+                    return emitOne(ctx, SymVal.INT_UNKNOWN)
                 }
                 "getIndexCount", "getValue" -> {
                     ctx.mayThrow = false
-                    return emitOne(SymVal.intConst(0L))
+                    return emitOne(ctx, SymVal.intConst(0L))
                 }
                 "getResourceId", "getInt", "getInteger", "getColor",
                 "getDimensionPixelSize", "getDimensionPixelOffset", "getLayoutDimension" -> {
                     ctx.mayThrow = false
-                    return emitOne(args.getOrNull(2) ?: SymVal.intConst(0L))
+                    return emitOne(ctx, args.getOrNull(2) ?: SymVal.intConst(0L))
                 }
                 "getString", "getText", "getDrawable" -> {
                     ctx.mayThrow = false
-                    return emitOne(SymVal.NULL)
+                    return emitOne(ctx, SymVal.NULL)
                 }
                 "recycle" -> {
                     ctx.mayThrow = false
-                    return emitOne(SymVal.UNKNOWN)
+                    return emitOne(ctx, SymVal.UNKNOWN)
                 }
             }
         }
@@ -2125,10 +2237,10 @@ class RuntimeModels(
                     flags = ObjFlags.FRESH_LOCAL_NEW
                 )
             )
-            return emitOne(SymVal.obj(infoId))
+            return emitOne(ctx, SymVal.obj(infoId))
         }
         if (dc == "Landroid/os/Binder;" && (mn == "getCallingPid" || mn == "getCallingUid")) {
-            return emitOne(SymVal(nullness = Nullness.NON_NULL, sourceTags = setOf("Binder.$mn()")))
+            return emitOne(ctx, SymVal(nullness = Nullness.NON_NULL, sourceTags = setOf("Binder.$mn()")))
         }
         if (dc == "Landroid/app/PendingIntent;" &&
             (mn == "getActivity" || mn == "getService" || mn == "getForegroundService" || mn == "getBroadcast") &&
@@ -2142,17 +2254,17 @@ class RuntimeModels(
                     fields = mapOf("\$intent" to args[2], "\$flags" to args[3])
                 )
             )
-            return emitOne(SymVal.obj(oid))
+            return emitOne(ctx, SymVal.obj(oid))
         }
         if (dc == "Landroid/content/ContentProvider;" && mn == "getContext") {
             ctx.mayThrow = false
             val existing = ctx.statics[SYNTH_APPLICATION_FID]
             if (existing != null && existing.objId >= 0 && existing.objId in ctx.heap) {
-                return emitOne(existing)
+                return emitOne(ctx, existing)
             }
             val id = allocSiteId()
             ctx.heap = ctx.heap.put(id, HeapObj(concreteClassId = source.classIdOf("Landroid/content/Context;")))
-            return emitOne(SymVal.obj(id))
+            return emitOne(ctx, SymVal.obj(id))
         }
         if (dc == "Landroid/content/ContentResolver;") {
             val dispatch = tryDispatchInAppProvider(
@@ -2161,7 +2273,7 @@ class RuntimeModels(
             )
             if (dispatch != null) return dispatch
             val res = modelContentResolver(mn, args, ctx, allocSiteId)
-            if (res != null) return emitOne(res)
+            if (res != null) return emitOne(ctx, res)
         }
         if (dc == "Landroid/database/MatrixCursor\$RowBuilder;" && mn == "add") {
             ctx.mayThrow = false
@@ -2173,7 +2285,7 @@ class RuntimeModels(
                 val tags = DomainOps.combinedSourceTags(added, ctx.heap)
                 ctx.updateObj(cursorObjId) { it.copy(taint = it.taint or t, sourceTags = it.sourceTags + tags) }
             }
-            return emitOne(recv ?: SymVal.UNKNOWN)
+            return emitOne(ctx, recv ?: SymVal.UNKNOWN)
         }
         if (dc == "Landroid/database/Cursor;" || dc == "Landroid/database/MatrixCursor;") {
             if (dc == "Landroid/database/MatrixCursor;" && mn == "addRow" && args.size >= 2) {
@@ -2183,7 +2295,7 @@ class RuntimeModels(
                 val t = DomainOps.combinedTaint(rowArg, ctx.heap)
                 val tags = DomainOps.combinedSourceTags(rowArg, ctx.heap)
                 ctx.updateObj(recv.objId) { it.copy(taint = it.taint or t, sourceTags = it.sourceTags + tags) }
-                return emitOne(SymVal.UNKNOWN)
+                return emitOne(ctx, SymVal.UNKNOWN)
             }
             if (dc == "Landroid/database/MatrixCursor;" && mn == "newRow") {
                 ctx.mayThrow = false
@@ -2198,7 +2310,7 @@ class RuntimeModels(
                         flags = ObjFlags.FRESH_LOCAL_NEW
                     )
                 )
-                return emitOne(SymVal.obj(rbId))
+                return emitOne(ctx, SymVal.obj(rbId))
             }
             if (mn == "getString" || mn == "getInt" || mn == "getLong" || mn == "getBlob" ||
                 mn == "getDouble" || mn == "getFloat" || mn == "getShort"
@@ -2208,7 +2320,7 @@ class RuntimeModels(
                 val t = DomainOps.combinedTaint(recv, ctx.heap)
                 val tags = DomainOps.combinedSourceTags(recv, ctx.heap)
                 val isPrim = mn != "getString" && mn != "getBlob"
-                return emitOne(SymVal(nullness = if (isPrim) Nullness.NON_NULL else Nullness.MAYBE_NULL, taint = t, sourceTags = tags))
+                return emitOne(ctx, SymVal(nullness = if (isPrim) Nullness.NON_NULL else Nullness.MAYBE_NULL, taint = t, sourceTags = tags))
             }
             if (mn == "moveToFirst" || mn == "moveToNext" || mn == "moveToPosition" || mn == "moveToLast" ||
                 mn == "moveToPrevious" || mn == "getCount" || mn == "getColumnIndex" || mn == "getColumnIndexOrThrow" ||
@@ -2216,61 +2328,64 @@ class RuntimeModels(
             ) {
                 ctx.mayThrow = false
             }
-            return emitOne(if (isIntReturn(retDesc)) SymVal.INT_UNKNOWN else SymVal.UNKNOWN)
+            return emitOne(ctx, if (isIntReturn(retDesc)) SymVal.INT_UNKNOWN else SymVal.UNKNOWN)
         }
 
         // ==================== 12. File / Streams / Environment ====================
         if (dc == "Ljava/io/File;" || dc == "Landroid/os/Environment;") {
             val res = modelFileApis(dc, mn, args, ctx, allocSiteId)
-            if (res != null) return emitOne(res)
+            if (res != null) return emitOne(ctx, res)
         }
 
         // ==================== 13. UI Views ====================
         if (dc in VIEW_CLASSES) {
             val res = modelViewApis(callerClassId, mn, args, ctx, allocSiteId)
-            if (res != null) return emitOne(res)
+            if (res != null) return emitOne(ctx, res)
         }
 
         // ==================== 14. WebView & WebSettings ====================
         if (dc == "Landroid/webkit/WebView;" || dc == "Landroid/webkit/WebSettings;") {
             val res = modelWebView(callerMethodId, callerClassId, dc, mn, args, ctx, emitSinks, allocSiteId)
-            if (res != null) return emitOne(res)
+            if (res != null) return emitOne(ctx, res)
         }
 
         // ==================== 15. Sensitive Device / User Sources ====================
         classifySensitiveSource(dc, mn)?.let { (bits, tag) ->
-            return emitOne(SymVal.tainted(bits, tag))
+            return emitOne(ctx, SymVal.tainted(bits, tag))
         }
 
         // ==================== 16. Cryptographic & PRNG APIs ====================
         val cryptoRes = modelCryptoAndPrng(callerMethodId, callerClassId, dc, mn, args, ctx, emitSinks, allocSiteId)
-        if (cryptoRes != null) return emitOne(cryptoRes)
+        if (cryptoRes != null) return emitOne(ctx, cryptoRes)
 
         // ==================== 17. Streams / Formatter / JSON / Apache HTTP / Throwable / Network / File IO ====================
-        modelStreamsAndNetwork(dc, mn, params, args, ctx, allocSiteId, ::emitOne)?.let { return it }
+        return modelStreamsAndNetwork(ctx)
+    }
 
-        // ==================== 18. ComponentName / IntentFilter / Message / PreferenceManager / TextUtils / Objects / URI ====================
-        if (dc == "Landroid/content/ComponentName;" && mn == "<init>" && args.size >= 3) {
-            ctx.updateOrCreateObj(args[0].objId, source.classIdOf(dc)) { obj ->
-                obj.copy(fields = obj.fields + ("\$pkg" to args[1]) + ("\$cls" to args[2]))
-            }
-            return emitOne(SymVal.UNKNOWN)
-        }
+    private fun modelBootclasspathMisc(ctx: CallCtx): ModelOutcome? {
+        val callerMethodId = ctx.callerMethodId
+        val callerClassId = ctx.callerClassId
+        val dc = ctx.dc
+        val mn = ctx.mn
+        val params = ctx.params
+        val retDesc = ctx.retDesc
+        val args = ctx.args
+        val allocSiteId = ctx.allocSiteId
         if (dc == "Landroid/content/IntentFilter;") {
             when {
                 mn == "<init>" && args.size >= 2 && params.firstOrNull() == "Ljava/lang/String;" -> {
                     ctx.updateOrCreateObj(args[0].objId, source.classIdOf(dc)) {
                         it.copy(listEntries = it.listEntries + args[1])
                     }
-                    return emitOne(SymVal.UNKNOWN)
+                    return emitOne(ctx, SymVal.UNKNOWN)
                 }
                 mn == "addAction" && args.size >= 2 -> {
                     ctx.updateOrCreateObj(args[0].objId, source.classIdOf(dc)) {
                         it.copy(listEntries = it.listEntries + args[1])
                     }
-                    return emitOne(SymVal.UNKNOWN)
+                    return emitOne(ctx, SymVal.UNKNOWN)
                 }
-                mn == "addCategory" -> return emitOne(SymVal.UNKNOWN)
+                mn == "addCategory" -> return emitOne(ctx, SymVal.UNKNOWN)
             }
         }
         if (dc == "Landroid/os/Message;") {
@@ -2309,7 +2424,7 @@ class RuntimeModels(
                             flags = ObjFlags.CARRY_FIELDS
                         )
                     )
-                    return emitOne(SymVal.obj(id, t).copy(sourceTags = tags))
+                    return emitOne(ctx, SymVal.obj(id, t).copy(sourceTags = tags))
                 }
                 "setData" -> {
                     val b = args.getOrNull(1) ?: SymVal.UNKNOWN
@@ -2326,13 +2441,13 @@ class RuntimeModels(
                             flags = obj.flags or ObjFlags.CARRY_FIELDS
                         )
                     }
-                    return emitOne(SymVal.UNKNOWN)
+                    return emitOne(ctx, SymVal.UNKNOWN)
                 }
                 "getData" -> {
                     val recvObj = recv?.let { if (it.objId >= 0) ctx.heap[it.objId] else null }
                     val dataField = recvObj?.fields?.get("\$data")
                     if (dataField != null && (dataField.objId < 0 || dataField.objId in ctx.heap)) {
-                        return emitOne(dataField)
+                        return emitOne(ctx, dataField)
                     }
                     val id = allocSiteId()
                     val t = DomainOps.combinedTaint(recv, ctx.heap)
@@ -2347,22 +2462,22 @@ class RuntimeModels(
                             sourceTags = tags
                         )
                     )
-                    return emitOne(SymVal.obj(id, t).copy(sourceTags = tags))
+                    return emitOne(ctx, SymVal.obj(id, t).copy(sourceTags = tags))
                 }
             }
         }
         if (dc == "Landroid/preference/PreferenceManager;" && mn == "getDefaultSharedPreferences") {
             val id = allocSiteId()
             ctx.heap = ctx.heap.put(id, HeapObj(source.classIdOf("Landroid/content/SharedPreferences;"), stringContent = "default_prefs", flags = ObjFlags.SHARED_PREFS))
-            return emitOne(SymVal.obj(id))
+            return emitOne(ctx, SymVal.obj(id))
         }
         if (dc == "Landroid/text/TextUtils;") {
             when (mn) {
                 "isEmpty" -> {
                     val a0 = args.getOrNull(0)
-                    if (a0?.isDefNull == true) return emitOne(SymVal.intConst(1L))
+                    if (a0?.isDefNull == true) return emitOne(ctx, SymVal.intConst(1L))
                     val s = DomainOps.exactStringOf(a0, ctx.heap)
-                    return emitOne(if (s != null) SymVal.intConst(if (s.isEmpty()) 1L else 0L) else SymVal.INT_UNKNOWN)
+                    return emitOne(ctx, if (s != null) SymVal.intConst(if (s.isEmpty()) 1L else 0L) else SymVal.INT_UNKNOWN)
                 }
                 "equals" -> {
                     val a0 = args.getOrNull(0)
@@ -2371,9 +2486,9 @@ class RuntimeModels(
                         emitEvent(ObserverEvent.StringCompareEvent(callerMethodId, callerClassId, a0, a1))
                         val s0 = DomainOps.exactStringOf(a0, ctx.heap)
                         val s1 = DomainOps.exactStringOf(a1, ctx.heap)
-                        if (s0 != null && s1 != null) return emitOne(SymVal.intConst(if (s0 == s1) 1L else 0L))
+                        if (s0 != null && s1 != null) return emitOne(ctx, SymVal.intConst(if (s0 == s1) 1L else 0L))
                     }
-                    return emitOne(SymVal.INT_UNKNOWN)
+                    return emitOne(ctx, SymVal.INT_UNKNOWN)
                 }
                 "join" -> {
                     var t = 0L
@@ -2382,7 +2497,7 @@ class RuntimeModels(
                         t = t or DomainOps.combinedTaint(a, ctx.heap)
                         tags.addAll(DomainOps.combinedSourceTags(a, ctx.heap))
                     }
-                    return emitOne(SymVal(nullness = Nullness.NON_NULL, taint = t, sourceTags = tags))
+                    return emitOne(ctx, SymVal(nullness = Nullness.NON_NULL, taint = t, sourceTags = tags))
                 }
             }
         }
@@ -2391,7 +2506,7 @@ class RuntimeModels(
                 "requireNonNull" -> {
                     val a0 = args.getOrNull(0)
                     if (a0?.isDefNonNull == true) ctx.mayThrow = false
-                    return emitOne((a0 ?: SymVal.UNKNOWN).copy(nullness = Nullness.NON_NULL))
+                    return emitOne(ctx, (a0 ?: SymVal.UNKNOWN).copy(nullness = Nullness.NON_NULL))
                 }
                 "equals" -> {
                     val a0 = args.getOrNull(0)
@@ -2399,16 +2514,16 @@ class RuntimeModels(
                     if (a0 != null && a1 != null) {
                         emitEvent(ObserverEvent.StringCompareEvent(callerMethodId, callerClassId, a0, a1))
                         val eq = evalExactEquals(a0, a1, ctx.heap, nullSafe = true)
-                        if (eq != null) return emitOne(SymVal.intConst(if (eq) 1L else 0L))
+                        if (eq != null) return emitOne(ctx, SymVal.intConst(if (eq) 1L else 0L))
                     }
-                    return emitOne(SymVal.INT_UNKNOWN)
+                    return emitOne(ctx, SymVal.INT_UNKNOWN)
                 }
                 "toString" -> {
                     val a0 = args.getOrNull(0)
                     val s = DomainOps.stringOf(a0, ctx.heap)
                     val t = DomainOps.combinedTaint(a0, ctx.heap)
                     val tags = DomainOps.combinedSourceTags(a0, ctx.heap)
-                    return emitOne(if (s != null) SymVal.strConst(s, t).copy(sourceTags = tags) else SymVal(nullness = Nullness.NON_NULL, taint = t, sourceTags = tags))
+                    return emitOne(ctx, if (s != null) SymVal.strConst(s, t).copy(sourceTags = tags) else SymVal(nullness = Nullness.NON_NULL, taint = t, sourceTags = tags))
                 }
             }
         }
@@ -2423,12 +2538,12 @@ class RuntimeModels(
                 val id = allocSiteId()
                 ctx.heap = ctx.heap.put(id, HeapObj(source.classIdOf("Ljava/net/URI;"), stringContent = s, taint = t, sourceTags = tags))
                 if (s != null) ctx.mayThrow = false
-                return emitOne(SymVal.obj(id, t).copy(strVal = s, sourceTags = tags))
+                return emitOne(ctx, SymVal.obj(id, t).copy(strVal = s, sourceTags = tags))
             }
             if (mn == "getPort") {
                 val port = s?.let { runCatching { java.net.URI(it).port }.getOrNull() }
                 ctx.mayThrow = false
-                return emitOne(if (port != null) SymVal.intConst(port.toLong()) else SymVal.INT_UNKNOWN)
+                return emitOne(ctx, if (port != null) SymVal.intConst(port.toLong()) else SymVal.INT_UNKNOWN)
             }
             val parsed = s?.let {
                 runCatching {
@@ -2445,9 +2560,9 @@ class RuntimeModels(
             }
             if (parsed != null) {
                 ctx.mayThrow = false
-                return emitOne(SymVal.strConst(parsed, t).copy(sourceTags = tags))
+                return emitOne(ctx, SymVal.strConst(parsed, t).copy(sourceTags = tags))
             }
-            return emitOne(SymVal(nullness = if (mn == "getQuery") Nullness.MAYBE_NULL else Nullness.NON_NULL, taint = t, sourceTags = tags))
+            return emitOne(ctx, SymVal(nullness = if (mn == "getQuery") Nullness.MAYBE_NULL else Nullness.NON_NULL, taint = t, sourceTags = tags))
         }
         if (dc == "Ljava/net/URI;") {
             when (mn) {
@@ -2497,7 +2612,7 @@ class RuntimeModels(
                             )
                         }
                     }
-                    return emitOne(SymVal.UNKNOWN)
+                    return emitOne(ctx, SymVal.UNKNOWN)
                 }
                 "create" -> {
                     val a0 = args.getOrNull(0)
@@ -2516,7 +2631,7 @@ class RuntimeModels(
                             sourceTags = tags
                         )
                     )
-                    return emitOne(SymVal.obj(id, t).copy(strVal = s, sourceTags = tags))
+                    return emitOne(ctx, SymVal.obj(id, t).copy(strVal = s, sourceTags = tags))
                 }
                 "resolve" -> {
                     val base = DomainOps.stringOf(args.getOrNull(0), ctx.heap)
@@ -2545,7 +2660,7 @@ class RuntimeModels(
                             sourceTags = tags
                         )
                     )
-                    return emitOne(SymVal.obj(id, t).copy(strVal = resolved, sourceTags = tags))
+                    return emitOne(ctx, SymVal.obj(id, t).copy(strVal = resolved, sourceTags = tags))
                 }
                 "toURL" -> {
                     val a0 = args.firstOrNull()
@@ -2564,13 +2679,13 @@ class RuntimeModels(
                             sourceTags = tags
                         )
                     )
-                    return emitOne(SymVal.obj(id, t).copy(strVal = s, sourceTags = tags))
+                    return emitOne(ctx, SymVal.obj(id, t).copy(strVal = s, sourceTags = tags))
                 }
                 "getPort" -> {
                     ctx.mayThrow = false
                     val s = DomainOps.stringOf(args.firstOrNull(), ctx.heap)
                     val port = s?.let { runCatching { URI(it).port }.getOrNull() }
-                    return emitOne(if (port != null) SymVal.intConst(port.toLong()) else SymVal.INT_UNKNOWN)
+                    return emitOne(ctx, if (port != null) SymVal.intConst(port.toLong()) else SymVal.INT_UNKNOWN)
                 }
                 "toString", "toASCIIString" -> {
                     ctx.mayThrow = false
@@ -2578,7 +2693,7 @@ class RuntimeModels(
                     val s = DomainOps.stringOf(a0, ctx.heap)
                     val t = DomainOps.combinedTaint(a0, ctx.heap)
                     val tags = DomainOps.combinedSourceTags(a0, ctx.heap)
-                    return emitOne(if (s != null) SymVal.strConst(s, t).copy(sourceTags = tags) else SymVal(nullness = Nullness.NON_NULL, taint = t, sourceTags = tags))
+                    return emitOne(ctx, if (s != null) SymVal.strConst(s, t).copy(sourceTags = tags) else SymVal(nullness = Nullness.NON_NULL, taint = t, sourceTags = tags))
                 }
                 "getPath", "getRawPath", "getHost", "getScheme", "getQuery", "getRawQuery" -> {
                     ctx.mayThrow = false
@@ -2600,8 +2715,8 @@ class RuntimeModels(
                             }
                         }.getOrNull()
                     }
-                    if (part != null) return emitOne(SymVal.strConst(part, t).copy(sourceTags = tags))
-                    return emitOne(SymVal(nullness = Nullness.MAYBE_NULL, taint = t, sourceTags = tags))
+                    if (part != null) return emitOne(ctx, SymVal.strConst(part, t).copy(sourceTags = tags))
+                    return emitOne(ctx, SymVal(nullness = Nullness.MAYBE_NULL, taint = t, sourceTags = tags))
                 }
             }
         }
@@ -2619,7 +2734,7 @@ class RuntimeModels(
                     )
                 )
                 ctx.mayThrow = false
-                return emitOne(SymVal.obj(id, TaintBits.BYTE_CONSTANT))
+                return emitOne(ctx, SymVal.obj(id, TaintBits.BYTE_CONSTANT))
             }
         }
         if (dc == "Landroid/os/Parcel;") {
@@ -2632,19 +2747,19 @@ class RuntimeModels(
                     ctx.updateObj(recv?.objId ?: -1) {
                         it.copy(listEntries = it.listEntries + v, taint = it.taint or t, sourceTags = it.sourceTags + tags)
                     }
-                    return emitOne(SymVal.UNKNOWN)
+                    return emitOne(ctx, SymVal.UNKNOWN)
                 }
                 mn.startsWith("read") -> {
                     val obj = recv?.let { if (it.objId >= 0) ctx.heap[it.objId] else null }
                     if (obj != null && obj.listEntries.isNotEmpty()) {
-                        return emitMany(obj.listEntries.distinct())
+                        return emitMany(ctx, obj.listEntries.distinct())
                     }
-                    return emitOne(SymVal(taint = DomainOps.combinedTaint(recv, ctx.heap), sourceTags = DomainOps.combinedSourceTags(recv, ctx.heap)))
+                    return emitOne(ctx, SymVal(taint = DomainOps.combinedTaint(recv, ctx.heap), sourceTags = DomainOps.combinedSourceTags(recv, ctx.heap)))
                 }
                 mn == "obtain" -> {
                     val id = allocSiteId()
                     ctx.heap = ctx.heap.put(id, HeapObj(source.classIdOf(dc)))
-                    return emitOne(SymVal.obj(id))
+                    return emitOne(ctx, SymVal.obj(id))
                 }
             }
         }
@@ -2653,13 +2768,13 @@ class RuntimeModels(
                 "setPrimaryClip", "setText" -> {
                     val v = args.getOrNull(1) ?: SymVal.UNKNOWN
                     ctx.published.add(ChannelStore.clipboardKey() to v)
-                    return emitOne(SymVal.UNKNOWN)
+                    return emitOne(ctx, SymVal.UNKNOWN)
                 }
                 "getPrimaryClip", "getText" -> {
                     ctx.readKeys.add(ChannelStore.clipboardKey())
                     ctx.readBaseTaint = TaintBits.CLIPBOARD_INPUT
                     ctx.readBaseTag = "ClipboardManager.$mn()"
-                    return emitOne(SymVal.tainted(TaintBits.CLIPBOARD_INPUT, "ClipboardManager.$mn()"))
+                    return emitOne(ctx, SymVal.tainted(TaintBits.CLIPBOARD_INPUT, "ClipboardManager.$mn()"))
                 }
             }
         }
@@ -2671,18 +2786,18 @@ class RuntimeModels(
                     val t = DomainOps.combinedTaint(v, ctx.heap)
                     val tags = DomainOps.combinedSourceTags(v, ctx.heap)
                     ctx.heap = ctx.heap.put(id, HeapObj(source.classIdOf(dc), fields = mapOf("\$text" to v), taint = t, sourceTags = tags))
-                    return emitOne(SymVal.obj(id, t).copy(sourceTags = tags))
+                    return emitOne(ctx, SymVal.obj(id, t).copy(sourceTags = tags))
                 }
                 "getItemAt" -> {
                     val recv = args.firstOrNull()
-                    return emitOne(recv ?: SymVal.UNKNOWN)
+                    return emitOne(ctx, recv ?: SymVal.UNKNOWN)
                 }
             }
         }
         if (dc == "Landroid/content/ClipData\$Item;" && (mn == "getText" || mn == "coerceToText")) {
             val recv = args.firstOrNull()
             val fv = recv?.let { if (it.objId >= 0) ctx.heap[it.objId]?.fields?.get("\$text") else null }
-            return emitOne(fv ?: SymVal(taint = DomainOps.combinedTaint(recv, ctx.heap), sourceTags = DomainOps.combinedSourceTags(recv, ctx.heap)))
+            return emitOne(ctx, fv ?: SymVal(taint = DomainOps.combinedTaint(recv, ctx.heap), sourceTags = DomainOps.combinedSourceTags(recv, ctx.heap)))
         }
         if (dc == "Landroid/util/SparseArray;") {
             val recv = args.firstOrNull()
@@ -2700,15 +2815,15 @@ class RuntimeModels(
                             sourceTags = obj.sourceTags + tags
                         )
                     }
-                    return emitOne(SymVal.UNKNOWN)
+                    return emitOne(ctx, SymVal.UNKNOWN)
                 }
                 "get" -> {
                     val idx = args.getOrNull(1)?.intVal?.toInt()
                     val obj = recv?.let { if (it.objId >= 0) ctx.heap[it.objId] else null }
                     if (obj != null && idx != null) {
-                        obj.arrayElems[idx]?.let { return emitOne(it) }
+                        obj.arrayElems[idx]?.let { return emitOne(ctx, it) }
                     }
-                    return emitOne(args.getOrNull(2) ?: obj?.arrayUnknown ?: SymVal.UNKNOWN)
+                    return emitOne(ctx, args.getOrNull(2) ?: obj?.arrayUnknown ?: SymVal.UNKNOWN)
                 }
             }
         }
@@ -2716,21 +2831,14 @@ class RuntimeModels(
         return null
     }
 
-    private fun modelConcurrencyAndCallbacks(
-        callerClassId: Int,
-        rootMethodId: Int,
-        rootClassId: Int,
-        dc: String,
-        mn: String,
-        params: Array<String>,
-        retDesc: String,
-        isStaticInvoke: Boolean,
-        args: List<SymVal>,
-        ctx: CallCtx,
-        allocSiteId: () -> Int,
-        emitOne: (SymVal) -> ModelOutcome,
-        emitMany: (List<SymVal>) -> ModelOutcome
-    ): ModelOutcome? {
+    private fun modelConcurrencyAndCallbacks(ctx: CallCtx): ModelOutcome? {
+        val rootMethodId = ctx.rootMethodId
+        val dc = ctx.dc
+        val retDesc = ctx.retDesc
+        val isStaticInvoke = ctx.isStaticInvoke
+        val mn = ctx.mn
+        val args = ctx.args
+        val allocSiteId = ctx.allocSiteId
         if (dc == "Ljava/lang/ref/Reference;" ||
             dc == "Ljava/lang/ref/WeakReference;" ||
             dc == "Ljava/lang/ref/SoftReference;" ||
@@ -2742,15 +2850,15 @@ class RuntimeModels(
                 "<init>" -> {
                     val referent = args.getOrNull(1) ?: SymVal.NULL
                     ctx.updateObj(recv?.objId ?: -1) { it.copy(fields = it.fields + ("\$referent" to referent)) }
-                    return emitOne(SymVal.UNKNOWN)
+                    return emitOne(ctx, SymVal.UNKNOWN)
                 }
                 "get" -> {
                     val ref = recv?.objId?.takeIf { it >= 0 }?.let { ctx.heap[it]?.fields?.get("\$referent") }
-                    return emitOne(ref ?: SymVal.NULL)
+                    return emitOne(ctx, ref ?: SymVal.NULL)
                 }
                 "clear" -> {
                     ctx.updateObj(recv?.objId ?: -1) { it.copy(fields = it.fields + ("\$referent" to SymVal.NULL)) }
-                    return emitOne(SymVal.UNKNOWN)
+                    return emitOne(ctx, SymVal.UNKNOWN)
                 }
             }
         }
@@ -2768,18 +2876,18 @@ class RuntimeModels(
                 "<init>" -> {
                     val initV = args.getOrNull(1) ?: defVal
                     ctx.updateObj(recv?.objId ?: -1) { it.copy(fields = it.fields + ("\$atomicVal" to initV)) }
-                    return emitOne(SymVal.UNKNOWN)
+                    return emitOne(ctx, SymVal.UNKNOWN)
                 }
-                "get" -> return emitOne(curVal)
+                "get" -> return emitOne(ctx, curVal)
                 "set", "lazySet" -> {
                     val nv = args.getOrNull(1) ?: defVal
                     ctx.updateObj(recv?.objId ?: -1) { it.copy(fields = it.fields + ("\$atomicVal" to nv)) }
-                    return emitOne(SymVal.UNKNOWN)
+                    return emitOne(ctx, SymVal.UNKNOWN)
                 }
                 "getAndSet" -> {
                     val nv = args.getOrNull(1) ?: defVal
                     ctx.updateObj(recv?.objId ?: -1) { it.copy(fields = it.fields + ("\$atomicVal" to nv)) }
-                    return emitOne(curVal)
+                    return emitOne(ctx, curVal)
                 }
                 "compareAndSet", "weakCompareAndSet" -> {
                     val exp = args.getOrNull(1) ?: SymVal.UNKNOWN
@@ -2788,12 +2896,12 @@ class RuntimeModels(
                     return when (eq) {
                         true -> {
                             ctx.updateObj(recv?.objId ?: -1) { it.copy(fields = it.fields + ("\$atomicVal" to upd)) }
-                            emitOne(SymVal.intConst(1L))
+                            emitOne(ctx, SymVal.intConst(1L))
                         }
-                        false -> emitOne(SymVal.intConst(0L))
+                        false -> emitOne(ctx, SymVal.intConst(0L))
                         null -> {
                             ctx.updateObj(recv?.objId ?: -1) { it.copy(fields = it.fields + ("\$atomicVal" to upd)) }
-                            emitOne(SymVal.intConst(1L))
+                            emitOne(ctx, SymVal.intConst(1L))
                         }
                     }
                 }
@@ -2805,7 +2913,7 @@ class RuntimeModels(
                     }
                     val nv = if (curVal.intVal != null && delta != null) SymVal.intConst(curVal.intVal + delta) else SymVal.INT_UNKNOWN
                     ctx.updateObj(recv?.objId ?: -1) { it.copy(fields = it.fields + ("\$atomicVal" to nv)) }
-                    return emitOne(if (mn.startsWith("get")) curVal else nv)
+                    return emitOne(ctx, if (mn.startsWith("get")) curVal else nv)
                 }
             }
         }
@@ -2823,7 +2931,7 @@ class RuntimeModels(
                     id,
                     HeapObj(concreteClassId = source.classIdOf(dc), stringContent = fieldName)
                 )
-                return emitOne(SymVal.obj(id))
+                return emitOne(ctx, SymVal.obj(id))
             }
             val updater = args.firstOrNull()
             val fieldName = updater?.objId?.takeIf { it >= 0 }?.let { ctx.heap[it]?.stringContent }
@@ -2833,16 +2941,16 @@ class RuntimeModels(
                 if (updater.isDefNonNull && target?.isDefNonNull == true) ctx.mayThrow = false
                 val curVal = ctx.heap[targetOid]?.fields?.get(fieldName) ?: defVal
                 when (mn) {
-                    "get" -> return emitOne(curVal)
+                    "get" -> return emitOne(ctx, curVal)
                     "set", "lazySet" -> {
                         val nv = args.getOrNull(2) ?: defVal
                         ctx.updateObj(targetOid) { it.copy(fields = it.fields + (fieldName to nv)) }
-                        return emitOne(SymVal.UNKNOWN)
+                        return emitOne(ctx, SymVal.UNKNOWN)
                     }
                     "getAndSet" -> {
                         val nv = args.getOrNull(2) ?: defVal
                         ctx.updateObj(targetOid) { it.copy(fields = it.fields + (fieldName to nv)) }
-                        return emitOne(curVal)
+                        return emitOne(ctx, curVal)
                     }
                     "compareAndSet", "weakCompareAndSet" -> {
                         val exp = args.getOrNull(2) ?: SymVal.UNKNOWN
@@ -2851,12 +2959,12 @@ class RuntimeModels(
                         return when (eq) {
                             true -> {
                                 ctx.updateObj(targetOid) { it.copy(fields = it.fields + (fieldName to upd)) }
-                                emitOne(SymVal.intConst(1L))
+                                emitOne(ctx, SymVal.intConst(1L))
                             }
-                            false -> emitOne(SymVal.intConst(0L))
+                            false -> emitOne(ctx, SymVal.intConst(0L))
                             null -> {
                                 ctx.updateObj(targetOid) { it.copy(fields = it.fields + (fieldName to upd)) }
-                                emitOne(SymVal.intConst(1L))
+                                emitOne(ctx, SymVal.intConst(1L))
                             }
                         }
                     }
@@ -2868,7 +2976,7 @@ class RuntimeModels(
                         }
                         val nv = if (curVal.intVal != null && delta != null) SymVal.intConst(curVal.intVal + delta) else SymVal.INT_UNKNOWN
                         ctx.updateObj(targetOid) { it.copy(fields = it.fields + (fieldName to nv)) }
-                        return emitOne(if (mn.startsWith("get")) curVal else nv)
+                        return emitOne(ctx, if (mn.startsWith("get")) curVal else nv)
                     }
                 }
             }
@@ -2895,12 +3003,12 @@ class RuntimeModels(
                     if (recv?.isDefNonNull == true && arrLen != null && arrLen >= 0) ctx.mayThrow = false
                     val initElems = if (a1 != null && a1.objId >= 0) ctx.heap[a1.objId]?.arrayElems ?: PersistentIntMap.empty() else PersistentIntMap.empty()
                     ctx.updateObj(recvOid) { it.copy(arrayLength = arrLen, arrayElems = initElems) }
-                    return emitOne(SymVal.UNKNOWN)
+                    return emitOne(ctx, SymVal.UNKNOWN)
                 }
                 "length" -> {
                     if (recv?.isDefNonNull == true) ctx.mayThrow = false
                     val len = arrObj?.arrayLength
-                    return emitOne(if (len != null) SymVal.intConst(len.toLong()) else SymVal.NON_NEG_INT)
+                    return emitOne(ctx, if (len != null) SymVal.intConst(len.toLong()) else SymVal.NON_NEG_INT)
                 }
                 "get" -> {
                     if (recv?.isDefNonNull == true && idxProvenInBounds) ctx.mayThrow = false
@@ -2909,7 +3017,7 @@ class RuntimeModels(
                         idxVal != null -> arrObj.arrayElems[idxVal] ?: arrObj.arrayUnknown ?: defVal
                         else -> arrObj.arrayUnknown ?: if (arrObj.arrayElems.isEmpty()) defVal else SymVal.UNKNOWN
                     }
-                    return emitOne(out)
+                    return emitOne(ctx, out)
                 }
                 "set", "lazySet" -> {
                     if (recv?.isDefNonNull == true && idxProvenInBounds) ctx.mayThrow = false
@@ -2918,7 +3026,7 @@ class RuntimeModels(
                         if (idxVal != null) obj.copy(arrayElems = obj.arrayElems.put(idxVal, nv))
                         else obj.copy(arrayUnknown = nv)
                     }
-                    return emitOne(SymVal.UNKNOWN)
+                    return emitOne(ctx, SymVal.UNKNOWN)
                 }
                 "getAndSet" -> {
                     if (recv?.isDefNonNull == true && idxProvenInBounds) ctx.mayThrow = false
@@ -2928,7 +3036,7 @@ class RuntimeModels(
                         if (idxVal != null) o.copy(arrayElems = o.arrayElems.put(idxVal, nv))
                         else o.copy(arrayUnknown = nv)
                     }
-                    return emitOne(cur)
+                    return emitOne(ctx, cur)
                 }
                 "compareAndSet", "weakCompareAndSet" -> {
                     if (recv?.isDefNonNull == true && idxProvenInBounds) ctx.mayThrow = false
@@ -2941,15 +3049,15 @@ class RuntimeModels(
                                 if (idxVal != null) o.copy(arrayElems = o.arrayElems.put(idxVal, upd))
                                 else o.copy(arrayUnknown = upd)
                             }
-                            emitOne(SymVal.intConst(1L))
+                            emitOne(ctx, SymVal.intConst(1L))
                         }
-                        false -> emitOne(SymVal.intConst(0L))
+                        false -> emitOne(ctx, SymVal.intConst(0L))
                         null -> {
                             ctx.updateObj(recvOid) { o ->
                                 if (idxVal != null) o.copy(arrayElems = o.arrayElems.put(idxVal, upd))
                                 else o.copy(arrayUnknown = upd)
                             }
-                            emitOne(SymVal.intConst(1L))
+                            emitOne(ctx, SymVal.intConst(1L))
                         }
                     }
                 }
@@ -2966,47 +3074,57 @@ class RuntimeModels(
                         if (idxVal != null) o.copy(arrayElems = o.arrayElems.put(idxVal, nv))
                         else o.copy(arrayUnknown = nv)
                     }
-                    return emitOne(if (mn.startsWith("get")) cur else nv)
+                    return emitOne(ctx, if (mn.startsWith("get")) cur else nv)
                 }
             }
         }
+        return modelLocksAndLooper(ctx)
+    }
+
+    private fun modelLocksAndLooper(ctx: CallCtx): ModelOutcome? {
+        val rootMethodId = ctx.rootMethodId
+        val dc = ctx.dc
+        val mn = ctx.mn
+        val retDesc = ctx.retDesc
+        val args = ctx.args
+        val allocSiteId = ctx.allocSiteId
         if (dc == "Ljava/lang/ThreadLocal;") {
             val recv = args.firstOrNull()
             when (mn) {
                 "<init>" -> {
                     ctx.mayThrow = false
-                    return emitOne(SymVal.UNKNOWN)
+                    return emitOne(ctx, SymVal.UNKNOWN)
                 }
                 "set" -> {
                     ctx.mayThrow = false
                     val v = args.getOrNull(1) ?: SymVal.NULL
                     ctx.updateObj(recv?.objId ?: -1) { it.copy(fields = it.fields + ("\$tl" to v)) }
-                    return emitOne(SymVal.UNKNOWN)
+                    return emitOne(ctx, SymVal.UNKNOWN)
                 }
                 "remove" -> {
                     ctx.mayThrow = false
                     ctx.updateObj(recv?.objId ?: -1) { it.copy(fields = it.fields - "\$tl") }
-                    return emitOne(SymVal.UNKNOWN)
+                    return emitOne(ctx, SymVal.UNKNOWN)
                 }
                 "get" -> {
                     ctx.mayThrow = false
                     val recvObj = recv?.let { if (it.objId >= 0) ctx.heap[it.objId] else null }
                     if (recvObj != null) {
                         val fv = recvObj.fields["\$tl"]
-                        if (fv != null) return emitOne(fv)
+                        if (fv != null) return emitOne(ctx, fv)
                         val initTargets = resolveDexTargetsOnReceiver(recv, "initialValue", ctx.heap)
                         if (initTargets.isNotEmpty()) {
                             return ModelOutcome.DispatchDex(initTargets, listOf(recv), ctx.heap, ctx.statics, ctx.crypto)
                         }
-                        return emitOne(SymVal.NULL)
+                        return emitOne(ctx, SymVal.NULL)
                     }
-                    return emitOne(SymVal.UNKNOWN)
+                    return emitOne(ctx, SymVal.UNKNOWN)
                 }
             }
         }
         if (dc == "Ljava/util/concurrent/locks/LockSupport;") {
             ctx.mayThrow = false
-            return emitOne(if (mn == "getBlocker") SymVal.NULL else SymVal.UNKNOWN)
+            return emitOne(ctx, if (mn == "getBlocker") SymVal.NULL else SymVal.UNKNOWN)
         }
         if (dc == "Ljava/util/concurrent/locks/ReentrantLock;" ||
             dc == "Ljava/util/concurrent/locks/Lock;" ||
@@ -3020,28 +3138,28 @@ class RuntimeModels(
             if (recv == null || recv.isDefNonNull) ctx.mayThrow = false
             return when (mn) {
                 "<init>", "lock", "lockInterruptibly", "unlock",
-                "signal", "signalAll", "awaitUninterruptibly" -> emitOne(SymVal.UNKNOWN)
-                "await" -> emitOne(if (retDesc == "Z") SymVal.intConst(0L) else SymVal.UNKNOWN)
-                "tryLock", "isHeldByCurrentThread" -> emitOne(SymVal.intConst(1L))
-                "awaitUntil", "isLocked", "isFair", "hasQueuedThreads" -> emitOne(SymVal.intConst(0L))
-                "awaitNanos" -> emitOne(SymVal.intConst(0L))
-                "getHoldCount" -> emitOne(SymVal.intConst(1L))
+                "signal", "signalAll", "awaitUninterruptibly" -> emitOne(ctx, SymVal.UNKNOWN)
+                "await" -> emitOne(ctx, if (retDesc == "Z") SymVal.intConst(0L) else SymVal.UNKNOWN)
+                "tryLock", "isHeldByCurrentThread" -> emitOne(ctx, SymVal.intConst(1L))
+                "awaitUntil", "isLocked", "isFair", "hasQueuedThreads" -> emitOne(ctx, SymVal.intConst(0L))
+                "awaitNanos" -> emitOne(ctx, SymVal.intConst(0L))
+                "getHoldCount" -> emitOne(ctx, SymVal.intConst(1L))
                 "newCondition" -> {
                     val id = allocSiteId()
                     ctx.heap = ctx.heap.put(id, HeapObj(source.internClassId("Ljava/util/concurrent/locks/Condition;")))
-                    emitOne(SymVal.obj(id))
+                    emitOne(ctx, SymVal.obj(id))
                 }
                 "readLock" -> {
                     val id = allocSiteId()
                     ctx.heap = ctx.heap.put(id, HeapObj(source.internClassId("Ljava/util/concurrent/locks/ReentrantReadWriteLock\$ReadLock;")))
-                    emitOne(SymVal.obj(id))
+                    emitOne(ctx, SymVal.obj(id))
                 }
                 "writeLock" -> {
                     val id = allocSiteId()
                     ctx.heap = ctx.heap.put(id, HeapObj(source.internClassId("Ljava/util/concurrent/locks/ReentrantReadWriteLock\$WriteLock;")))
-                    emitOne(SymVal.obj(id))
+                    emitOne(ctx, SymVal.obj(id))
                 }
-                else -> emitOne(SymVal.UNKNOWN)
+                else -> emitOne(ctx, SymVal.UNKNOWN)
             }
         }
         if (dc == "Ljava/util/concurrent/TimeUnit;") {
@@ -3065,9 +3183,9 @@ class RuntimeModels(
                             "toHours" -> recvUnit.toHours(dur)
                             else -> recvUnit.toDays(dur)
                         }
-                        return emitOne(SymVal.intConst(out))
+                        return emitOne(ctx, SymVal.intConst(out))
                     }
-                    return emitOne(SymVal.INT_UNKNOWN)
+                    return emitOne(ctx, SymVal.INT_UNKNOWN)
                 }
                 "convert" -> {
                     val srcUnit = args.getOrNull(2)?.objId?.takeIf { it >= 0 }?.let { oid ->
@@ -3077,23 +3195,23 @@ class RuntimeModels(
                     }
                     if (recv?.isDefNonNull == true && args.getOrNull(2)?.isDefNonNull == true) ctx.mayThrow = false
                     if (recvUnit != null && dur != null && srcUnit != null) {
-                        return emitOne(SymVal.intConst(recvUnit.convert(dur, srcUnit)))
+                        return emitOne(ctx, SymVal.intConst(recvUnit.convert(dur, srcUnit)))
                     }
-                    return emitOne(SymVal.INT_UNKNOWN)
+                    return emitOne(ctx, SymVal.INT_UNKNOWN)
                 }
                 "sleep", "timedWait", "timedJoin" -> {
                     if (recv?.isDefNonNull == true) ctx.mayThrow = false
-                    return emitOne(SymVal.UNKNOWN)
+                    return emitOne(ctx, SymVal.UNKNOWN)
                 }
                 "name", "toString" -> {
                     if (recv?.isDefNonNull == true) ctx.mayThrow = false
                     val nm = recv?.objId?.takeIf { it >= 0 }?.let { ctx.heap[it]?.fields?.get("\$enumName") }
-                    return emitOne(nm ?: SymVal.NON_NULL_UNKNOWN)
+                    return emitOne(ctx, nm ?: SymVal.NON_NULL_UNKNOWN)
                 }
                 "ordinal" -> {
                     if (recv?.isDefNonNull == true) ctx.mayThrow = false
                     val ord = recv?.objId?.takeIf { it >= 0 }?.let { ctx.heap[it]?.fields?.get("\$enumOrdinal") }
-                    return emitOne(ord ?: SymVal.INT_UNKNOWN)
+                    return emitOne(ctx, ord ?: SymVal.INT_UNKNOWN)
                 }
             }
         }
@@ -3104,28 +3222,28 @@ class RuntimeModels(
                     ctx.mayThrow = false
                     val existing = ctx.statics[SYNTH_MAIN_LOOPER_FID]
                     if (existing != null && existing.objId >= 0 && existing.objId in ctx.heap) {
-                        return emitOne(existing)
+                        return emitOne(ctx, existing)
                     }
                     val id = allocSiteId()
                     ctx.heap = ctx.heap.put(id, HeapObj(concreteClassId = source.classIdOf("Landroid/os/Looper;")))
                     val v = SymVal.obj(id)
                     ctx.statics = ctx.statics.put(SYNTH_MAIN_LOOPER_FID, v)
-                    return emitOne(v)
+                    return emitOne(ctx, v)
                 }
                 "myLooper" -> {
                     ctx.mayThrow = false
                     if (!isBgRoot) {
                         val existing = ctx.statics[SYNTH_MAIN_LOOPER_FID]
                         if (existing != null && existing.objId >= 0 && existing.objId in ctx.heap) {
-                            return emitOne(existing)
+                            return emitOne(ctx, existing)
                         }
                         val id = allocSiteId()
                         ctx.heap = ctx.heap.put(id, HeapObj(concreteClassId = source.classIdOf("Landroid/os/Looper;")))
                         val v = SymVal.obj(id)
                         ctx.statics = ctx.statics.put(SYNTH_MAIN_LOOPER_FID, v)
-                        return emitOne(v)
+                        return emitOne(ctx, v)
                     }
-                    return emitOne(SymVal.UNKNOWN)
+                    return emitOne(ctx, SymVal.UNKNOWN)
                 }
                 "getThread" -> {
                     ctx.mayThrow = false
@@ -3134,46 +3252,60 @@ class RuntimeModels(
                     if (mainLooper != null && recv != null && recv.objId == mainLooper.objId) {
                         val existing = ctx.statics[SYNTH_MAIN_THREAD_FID]
                         if (existing != null && existing.objId >= 0 && existing.objId in ctx.heap) {
-                            return emitOne(existing)
+                            return emitOne(ctx, existing)
                         }
                         val id = allocSiteId()
                         ctx.heap = ctx.heap.put(id, HeapObj(concreteClassId = source.classIdOf("Ljava/lang/Thread;")))
                         val v = SymVal.obj(id)
                         ctx.statics = ctx.statics.put(SYNTH_MAIN_THREAD_FID, v)
-                        return emitOne(v)
+                        return emitOne(ctx, v)
                     }
                     val id = allocSiteId()
                     ctx.heap = ctx.heap.put(id, HeapObj(concreteClassId = source.classIdOf("Ljava/lang/Thread;")))
-                    return emitOne(SymVal.obj(id))
+                    return emitOne(ctx, SymVal.obj(id))
                 }
                 "isCurrentThread" -> {
                     ctx.mayThrow = false
                     val recv = args.firstOrNull()
                     val mainLooper = ctx.statics[SYNTH_MAIN_LOOPER_FID]
                     if (mainLooper != null && recv != null && recv.objId == mainLooper.objId) {
-                        return emitOne(SymVal.intConst(if (isBgRoot) 0L else 1L))
+                        return emitOne(ctx, SymVal.intConst(if (isBgRoot) 0L else 1L))
                     }
-                    return emitOne(SymVal.INT_UNKNOWN)
+                    return emitOne(ctx, SymVal.INT_UNKNOWN)
                 }
             }
         }
+        return modelThreadAndAndroidAsync(ctx)
+    }
+
+    private fun modelThreadAndAndroidAsync(ctx: CallCtx): ModelOutcome? {
+        val callerClassId = ctx.callerClassId
+        val rootMethodId = ctx.rootMethodId
+        val rootClassId = ctx.rootClassId
+        val dc = ctx.dc
+        val mn = ctx.mn
+        val params = ctx.params
+        val retDesc = ctx.retDesc
+        val isStaticInvoke = ctx.isStaticInvoke
+        val args = ctx.args
+        val allocSiteId = ctx.allocSiteId
         if (dc == "Ljava/lang/Thread;" && mn == "currentThread") {
             ctx.mayThrow = false
             val isBgRoot = source.methodMeta(rootMethodId).name in BACKGROUND_ROOT_METHODS
             if (!isBgRoot) {
                 val existing = ctx.statics[SYNTH_MAIN_THREAD_FID]
                 if (existing != null && existing.objId >= 0 && existing.objId in ctx.heap) {
-                    return emitOne(existing)
+                    return emitOne(ctx, existing)
                 }
                 val id = allocSiteId()
                 ctx.heap = ctx.heap.put(id, HeapObj(concreteClassId = source.classIdOf("Ljava/lang/Thread;")))
                 val v = SymVal.obj(id)
                 ctx.statics = ctx.statics.put(SYNTH_MAIN_THREAD_FID, v)
-                return emitOne(v)
+                return emitOne(ctx, v)
             }
             val id = allocSiteId()
             ctx.heap = ctx.heap.put(id, HeapObj(concreteClassId = source.classIdOf("Ljava/lang/Thread;")))
-            return emitOne(SymVal.obj(id))
+            return emitOne(ctx, SymVal.obj(id))
         }
         if (dc == "Ljava/lang/Thread;" && mn == "getStackTrace") {
             ctx.mayThrow = false
@@ -3182,11 +3314,11 @@ class RuntimeModels(
                 id,
                 HeapObj(concreteClassId = source.classIdOf("[Ljava/lang/StackTraceElement;"), arrayLength = 0)
             )
-            return emitOne(SymVal.obj(id))
+            return emitOne(ctx, SymVal.obj(id))
         }
         if (dc == "Ljava/lang/Thread;" && (mn == "interrupted" || mn == "isInterrupted")) {
             ctx.mayThrow = false
-            return emitOne(SymVal.intConst(0L))
+            return emitOne(ctx, SymVal.intConst(0L))
         }
         if (dc == "Ljava/lang/Thread;" && mn == "<init>") {
             ctx.mayThrow = false
@@ -3195,7 +3327,7 @@ class RuntimeModels(
             if (recv != null && target != null && target.objId >= 0) {
                 ctx.updateObj(recv.objId) { it.copy(fields = it.fields + ("\$target" to target)) }
             }
-            return emitOne(SymVal.UNKNOWN)
+            return emitOne(ctx, SymVal.UNKNOWN)
         }
         if (dc == "Ljava/lang/Thread;" && mn == "join") {
             ctx.mayThrow = false
@@ -3212,7 +3344,7 @@ class RuntimeModels(
                     return ModelOutcome.DispatchDex(targets, listOf(candidate), ctx.heap, ctx.statics, ctx.crypto, isThreadStart = false)
                 }
             }
-            return emitOne(SymVal.UNKNOWN)
+            return emitOne(ctx, SymVal.UNKNOWN)
         }
         if (dc == "Ljava/lang/Thread;" &&
             (mn == "setDaemon" || mn == "setName" || mn == "setPriority" || mn == "setContextClassLoader" ||
@@ -3221,7 +3353,7 @@ class RuntimeModels(
                 mn == "sleep" || mn == "yield")
         ) {
             ctx.mayThrow = false
-            return emitOne(
+            return emitOne(ctx, 
                 when (mn) {
                     "getName" -> SymVal.strConst("Thread")
                     "getId" -> SymVal.intConst(1L)
@@ -3239,7 +3371,7 @@ class RuntimeModels(
                     if (recv != null && recv.objId >= 0 && task != null && task.objId >= 0) {
                         ctx.updateObj(recv.objId) { it.copy(fields = it.fields + ("\$task" to task)) }
                     }
-                    return emitOne(SymVal.UNKNOWN)
+                    return emitOne(ctx, SymVal.UNKNOWN)
                 }
                 "run", "runAndReset" -> {
                     val task = recv?.let { if (it.objId >= 0) ctx.heap[it.objId]?.fields?.get("\$task") else null }
@@ -3250,7 +3382,7 @@ class RuntimeModels(
                             return ModelOutcome.DispatchDex(targets, listOf(task), ctx.heap, ctx.statics, ctx.crypto)
                         }
                     }
-                    return emitOne(SymVal.UNKNOWN)
+                    return emitOne(ctx, SymVal.UNKNOWN)
                 }
             }
         }
@@ -3302,7 +3434,7 @@ class RuntimeModels(
                     (dc == "Landroid/os/AsyncTask;" && isStaticInvoke)
                 return ModelOutcome.DispatchDex(targets, listOf(candidate), ctx.heap, ctx.statics, ctx.crypto, isThreadStart = isAsyncThread)
             }
-            return emitOne(SymVal.UNKNOWN)
+            return emitOne(ctx, SymVal.UNKNOWN)
         }
         if (dc == "Landroid/os/AsyncTask;" && !isStaticInvoke && (mn == "execute" || mn == "executeOnExecutor")) {
             val recv = args.firstOrNull()
@@ -3313,7 +3445,7 @@ class RuntimeModels(
                 args.lastOrNull()?.takeIf { it != recv }?.let { callArgs.add(it) }
                 return ModelOutcome.DispatchDex(targets, callArgs, ctx.heap, ctx.statics, ctx.crypto)
             }
-            return emitOne(SymVal.UNKNOWN)
+            return emitOne(ctx, SymVal.UNKNOWN)
         }
         if (dc == "Landroid/os/Handler;" && (mn == "sendMessage" || mn == "sendMessageDelayed" || mn == "dispatchMessage")) {
             val recv = args.firstOrNull()
@@ -3329,7 +3461,7 @@ class RuntimeModels(
                     return ModelOutcome.DispatchDex(targets, listOf(recv, msg), ctx.heap, ctx.statics, ctx.crypto, publishedChannels = ctx.published)
                 }
             }
-            return emitOne(SymVal.intConst(1L))
+            return emitOne(ctx, SymVal.intConst(1L))
         }
         if (dc == "Landroid/os/Handler;") {
             when (mn) {
@@ -3340,26 +3472,26 @@ class RuntimeModels(
                     if (recv != null && recv.objId >= 0 && looperArg != null) {
                         ctx.updateObj(recv.objId) { it.copy(fields = it.fields + ("\$looper" to looperArg)) }
                     }
-                    return emitOne(SymVal.UNKNOWN)
+                    return emitOne(ctx, SymVal.UNKNOWN)
                 }
                 "getLooper" -> {
                     ctx.mayThrow = false
                     val recv = args.firstOrNull()
                     val stored = recv?.objId?.takeIf { it >= 0 }?.let { ctx.heap[it]?.fields?.get("\$looper") }
-                    if (stored != null) return emitOne(stored)
+                    if (stored != null) return emitOne(ctx, stored)
                     val isBgRoot = source.methodMeta(rootMethodId).name in BACKGROUND_ROOT_METHODS
                     if (!isBgRoot) {
                         val existing = ctx.statics[SYNTH_MAIN_LOOPER_FID]
                         if (existing != null && existing.objId >= 0 && existing.objId in ctx.heap) {
-                            return emitOne(existing)
+                            return emitOne(ctx, existing)
                         }
                         val id = allocSiteId()
                         ctx.heap = ctx.heap.put(id, HeapObj(concreteClassId = source.classIdOf("Landroid/os/Looper;")))
                         val v = SymVal.obj(id)
                         ctx.statics = ctx.statics.put(SYNTH_MAIN_LOOPER_FID, v)
-                        return emitOne(v)
+                        return emitOne(ctx, v)
                     }
-                    return emitOne(SymVal.UNKNOWN)
+                    return emitOne(ctx, SymVal.UNKNOWN)
                 }
             }
         }
@@ -3377,11 +3509,11 @@ class RuntimeModels(
                         }
                         ctx.updateObj(args[0].objId) { it.copy(fields = it.fields + ("\$handler" to hArg!!)) }
                     }
-                    return emitOne(SymVal.UNKNOWN)
+                    return emitOne(ctx, SymVal.UNKNOWN)
                 }
                 "getBinder" -> {
                     val recv = args.firstOrNull()
-                    return emitOne(recv ?: SymVal.UNKNOWN)
+                    return emitOne(ctx, recv ?: SymVal.UNKNOWN)
                 }
                 "send" -> {
                     val msg = args.getOrNull(1) ?: SymVal.UNKNOWN
@@ -3404,7 +3536,7 @@ class RuntimeModels(
                             }
                         }
                     }
-                    return emitOne(SymVal.UNKNOWN)
+                    return emitOne(ctx, SymVal.UNKNOWN)
                 }
             }
         }
@@ -3435,10 +3567,10 @@ class RuntimeModels(
                         ctx.heap = ctx.heap.put(oid, HeapObj(concreteClassId = cid, fields = fields))
                         implVals.add(SymVal.obj(oid))
                     }
-                    if (implVals.isNotEmpty()) return emitMany(implVals)
+                    if (implVals.isNotEmpty()) return emitMany(ctx, implVals)
                 }
             }
-            return emitOne(SymVal.NULL)
+            return emitOne(ctx, SymVal.NULL)
         }
 
         if (dc == "Landroid/location/LocationManager;") {
@@ -3446,7 +3578,7 @@ class RuntimeModels(
                 val locCid = if (locationClassId >= 0) locationClassId else source.classIdOf("Landroid/location/Location;")
                 val oid = allocSiteId()
                 ctx.heap = ctx.heap.put(oid, HeapObj(concreteClassId = locCid))
-                return emitOne(SymVal.obj(oid))
+                return emitOne(ctx, SymVal.obj(oid))
             }
             if (mn == "requestLocationUpdates" || mn == "requestSingleUpdate") {
                 if (args.firstOrNull()?.isDefNonNull == true) ctx.mayThrow = false
@@ -3462,48 +3594,19 @@ class RuntimeModels(
                         }
                     }
                 }
-                return emitOne(SymVal.UNKNOWN)
+                return emitOne(ctx, SymVal.UNKNOWN)
             }
         }
 
         return null
     }
 
-    private fun modelStreamsAndNetwork(
-        dc: String,
-        mn: String,
-        params: Array<String>,
-        args: List<SymVal>,
-        ctx: CallCtx,
-        allocSiteId: () -> Int,
-        emitOne: (SymVal) -> ModelOutcome
-    ): ModelOutcome? {
-        if (dc == "Landroid/util/Log;") {
-            ctx.mayThrow = false
-            return when (mn) {
-                "isLoggable" -> {
-                    val level = args.getOrNull(1)?.intVal
-                    emitOne(SymVal.intConst(if (level != null && level >= 4L) 1L else 0L))
-                }
-                "v", "d", "i", "w", "e", "wtf", "println" -> emitOne(SymVal.intConst(0L))
-                "getStackTraceString" -> emitOne(SymVal.strConst(""))
-                else -> emitOne(SymVal.UNKNOWN)
-            }
-        }
-        if (dc == "Ljava/util/logging/Logger;") {
-            ctx.mayThrow = false
-            return when (mn) {
-                "getLogger", "getAnonymousLogger", "getGlobal" -> {
-                    val id = allocSiteId()
-                    ctx.heap = ctx.heap.put(id, HeapObj(source.internClassId(dc)))
-                    emitOne(SymVal.obj(id))
-                }
-                "isLoggable" -> emitOne(SymVal.intConst(0L))
-                "getLevel", "getParent" -> emitOne(SymVal.NULL)
-                "getName" -> emitOne(SymVal.NON_NULL_UNKNOWN)
-                else -> emitOne(SymVal.UNKNOWN)
-            }
-        }
+    private fun modelRegex(ctx: CallCtx): ModelOutcome? {
+        val dc = ctx.dc
+        val mn = ctx.mn
+        val params = ctx.params
+        val args = ctx.args
+        val allocSiteId = ctx.allocSiteId
         if (dc == "Ljava/util/regex/Pattern;") {
             when (mn) {
                 "compile" -> {
@@ -3518,17 +3621,17 @@ class RuntimeModels(
                     }
                     fields["\$flags"] = SymVal.intConst(flags.toLong())
                     ctx.heap = ctx.heap.put(id, HeapObj(source.internClassId(dc), fields = fields, stringContent = regexStr))
-                    return emitOne(SymVal.obj(id))
+                    return emitOne(ctx, SymVal.obj(id))
                 }
                 "pattern", "toString" -> {
                     if (args.firstOrNull()?.isDefNonNull == true) ctx.mayThrow = false
                     val r = args.firstOrNull()?.objId?.takeIf { it >= 0 }?.let { ctx.heap[it]?.fields?.get("\$regex") }
-                    return emitOne(r ?: SymVal.NON_NULL_UNKNOWN)
+                    return emitOne(ctx, r ?: SymVal.NON_NULL_UNKNOWN)
                 }
                 "flags" -> {
                     if (args.firstOrNull()?.isDefNonNull == true) ctx.mayThrow = false
                     val f = args.firstOrNull()?.objId?.takeIf { it >= 0 }?.let { ctx.heap[it]?.fields?.get("\$flags") }
-                    return emitOne(f ?: SymVal.INT_UNKNOWN)
+                    return emitOne(ctx, f ?: SymVal.INT_UNKNOWN)
                 }
                 "matcher" -> {
                     val recv = args.firstOrNull()
@@ -3550,7 +3653,7 @@ class RuntimeModels(
                             sourceTags = DomainOps.combinedSourceTags(inputVal, ctx.heap)
                         )
                     )
-                    return emitOne(SymVal.obj(id))
+                    return emitOne(ctx, SymVal.obj(id))
                 }
                 "matches" -> {
                     val regexStr = DomainOps.exactStringOf(args.getOrNull(0), ctx.heap)
@@ -3559,10 +3662,10 @@ class RuntimeModels(
                         val m = runCatching { java.util.regex.Pattern.matches(regexStr, inputStr) }.getOrNull()
                         if (m != null) {
                             ctx.mayThrow = false
-                            return emitOne(SymVal.intConst(if (m) 1L else 0L))
+                            return emitOne(ctx, SymVal.intConst(if (m) 1L else 0L))
                         }
                     }
-                    return emitOne(SymVal.BOOL_UNKNOWN)
+                    return emitOne(ctx, SymVal.BOOL_UNKNOWN)
                 }
                 "split" -> {
                     val recv = args.firstOrNull()
@@ -3597,15 +3700,15 @@ class RuntimeModels(
                             flags = if (len != null) ObjFlags.FRESH_LOCAL_NEW else 0
                         )
                     )
-                    return emitOne(SymVal.obj(id, t).copy(sourceTags = tags))
+                    return emitOne(ctx, SymVal.obj(id, t).copy(sourceTags = tags))
                 }
                 "quote" -> {
                     val s = DomainOps.exactStringOf(args.getOrNull(0), ctx.heap)
                     if (s != null) {
                         ctx.mayThrow = false
-                        return emitOne(SymVal.strConst(java.util.regex.Pattern.quote(s)))
+                        return emitOne(ctx, SymVal.strConst(java.util.regex.Pattern.quote(s)))
                     }
-                    return emitOne(SymVal.NON_NULL_UNKNOWN)
+                    return emitOne(ctx, SymVal.NON_NULL_UNKNOWN)
                 }
             }
         }
@@ -3696,10 +3799,10 @@ class RuntimeModels(
                                     fields = nf
                                 )
                             }
-                            return emitOne(SymVal.intConst(if (ok) 1L else 0L))
+                            return emitOne(ctx, SymVal.intConst(if (ok) 1L else 0L))
                         }
                     }
-                    return emitOne(SymVal.BOOL_UNKNOWN)
+                    return emitOne(ctx, SymVal.BOOL_UNKNOWN)
                 }
                 "region" -> {
                     val rs = args.getOrNull(1)?.intVal?.toInt()
@@ -3724,15 +3827,15 @@ class RuntimeModels(
                             o.copy(fields = nf, listEntries = emptyList())
                         }
                     }
-                    return emitOne(recv ?: SymVal.NON_NULL_UNKNOWN)
+                    return emitOne(ctx, recv ?: SymVal.NON_NULL_UNKNOWN)
                 }
                 "regionStart" -> {
                     if (recv?.isDefNonNull == true) ctx.mayThrow = false
-                    return emitOne(SymVal.intConst(regionStart.toLong()))
+                    return emitOne(ctx, SymVal.intConst(regionStart.toLong()))
                 }
                 "regionEnd" -> {
                     if (recv?.isDefNonNull == true) ctx.mayThrow = false
-                    return emitOne(if (regionEnd >= 0) SymVal.intConst(regionEnd.toLong()) else SymVal.NON_NEG_INT)
+                    return emitOne(ctx, if (regionEnd >= 0) SymVal.intConst(regionEnd.toLong()) else SymVal.NON_NEG_INT)
                 }
                 "useTransparentBounds" -> {
                     if (recv?.isDefNonNull == true) ctx.mayThrow = false
@@ -3740,7 +3843,7 @@ class RuntimeModels(
                     if (recv != null && recv.objId >= 0 && b != null) {
                         ctx.updateObj(recv.objId) { o -> o.copy(fields = o.fields + ("\$transparentBounds" to SymVal.intConst(b))) }
                     }
-                    return emitOne(recv ?: SymVal.NON_NULL_UNKNOWN)
+                    return emitOne(ctx, recv ?: SymVal.NON_NULL_UNKNOWN)
                 }
                 "useAnchoringBounds" -> {
                     if (recv?.isDefNonNull == true) ctx.mayThrow = false
@@ -3748,12 +3851,12 @@ class RuntimeModels(
                     if (recv != null && recv.objId >= 0 && b != null) {
                         ctx.updateObj(recv.objId) { o -> o.copy(fields = o.fields + ("\$anchoringBounds" to SymVal.intConst(b))) }
                     }
-                    return emitOne(recv ?: SymVal.NON_NULL_UNKNOWN)
+                    return emitOne(ctx, recv ?: SymVal.NON_NULL_UNKNOWN)
                 }
                 "hitEnd" -> {
                     if (recv?.isDefNonNull == true) ctx.mayThrow = false
                     val h = mObj?.fields?.get("\$hitEnd")
-                    return emitOne(h ?: SymVal.BOOL_UNKNOWN)
+                    return emitOne(ctx, h ?: SymVal.BOOL_UNKNOWN)
                 }
                 "start", "end" -> {
                     val idx = if (params.size == 1 && params[0] == "I") args.getOrNull(1)?.intVal?.toInt() else 0
@@ -3762,29 +3865,29 @@ class RuntimeModels(
                         val pos = mObj.fields[key]
                         if (pos != null) {
                             ctx.mayThrow = false
-                            return emitOne(pos)
+                            return emitOne(ctx, pos)
                         }
                     }
-                    return emitOne(SymVal.INT_UNKNOWN)
+                    return emitOne(ctx, SymVal.INT_UNKNOWN)
                 }
                 "group" -> {
                     val idx = if (params.size == 1 && params[0] == "I") args.getOrNull(1)?.intVal?.toInt() else 0
                     if (mObj != null && mObj.fields["\$matched"]?.intVal == 1L && idx != null && idx in mObj.listEntries.indices) {
                         ctx.mayThrow = false
-                        return emitOne(mObj.listEntries[idx])
+                        return emitOne(ctx, mObj.listEntries[idx])
                     }
-                    return emitOne(SymVal(nullness = Nullness.MAYBE_NULL, taint = t, sourceTags = tags))
+                    return emitOne(ctx, SymVal(nullness = Nullness.MAYBE_NULL, taint = t, sourceTags = tags))
                 }
                 "groupCount" -> {
                     if (recv?.isDefNonNull == true) ctx.mayThrow = false
                     if (mObj != null && mObj.listEntries.isNotEmpty()) {
-                        return emitOne(SymVal.intConst((mObj.listEntries.size - 1).toLong()))
+                        return emitOne(ctx, SymVal.intConst((mObj.listEntries.size - 1).toLong()))
                     }
                     if (regexStr != null && regexStr.length <= 1024) {
                         val gc = runCatching { java.util.regex.Pattern.compile(regexStr, flags).matcher("").groupCount() }.getOrNull()
-                        if (gc != null) return emitOne(SymVal.intConst(gc.toLong()))
+                        if (gc != null) return emitOne(ctx, SymVal.intConst(gc.toLong()))
                     }
-                    return emitOne(SymVal.NON_NEG_INT)
+                    return emitOne(ctx, SymVal.NON_NEG_INT)
                 }
                 "replaceAll", "replaceFirst" -> {
                     val repArg = args.getOrNull(1)
@@ -3798,18 +3901,18 @@ class RuntimeModels(
                         }.getOrNull()
                         if (replaced != null) {
                             ctx.mayThrow = false
-                            return emitOne(SymVal.strConst(replaced, outTaint).copy(sourceTags = outTags))
+                            return emitOne(ctx, SymVal.strConst(replaced, outTaint).copy(sourceTags = outTags))
                         }
                     }
-                    return emitOne(SymVal(nullness = Nullness.NON_NULL, taint = outTaint, sourceTags = outTags))
+                    return emitOne(ctx, SymVal(nullness = Nullness.NON_NULL, taint = outTaint, sourceTags = outTags))
                 }
                 "quoteReplacement" -> {
                     val s = DomainOps.exactStringOf(args.getOrNull(0), ctx.heap)
                     if (s != null) {
                         ctx.mayThrow = false
-                        return emitOne(SymVal.strConst(java.util.regex.Matcher.quoteReplacement(s)))
+                        return emitOne(ctx, SymVal.strConst(java.util.regex.Matcher.quoteReplacement(s)))
                     }
-                    return emitOne(SymVal.NON_NULL_UNKNOWN)
+                    return emitOne(ctx, SymVal.NON_NULL_UNKNOWN)
                 }
                 "reset" -> {
                     if (recv?.isDefNonNull == true) ctx.mayThrow = false
@@ -3825,8 +3928,43 @@ class RuntimeModels(
                             o.copy(fields = nf, listEntries = emptyList())
                         }
                     }
-                    return emitOne(recv ?: SymVal.NON_NULL_UNKNOWN)
+                    return emitOne(ctx, recv ?: SymVal.NON_NULL_UNKNOWN)
                 }
+            }
+        }
+        return null
+    }
+
+    private fun modelStreamsAndNetwork(ctx: CallCtx): ModelOutcome? {
+        val dc = ctx.dc
+        val mn = ctx.mn
+        val params = ctx.params
+        val args = ctx.args
+        val allocSiteId = ctx.allocSiteId
+        if (dc == "Landroid/util/Log;") {
+            ctx.mayThrow = false
+            return when (mn) {
+                "isLoggable" -> {
+                    val level = args.getOrNull(1)?.intVal
+                    emitOne(ctx, SymVal.intConst(if (level != null && level >= 4L) 1L else 0L))
+                }
+                "v", "d", "i", "w", "e", "wtf", "println" -> emitOne(ctx, SymVal.intConst(0L))
+                "getStackTraceString" -> emitOne(ctx, SymVal.strConst(""))
+                else -> emitOne(ctx, SymVal.UNKNOWN)
+            }
+        }
+        if (dc == "Ljava/util/logging/Logger;") {
+            ctx.mayThrow = false
+            return when (mn) {
+                "getLogger", "getAnonymousLogger", "getGlobal" -> {
+                    val id = allocSiteId()
+                    ctx.heap = ctx.heap.put(id, HeapObj(source.internClassId(dc)))
+                    emitOne(ctx, SymVal.obj(id))
+                }
+                "isLoggable" -> emitOne(ctx, SymVal.intConst(0L))
+                "getLevel", "getParent" -> emitOne(ctx, SymVal.NULL)
+                "getName" -> emitOne(ctx, SymVal.NON_NULL_UNKNOWN)
+                else -> emitOne(ctx, SymVal.UNKNOWN)
             }
         }
         if (dc == "Landroid/content/pm/PackageManager\$PackageInfoFlags;") {
@@ -3837,7 +3975,7 @@ class RuntimeModels(
                     id,
                     HeapObj(source.internClassId(dc), fields = mapOf("\$val" to (args.getOrNull(0) ?: SymVal.intConst(0L))))
                 )
-                return emitOne(SymVal.obj(id))
+                return emitOne(ctx, SymVal.obj(id))
             }
         }
         if (dc == "Landroid/content/pm/PackageManager;") {
@@ -3861,7 +3999,7 @@ class RuntimeModels(
                                 flags = ObjFlags.FRESH_LOCAL_NEW
                             )
                         )
-                        return emitOne(SymVal.obj(id))
+                        return emitOne(ctx, SymVal.obj(id))
                     }
                 }
             }
@@ -3874,7 +4012,7 @@ class RuntimeModels(
                         ctx.mayThrow = false
                     }
                     ctx.updateObj(recv?.objId ?: -1) { it.copy(stringContent = it.stringContent ?: "") }
-                    return emitOne(SymVal.UNKNOWN)
+                    return emitOne(ctx, SymVal.UNKNOWN)
                 }
                 "write" -> {
                     val data = args.getOrNull(1)
@@ -3900,17 +4038,17 @@ class RuntimeModels(
                         } else o.stringContent
                         o.copy(stringContent = nextStr, taint = o.taint or t, sourceTags = o.sourceTags + tags)
                     }
-                    return emitOne(SymVal.UNKNOWN)
+                    return emitOne(ctx, SymVal.UNKNOWN)
                 }
                 "size" -> {
                     if (recv?.isDefNonNull == true) ctx.mayThrow = false
                     val s = recv?.let { if (it.objId >= 0) ctx.heap[it.objId]?.stringContent else null }
-                    return emitOne(if (s != null) SymVal.intConst(s.toByteArray(Charsets.UTF_8).size.toLong()) else SymVal.UNKNOWN)
+                    return emitOne(ctx, if (s != null) SymVal.intConst(s.toByteArray(Charsets.UTF_8).size.toLong()) else SymVal.UNKNOWN)
                 }
                 "reset" -> {
                     if (recv?.isDefNonNull == true) ctx.mayThrow = false
                     ctx.updateObj(recv?.objId ?: -1) { it.copy(stringContent = "") }
-                    return emitOne(SymVal.UNKNOWN)
+                    return emitOne(ctx, SymVal.UNKNOWN)
                 }
                 "toByteArray" -> {
                     if (recv?.isDefNonNull == true) ctx.mayThrow = false
@@ -3939,18 +4077,18 @@ class RuntimeModels(
                             stringContent = s
                         )
                     )
-                    return emitOne(SymVal.obj(id, t).copy(sourceTags = tags))
+                    return emitOne(ctx, SymVal.obj(id, t).copy(sourceTags = tags))
                 }
                 "toString" -> {
                     if (recv?.isDefNonNull == true && params.isEmpty()) ctx.mayThrow = false
                     val s = DomainOps.stringOf(recv, ctx.heap)
                     val t = DomainOps.combinedTaint(recv, ctx.heap)
                     val tags = DomainOps.combinedSourceTags(recv, ctx.heap)
-                    return emitOne(if (s != null) SymVal.strConst(s, t).copy(sourceTags = tags) else SymVal(nullness = Nullness.NON_NULL, taint = t, sourceTags = tags))
+                    return emitOne(ctx, if (s != null) SymVal.strConst(s, t).copy(sourceTags = tags) else SymVal(nullness = Nullness.NON_NULL, taint = t, sourceTags = tags))
                 }
                 "flush", "close" -> {
                     if (recv?.isDefNonNull == true) ctx.mayThrow = false
-                    return emitOne(SymVal.UNKNOWN)
+                    return emitOne(ctx, SymVal.UNKNOWN)
                 }
             }
         }
@@ -3962,7 +4100,7 @@ class RuntimeModels(
                         ctx.mayThrow = false
                     }
                     ctx.updateObj(recv?.objId ?: -1) { it.copy(stringContent = it.stringContent ?: "") }
-                    return emitOne(SymVal.UNKNOWN)
+                    return emitOne(ctx, SymVal.UNKNOWN)
                 }
                 "write", "append" -> {
                     if (recv?.isDefNonNull == true) ctx.mayThrow = false
@@ -3996,18 +4134,18 @@ class RuntimeModels(
                         } else o.stringContent
                         o.copy(stringContent = nextStr, taint = o.taint or t, sourceTags = o.sourceTags + tags)
                     }
-                    return emitOne(if (mn == "append") (recv ?: SymVal.UNKNOWN) else SymVal.UNKNOWN)
+                    return emitOne(ctx, if (mn == "append") (recv ?: SymVal.UNKNOWN) else SymVal.UNKNOWN)
                 }
                 "toString" -> {
                     if (recv?.isDefNonNull == true) ctx.mayThrow = false
                     val s = DomainOps.stringOf(recv, ctx.heap)
                     val t = DomainOps.combinedTaint(recv, ctx.heap)
                     val tags = DomainOps.combinedSourceTags(recv, ctx.heap)
-                    return emitOne(if (s != null) SymVal.strConst(s, t).copy(sourceTags = tags) else SymVal(nullness = Nullness.NON_NULL, taint = t, sourceTags = tags))
+                    return emitOne(ctx, if (s != null) SymVal.strConst(s, t).copy(sourceTags = tags) else SymVal(nullness = Nullness.NON_NULL, taint = t, sourceTags = tags))
                 }
                 "flush", "close" -> {
                     if (recv?.isDefNonNull == true) ctx.mayThrow = false
-                    return emitOne(SymVal.UNKNOWN)
+                    return emitOne(ctx, SymVal.UNKNOWN)
                 }
             }
         }
@@ -4017,7 +4155,7 @@ class RuntimeModels(
                 "<init>" -> {
                     val app = args.getOrNull(1)
                     if (app != null) ctx.updateObj(recv?.objId ?: -1) { it.copy(fields = it.fields + ("\$appendable" to app)) }
-                    return emitOne(SymVal.UNKNOWN)
+                    return emitOne(ctx, SymVal.UNKNOWN)
                 }
                 "format" -> {
                     var t = 0L
@@ -4033,13 +4171,22 @@ class RuntimeModels(
                             ctx.updateObj(appObj.objId) { it.copy(taint = it.taint or t, sourceTags = it.sourceTags + tags) }
                         }
                     }
-                    return emitOne(recv ?: SymVal.UNKNOWN)
+                    return emitOne(ctx, recv ?: SymVal.UNKNOWN)
                 }
-                "toString" -> return emitOne(
+                "toString" -> return emitOne(ctx, 
                     SymVal(nullness = Nullness.NON_NULL, taint = DomainOps.combinedTaint(recv, ctx.heap), sourceTags = DomainOps.combinedSourceTags(recv, ctx.heap))
                 )
             }
         }
+        return modelNetAddressesAndJson(ctx)
+    }
+
+    private fun modelNetAddressesAndJson(ctx: CallCtx): ModelOutcome? {
+        val dc = ctx.dc
+        val mn = ctx.mn
+        val params = ctx.params
+        val args = ctx.args
+        val allocSiteId = ctx.allocSiteId
         if (dc == "Ljava/net/IDN;") {
             when (mn) {
                 "toASCII", "toUnicode" -> {
@@ -4054,9 +4201,9 @@ class RuntimeModels(
                             return ModelOutcome.Throws(source.internClassId("Ljava/lang/IllegalArgumentException;"), ctx.heap, ctx.statics, ctx.crypto)
                         }
                         ctx.mayThrow = false
-                        return emitOne(SymVal.strConst(converted, t).copy(sourceTags = tags))
+                        return emitOne(ctx, SymVal.strConst(converted, t).copy(sourceTags = tags))
                     }
-                    return emitOne(SymVal(nullness = Nullness.NON_NULL, taint = t, sourceTags = tags))
+                    return emitOne(ctx, SymVal(nullness = Nullness.NON_NULL, taint = t, sourceTags = tags))
                 }
             }
         }
@@ -4069,7 +4216,7 @@ class RuntimeModels(
                     val addrFields = if (hostStr != null) mapOf("\$host" to SymVal.strConst(hostStr)) else emptyMap()
                     ctx.heap = ctx.heap.put(addrId, HeapObj(source.classIdOf("Ljava/net/InetAddress;"), fields = addrFields, stringContent = hostStr))
                     if (mn == "getByName") {
-                        return emitOne(SymVal.obj(addrId))
+                        return emitOne(ctx, SymVal.obj(addrId))
                     }
                     val arrId = allocSiteId()
                     ctx.heap = ctx.heap.put(
@@ -4081,12 +4228,12 @@ class RuntimeModels(
                             flags = ObjFlags.FRESH_LOCAL_NEW
                         )
                     )
-                    return emitOne(SymVal.obj(arrId))
+                    return emitOne(ctx, SymVal.obj(arrId))
                 }
                 "getHostName", "getCanonicalHostName", "getHostAddress" -> {
                     ctx.mayThrow = false
                     val h = args.firstOrNull()?.objId?.takeIf { it >= 0 }?.let { ctx.heap[it]?.fields?.get("\$host") }
-                    return emitOne(h ?: SymVal.NON_NULL_UNKNOWN)
+                    return emitOne(ctx, h ?: SymVal.NON_NULL_UNKNOWN)
                 }
             }
         }
@@ -4104,12 +4251,12 @@ class RuntimeModels(
                             obj.copy(fields = f)
                         }
                     }
-                    return emitOne(SymVal.UNKNOWN)
+                    return emitOne(ctx, SymVal.UNKNOWN)
                 }
                 "type" -> {
                     ctx.mayThrow = false
                     val tVal = args.firstOrNull()?.objId?.takeIf { it >= 0 }?.let { ctx.heap[it]?.fields?.get("\$proxyType") }
-                    if (tVal != null) return emitOne(tVal)
+                    if (tVal != null) return emitOne(ctx, tVal)
                     val id = allocSiteId()
                     ctx.heap = ctx.heap.put(
                         id,
@@ -4119,12 +4266,12 @@ class RuntimeModels(
                             stringContent = "DIRECT"
                         )
                     )
-                    return emitOne(SymVal.obj(id))
+                    return emitOne(ctx, SymVal.obj(id))
                 }
                 "address" -> {
                     ctx.mayThrow = false
                     val aVal = args.firstOrNull()?.objId?.takeIf { it >= 0 }?.let { ctx.heap[it]?.fields?.get("\$proxyAddr") }
-                    return emitOne(aVal ?: SymVal.NULL)
+                    return emitOne(ctx, aVal ?: SymVal.NULL)
                 }
             }
         }
@@ -4134,7 +4281,7 @@ class RuntimeModels(
                     ctx.mayThrow = false
                     val id = allocSiteId()
                     ctx.heap = ctx.heap.put(id, HeapObj(source.internClassId(dc)))
-                    return emitOne(SymVal.obj(id))
+                    return emitOne(ctx, SymVal.obj(id))
                 }
                 "select" -> {
                     ctx.mayThrow = false
@@ -4175,7 +4322,7 @@ class RuntimeModels(
                             listEntries = listOf(proxyVal)
                         )
                     )
-                    return emitOne(SymVal.obj(listId))
+                    return emitOne(ctx, SymVal.obj(listId))
                 }
             }
         }
@@ -4202,7 +4349,7 @@ class RuntimeModels(
                         }
                         if (port != null && port in 0L..65535L) ctx.mayThrow = false
                     }
-                    return emitOne(SymVal.UNKNOWN)
+                    return emitOne(ctx, SymVal.UNKNOWN)
                 }
                 "createUnresolved" -> {
                     val host = DomainOps.stringOf(args.getOrNull(0), ctx.heap)
@@ -4213,18 +4360,18 @@ class RuntimeModels(
                     if (port != null) f["\$port"] = SymVal.intConst(port)
                     if (host != null && port != null && port in 0L..65535L) ctx.mayThrow = false
                     ctx.heap = ctx.heap.put(id, HeapObj(source.classIdOf(dc), fields = f))
-                    return emitOne(SymVal.obj(id))
+                    return emitOne(ctx, SymVal.obj(id))
                 }
                 "getHostString", "getHostName" -> {
                     if (recv?.isDefNonNull == true) ctx.mayThrow = false
                     val h = recv?.objId?.takeIf { it >= 0 }?.let { ctx.heap[it]?.fields?.get("\$host") }
-                    return emitOne(h ?: SymVal.UNKNOWN)
+                    return emitOne(ctx, h ?: SymVal.UNKNOWN)
                 }
                 "getAddress" -> {
                     if (recv?.isDefNonNull == true) ctx.mayThrow = false
                     val obj = recv?.objId?.takeIf { it >= 0 }?.let { ctx.heap[it] }
                     val existing = obj?.fields?.get("\$addr")
-                    if (existing != null) return emitOne(existing)
+                    if (existing != null) return emitOne(ctx, existing)
                     val h = obj?.fields?.get("\$host")?.strVal
                     if (h != null) {
                         val id = allocSiteId()
@@ -4236,19 +4383,19 @@ class RuntimeModels(
                                 stringContent = h
                             )
                         )
-                        return emitOne(SymVal.obj(id))
+                        return emitOne(ctx, SymVal.obj(id))
                     }
-                    return emitOne(SymVal.NULL)
+                    return emitOne(ctx, SymVal.NULL)
                 }
                 "getPort" -> {
                     if (recv?.isDefNonNull == true) ctx.mayThrow = false
                     val p = recv?.objId?.takeIf { it >= 0 }?.let { ctx.heap[it]?.fields?.get("\$port") }
-                    return emitOne(p ?: SymVal.NON_NEG_INT)
+                    return emitOne(ctx, p ?: SymVal.NON_NEG_INT)
                 }
                 "isUnresolved" -> {
                     if (recv?.isDefNonNull == true) ctx.mayThrow = false
                     val obj = recv?.objId?.takeIf { it >= 0 }?.let { ctx.heap[it] }
-                    return emitOne(SymVal.intConst(if (obj?.fields?.containsKey("\$addr") == true) 0L else 1L))
+                    return emitOne(ctx, SymVal.intConst(if (obj?.fields?.containsKey("\$addr") == true) 0L else 1L))
                 }
             }
         }
@@ -4278,11 +4425,20 @@ class RuntimeModels(
                     obj.copy(fields = f)
                 }
             }
-            return emitOne(SymVal.UNKNOWN)
+            return emitOne(ctx, SymVal.UNKNOWN)
         }
         if (dc == "Lorg/json/JSONObject;" || dc == "Lorg/json/JSONArray;" || dc == "Landroid/util/JsonWriter;") {
-            modelJsonApis(dc, mn, params, args, ctx, emitOne)?.let { return it }
+            modelJsonApis(ctx)?.let { return it }
         }
+        return modelHttpAndThrowable(ctx)
+    }
+
+    private fun modelHttpAndThrowable(ctx: CallCtx): ModelOutcome? {
+        val dc = ctx.dc
+        val mn = ctx.mn
+        val params = ctx.params
+        val args = ctx.args
+        val allocSiteId = ctx.allocSiteId
         if (dc.startsWith("Lorg/apache/http/")) {
             val recv = args.firstOrNull()
             when {
@@ -4296,17 +4452,17 @@ class RuntimeModels(
                             sourceTags = it.sourceTags + tags
                         )
                     }
-                    return emitOne(SymVal.UNKNOWN)
+                    return emitOne(ctx, SymVal.UNKNOWN)
                 }
                 (dc == "Lorg/apache/http/NameValuePair;" || dc == "Lorg/apache/http/message/BasicNameValuePair;") &&
                     (mn == "getName" || mn == "getValue") -> {
                     val key = if (mn == "getName") "\$name" else "\$value"
                     val obj = recv?.let { if (it.objId >= 0) ctx.heap[it.objId] else null }
                     val stored = obj?.fields?.get(key)
-                    if (stored != null) return emitOne(stored)
+                    if (stored != null) return emitOne(ctx, stored)
                     val t = DomainOps.combinedTaint(recv, ctx.heap)
                     val tags = DomainOps.combinedSourceTags(recv, ctx.heap)
-                    return emitOne(if (t != 0L) SymVal(taint = t, sourceTags = tags) else SymVal.UNKNOWN)
+                    return emitOne(ctx, if (t != 0L) SymVal(taint = t, sourceTags = tags) else SymVal.UNKNOWN)
                 }
                 (dc == "Lorg/apache/http/client/entity/UrlEncodedFormEntity;" ||
                     dc == "Lorg/apache/http/entity/StringEntity;" ||
@@ -4341,7 +4497,7 @@ class RuntimeModels(
                         val nextFields = if (contentType != null) o.fields + ("\$contentType" to SymVal.strConst(contentType)) else o.fields
                         o.copy(fields = nextFields, stringContent = bodyStr ?: o.stringContent, taint = o.taint or t, sourceTags = o.sourceTags + tags)
                     }
-                    return emitOne(SymVal.UNKNOWN)
+                    return emitOne(ctx, SymVal.UNKNOWN)
                 }
                 (dc == "Lorg/apache/http/entity/AbstractHttpEntity;" ||
                     dc == "Lorg/apache/http/entity/StringEntity;" ||
@@ -4352,7 +4508,7 @@ class RuntimeModels(
                             o.copy(fields = o.fields + ("\$contentType" to SymVal.strConst(ct)))
                         }
                     }
-                    return emitOne(SymVal.UNKNOWN)
+                    return emitOne(ctx, SymVal.UNKNOWN)
                 }
                 (dc.endsWith("HttpPost;") || dc.endsWith("HttpGet;") || dc.endsWith("HttpPut;") ||
                     dc.endsWith("HttpDelete;") || dc.endsWith("HttpEntityEnclosingRequestBase;") ||
@@ -4376,7 +4532,7 @@ class RuntimeModels(
                         if (ct != null) f = f + ("\$bodyContentType" to SymVal.strConst(ct))
                         o.copy(fields = f, stringContent = urlStr ?: o.stringContent, taint = o.taint or t, sourceTags = o.sourceTags + tags)
                     }
-                    return emitOne(SymVal.UNKNOWN)
+                    return emitOne(ctx, SymVal.UNKNOWN)
                 }
             }
         }
@@ -4399,7 +4555,7 @@ class RuntimeModels(
                                 stringContent = msgSym.strVal ?: it.stringContent
                             )
                         }
-                        return emitOne(SymVal.UNKNOWN)
+                        return emitOne(ctx, SymVal.UNKNOWN)
                     }
                     val p0 = params.getOrNull(0)
                     val p1 = params.getOrNull(1)
@@ -4427,12 +4583,12 @@ class RuntimeModels(
                             )
                         }
                     }
-                    return emitOne(SymVal.UNKNOWN)
+                    return emitOne(ctx, SymVal.UNKNOWN)
                 }
                 "getCause", "getTargetException" -> {
                     ctx.mayThrow = false
                     val causeVal = recv?.let { if (it.objId >= 0) ctx.heap[it.objId]?.fields?.get("\$cause") else null }
-                    return emitOne(causeVal ?: SymVal.NULL)
+                    return emitOne(ctx, causeVal ?: SymVal.NULL)
                 }
                 "getStackTrace" -> {
                     ctx.mayThrow = false
@@ -4441,20 +4597,20 @@ class RuntimeModels(
                         id,
                         HeapObj(concreteClassId = source.classIdOf("[Ljava/lang/StackTraceElement;"), arrayLength = 0)
                     )
-                    return emitOne(SymVal.obj(id))
+                    return emitOne(ctx, SymVal.obj(id))
                 }
                 "setStackTrace", "fillInStackTrace" -> {
                     ctx.mayThrow = false
-                    return emitOne(if (mn == "fillInStackTrace") (recv ?: SymVal.UNKNOWN) else SymVal.UNKNOWN)
+                    return emitOne(ctx, if (mn == "fillInStackTrace") (recv ?: SymVal.UNKNOWN) else SymVal.UNKNOWN)
                 }
                 "getMessage", "getLocalizedMessage" -> {
                     ctx.mayThrow = false
                     val msgVal = recv?.let { if (it.objId >= 0) ctx.heap[it.objId]?.fields?.get("\$msg") else null }
-                    if (msgVal != null) return emitOne(msgVal)
+                    if (msgVal != null) return emitOne(ctx, msgVal)
                     val s = DomainOps.stringOf(recv, ctx.heap)
                     val t = DomainOps.combinedTaint(recv, ctx.heap)
                     val tags = DomainOps.combinedSourceTags(recv, ctx.heap)
-                    return emitOne(if (s != null) SymVal.strConst(s, t).copy(sourceTags = tags) else SymVal.NULL)
+                    return emitOne(ctx, if (s != null) SymVal.strConst(s, t).copy(sourceTags = tags) else SymVal.NULL)
                 }
                 "toString" -> {
                     ctx.mayThrow = false
@@ -4471,7 +4627,7 @@ class RuntimeModels(
                     val t = DomainOps.combinedTaint(recv, ctx.heap)
                     val tags = DomainOps.combinedSourceTags(recv, ctx.heap)
                     val formatted = if (msgStr != null) "$clsName: $msgStr" else clsName
-                    return emitOne(SymVal.strConst(formatted, t).copy(sourceTags = tags))
+                    return emitOne(ctx, SymVal.strConst(formatted, t).copy(sourceTags = tags))
                 }
             }
         }
@@ -4481,13 +4637,24 @@ class RuntimeModels(
             ctx.updateObj(args[0].objId) {
                 it.copy(fields = it.fields + ("x" to args[1]) + ("y" to args[2]), taint = it.taint or t, sourceTags = it.sourceTags + tags)
             }
-            return emitOne(SymVal.UNKNOWN)
+            return emitOne(ctx, SymVal.UNKNOWN)
         }
         if (dc == "Landroid/util/Pair;" && mn == "<init>" && args.size >= 3) {
             ctx.updateObj(args[0].objId) { it.copy(fields = it.fields + ("first" to args[1]) + ("second" to args[2])) }
-            return emitOne(SymVal.UNKNOWN)
+            return emitOne(ctx, SymVal.UNKNOWN)
         }
         if (isObservableSinkOrApi(dc, mn)) {
+            return modelObservableSinkOrApi(ctx)
+        }
+        return null
+    }
+
+    private fun modelObservableSinkOrApi(ctx: CallCtx): ModelOutcome {
+        val dc = ctx.dc
+        val mn = ctx.mn
+        val params = ctx.params
+        val args = ctx.args
+        val allocSiteId = ctx.allocSiteId
             val ret = when {
                 dc == "Ljava/net/URL;" && mn == "<init>" && args.size >= 2 -> {
                     var t = 0L
@@ -4730,9 +4897,9 @@ class RuntimeModels(
                                     }
                                 }
                             }
-                            return emitOne(if (mn == "append" || mn == "printf" || mn == "format") args[0] else SymVal.UNKNOWN)
+                            return emitOne(ctx, if (mn == "append" || mn == "printf" || mn == "format") args[0] else SymVal.UNKNOWN)
                         }
-                        if (args.size < 2) return emitOne(SymVal.UNKNOWN)
+                        if (args.size < 2) return emitOne(ctx, SymVal.UNKNOWN)
                         val appFile = recvObj?.fields?.get("\$appFile")?.strVal
                         if (appFile != null) {
                             ctx.published.add(ChannelStore.appFileKey(appFile) to args[1])
@@ -4824,7 +4991,7 @@ class RuntimeModels(
                             if (serVal != null) {
                                 val combinedT = serVal.taint or st
                                 val combinedTags = if (sTags.isEmpty()) serVal.sourceTags else serVal.sourceTags + sTags
-                                return emitOne(
+                                return emitOne(ctx, 
                                     if (combinedT == serVal.taint && combinedTags.size == serVal.sourceTags.size) serVal
                                     else serVal.copy(taint = combinedT, sourceTags = combinedTags)
                                 )
@@ -4839,16 +5006,13 @@ class RuntimeModels(
                                 )
                             }
                         }
-                        return emitOne(SymVal(nullness = if (mn == "read") Nullness.NON_NULL else Nullness.MAYBE_NULL, taint = st, sourceTags = sTags))
+                        return emitOne(ctx, SymVal(nullness = if (mn == "read") Nullness.NON_NULL else Nullness.MAYBE_NULL, taint = st, sourceTags = sTags))
                     }
                     SymVal.UNKNOWN
                 }
                 else -> SymVal.UNKNOWN
             }
-            return emitOne(ret)
-        }
-
-        return null
+            return emitOne(ctx, ret)
     }
 
     private fun appendWireChunk(startObjId: Int, chunk: String, ctx: CallCtx) {
@@ -4878,14 +5042,11 @@ class RuntimeModels(
         }
     }
 
-    private fun modelJsonApis(
-        dc: String,
-        mn: String,
-        params: Array<String>,
-        args: List<SymVal>,
-        ctx: CallCtx,
-        emitOne: (SymVal) -> ModelOutcome
-    ): ModelOutcome? {
+    private fun modelJsonApis(ctx: CallCtx): ModelOutcome? {
+        val dc = ctx.dc
+        val mn = ctx.mn
+        val params = ctx.params
+        val args = ctx.args
         val recv = args.firstOrNull()
         if (dc == "Lorg/json/JSONObject;") {
             when {
@@ -4893,7 +5054,7 @@ class RuntimeModels(
                     if (params.isEmpty() && recv?.isDefNonNull == true) {
                         ctx.mayThrow = false
                         ctx.updateObj(recv.objId) { it.copy(fields = it.fields + ("\$jsonInited" to SymVal.intConst(1L))) }
-                        return emitOne(SymVal.UNKNOWN)
+                        return emitOne(ctx, SymVal.UNKNOWN)
                     }
                     if (args.size >= 2) {
                         val src = args[1]
@@ -4910,7 +5071,7 @@ class RuntimeModels(
                                 sourceTags = o.sourceTags + tags
                             )
                         }
-                        return emitOne(SymVal.UNKNOWN)
+                        return emitOne(ctx, SymVal.UNKNOWN)
                     }
                 }
                 (mn == "put" || mn == "putOpt" || mn == "accumulate") && args.size >= 3 -> {
@@ -4928,29 +5089,29 @@ class RuntimeModels(
                         }
                         obj.copy(fields = f, mapEntries = m, taint = obj.taint or t, sourceTags = obj.sourceTags + tags)
                     }
-                    return emitOne(recv ?: SymVal.UNKNOWN)
+                    return emitOne(ctx, recv ?: SymVal.UNKNOWN)
                 }
                 (mn.startsWith("get") || mn.startsWith("opt")) && args.size >= 2 -> {
                     val key = DomainOps.stringOf(args[1], ctx.heap)
                     val obj = recv?.let { if (it.objId >= 0) ctx.heap[it.objId] else null }
                     val mv = if (key != null) obj?.mapEntries?.get(key) else null
                     if (mn.startsWith("opt") && recv?.isDefNonNull == true) ctx.mayThrow = false
-                    return emitOne(mv ?: SymVal(taint = obj?.taint ?: 0L, sourceTags = obj?.sourceTags.orEmpty()))
+                    return emitOne(ctx, mv ?: SymVal(taint = obj?.taint ?: 0L, sourceTags = obj?.sourceTags.orEmpty()))
                 }
                 mn == "has" && args.size >= 2 -> {
                     if (recv?.isDefNonNull == true) ctx.mayThrow = false
                     val key = DomainOps.stringOf(args[1], ctx.heap)
                     val obj = recv?.let { if (it.objId >= 0) ctx.heap[it.objId] else null }
                     return if (key != null && obj != null && obj.mapEntries.containsKey(key)) {
-                        emitOne(SymVal.intConst(1L))
-                    } else emitOne(SymVal.UNKNOWN)
+                        emitOne(ctx, SymVal.intConst(1L))
+                    } else emitOne(ctx, SymVal.UNKNOWN)
                 }
                 mn == "length" -> {
                     if (recv?.isDefNonNull == true) ctx.mayThrow = false
                     val obj = recv?.let { if (it.objId >= 0) ctx.heap[it.objId] else null }
                     return if (obj != null && obj.fields["\$jsonInited"]?.intVal == 1L) {
-                        emitOne(SymVal.intConst(obj.mapEntries.size.toLong()))
-                    } else emitOne(SymVal.UNKNOWN)
+                        emitOne(ctx, SymVal.intConst(obj.mapEntries.size.toLong()))
+                    } else emitOne(ctx, SymVal.UNKNOWN)
                 }
                 mn == "toString" -> {
                     if (recv?.isDefNonNull == true) ctx.mayThrow = false
@@ -4958,7 +5119,7 @@ class RuntimeModels(
                     val tags = DomainOps.combinedSourceTags(recv, ctx.heap)
                     val obj = recv?.let { if (it.objId >= 0) ctx.heap[it.objId] else null }
                     val json = if (obj != null) serializeJsonObject(obj, ctx.heap, 0) else null
-                    return emitOne(
+                    return emitOne(ctx, 
                         if (json != null) SymVal.strConst(json, t).copy(sourceTags = tags)
                         else SymVal(nullness = Nullness.NON_NULL, taint = t, sourceTags = tags)
                     )
@@ -4972,7 +5133,7 @@ class RuntimeModels(
                     if (params.isEmpty() && recv?.isDefNonNull == true) {
                         ctx.mayThrow = false
                         ctx.updateObj(recv.objId) { it.copy(fields = it.fields + ("\$jsonInited" to SymVal.intConst(1L))) }
-                        return emitOne(SymVal.UNKNOWN)
+                        return emitOne(ctx, SymVal.UNKNOWN)
                     }
                     if (args.size >= 2) {
                         val src = args[1]
@@ -4989,7 +5150,7 @@ class RuntimeModels(
                                 sourceTags = o.sourceTags + tags
                             )
                         }
-                        return emitOne(SymVal.UNKNOWN)
+                        return emitOne(ctx, SymVal.UNKNOWN)
                     }
                 }
                 mn == "put" && args.size >= 2 -> {
@@ -5021,21 +5182,21 @@ class RuntimeModels(
                         } else obj.listEntries
                         obj.copy(fields = f, listEntries = nextList, taint = obj.taint or t, sourceTags = obj.sourceTags + tags)
                     }
-                    return emitOne(recv ?: SymVal.UNKNOWN)
+                    return emitOne(ctx, recv ?: SymVal.UNKNOWN)
                 }
                 mn == "length" -> {
                     if (recv?.isDefNonNull == true) ctx.mayThrow = false
                     val obj = recv?.let { if (it.objId >= 0) ctx.heap[it.objId] else null }
                     return if (obj != null && obj.fields["\$jsonInited"]?.intVal == 1L) {
-                        emitOne(SymVal.intConst(obj.listEntries.size.toLong()))
-                    } else emitOne(SymVal.UNKNOWN)
+                        emitOne(ctx, SymVal.intConst(obj.listEntries.size.toLong()))
+                    } else emitOne(ctx, SymVal.UNKNOWN)
                 }
                 (mn.startsWith("get") || mn.startsWith("opt")) && args.size >= 2 -> {
                     val idx = args[1].intVal?.toInt()
                     val obj = recv?.let { if (it.objId >= 0) ctx.heap[it.objId] else null }
                     val ev = if (idx != null && obj != null && idx in obj.listEntries.indices) obj.listEntries[idx] else null
                     if (mn.startsWith("opt") && recv?.isDefNonNull == true) ctx.mayThrow = false
-                    return emitOne(ev ?: SymVal(taint = obj?.taint ?: 0L, sourceTags = obj?.sourceTags.orEmpty()))
+                    return emitOne(ctx, ev ?: SymVal(taint = obj?.taint ?: 0L, sourceTags = obj?.sourceTags.orEmpty()))
                 }
                 mn == "toString" -> {
                     if (recv?.isDefNonNull == true) ctx.mayThrow = false
@@ -5043,7 +5204,7 @@ class RuntimeModels(
                     val tags = DomainOps.combinedSourceTags(recv, ctx.heap)
                     val obj = recv?.let { if (it.objId >= 0) ctx.heap[it.objId] else null }
                     val json = if (obj != null) serializeJsonArray(obj, ctx.heap, 0) else null
-                    return emitOne(
+                    return emitOne(ctx, 
                         if (json != null) SymVal.strConst(json, t).copy(sourceTags = tags)
                         else SymVal(nullness = Nullness.NON_NULL, taint = t, sourceTags = tags)
                     )
@@ -5075,7 +5236,7 @@ class RuntimeModels(
                             obj.copy(fields = f, stringContent = targetObj?.stringContent ?: obj.stringContent)
                         }
                     }
-                    return emitOne(SymVal.UNKNOWN)
+                    return emitOne(ctx, SymVal.UNKNOWN)
                 }
                 "beginObject", "beginArray" -> {
                     if (recv?.isDefNonNull == true) ctx.mayThrow = false
@@ -5094,7 +5255,7 @@ class RuntimeModels(
                         }
                         appendWireChunk(recv.objId, prefix + openTok, ctx)
                     }
-                    return emitOne(recv ?: SymVal.UNKNOWN)
+                    return emitOne(ctx, recv ?: SymVal.UNKNOWN)
                 }
                 "endObject", "endArray" -> {
                     if (recv?.isDefNonNull == true) ctx.mayThrow = false
@@ -5109,7 +5270,7 @@ class RuntimeModels(
                         }
                         appendWireChunk(recv.objId, closeTok, ctx)
                     }
-                    return emitOne(recv ?: SymVal.UNKNOWN)
+                    return emitOne(ctx, recv ?: SymVal.UNKNOWN)
                 }
                 "name" -> {
                     if (recv?.isDefNonNull == true && args.getOrNull(1)?.isDefNonNull == true) ctx.mayThrow = false
@@ -5127,7 +5288,7 @@ class RuntimeModels(
                         }
                         appendWireChunk(recv.objId, "$prefix${quoteJsonString(key)}:", ctx)
                     }
-                    return emitOne(recv ?: SymVal.UNKNOWN)
+                    return emitOne(ctx, recv ?: SymVal.UNKNOWN)
                 }
                 "value", "nullValue" -> {
                     if (recv?.isDefNonNull == true) ctx.mayThrow = false
@@ -5150,15 +5311,15 @@ class RuntimeModels(
                         }
                         appendWireChunk(recv.objId, prefix + encoded, ctx)
                     }
-                    return emitOne(recv ?: SymVal.UNKNOWN)
+                    return emitOne(ctx, recv ?: SymVal.UNKNOWN)
                 }
                 "setIndent", "setLenient", "flush", "close" -> {
                     if (recv?.isDefNonNull == true) ctx.mayThrow = false
-                    return emitOne(SymVal.UNKNOWN)
+                    return emitOne(ctx, SymVal.UNKNOWN)
                 }
                 "isLenient" -> {
                     if (recv?.isDefNonNull == true) ctx.mayThrow = false
-                    return emitOne(SymVal.intConst(0L))
+                    return emitOne(ctx, SymVal.intConst(0L))
                 }
             }
         }
@@ -5697,6 +5858,23 @@ class RuntimeModels(
                 ctx.heap = ctx.heap.put(id, obj)
                 SymVal.obj(id, t).copy(sourceTags = tags)
             }
+            else -> modelStringExtended(callerMethodId, callerClassId, mn, isStatic, params, args, ctx, allocSiteId)
+        }
+    }
+
+    private fun modelStringExtended(
+        callerMethodId: Int,
+        callerClassId: Int,
+        mn: String,
+        isStatic: Boolean,
+        params: Array<String>,
+        args: List<SymVal>,
+        ctx: CallCtx,
+        allocSiteId: () -> Int
+    ): SymVal? {
+        val a0 = args.getOrNull(0)
+        val a1 = args.getOrNull(1)
+        return when (mn) {
             "charAt" -> {
                 val t = DomainOps.combinedTaint(a0, ctx.heap)
                 val tags = DomainOps.combinedSourceTags(a0, ctx.heap)
@@ -6076,16 +6254,13 @@ class RuntimeModels(
     }
 
 
-    private fun modelBoxedMathArraySystem(
-        dc: String,
-        mn: String,
-        isStaticInvoke: Boolean,
-        params: Array<String>,
-        args: List<SymVal>,
-        ctx: CallCtx,
-        allocSiteId: () -> Int,
-        emitOne: (SymVal) -> ModelOutcome
-    ): ModelOutcome? {
+    private fun modelBoxedPrimitives(ctx: CallCtx): ModelOutcome? {
+        val dc = ctx.dc
+        val mn = ctx.mn
+        val isStaticInvoke = ctx.isStaticInvoke
+        val params = ctx.params
+        val args = ctx.args
+        val allocSiteId = ctx.allocSiteId
         if (dc in BOXED_CLASSES) {
             if (mn == "<init>" && args.size >= 2) {
                 val p0 = params.firstOrNull()
@@ -6117,11 +6292,11 @@ class RuntimeModels(
                 }
                 ctx.mayThrow = p0 == "Ljava/lang/String;" && dc != "Ljava/lang/Boolean;"
                 ctx.updateObj(args[0].objId) { it.copy(fields = it.fields + ("\$val" to innerVal), taint = it.taint or t, sourceTags = it.sourceTags + tags) }
-                return emitOne(SymVal.UNKNOWN)
+                return emitOne(ctx, SymVal.UNKNOWN)
             }
             if (mn == "valueOf" && args.isNotEmpty()) {
                 val arg = args[0]
-                if (dc == "Ljava/lang/String;") return emitOne(arg)
+                if (dc == "Ljava/lang/String;") return emitOne(ctx, arg)
                 val p0 = params.firstOrNull()
                 val innerVal = if (p0 == "Ljava/lang/String;") {
                     val s = DomainOps.exactStringOf(arg, ctx.heap)
@@ -6151,12 +6326,12 @@ class RuntimeModels(
                     )
                 )
                 ctx.mayThrow = p0 == "Ljava/lang/String;" && dc != "Ljava/lang/Boolean;"
-                return emitOne(SymVal.obj(id, t).copy(sourceTags = tags).withExtraProvenance(arg.extraKeyTag, arg.extraOwnerClassId))
+                return emitOne(ctx, SymVal.obj(id, t).copy(sourceTags = tags).withExtraProvenance(arg.extraKeyTag, arg.extraOwnerClassId))
             }
             if (mn == "equals" && args.size >= 2) {
                 ctx.mayThrow = false
                 val eq = evalExactEquals(args[0], args[1], ctx.heap, nullSafe = false)
-                return emitOne(if (eq != null) SymVal.intConst(if (eq) 1L else 0L) else SymVal.BOOL_UNKNOWN)
+                return emitOne(ctx, if (eq != null) SymVal.intConst(if (eq) 1L else 0L) else SymVal.BOOL_UNKNOWN)
             }
             if (mn == "compare" && args.size >= 2) {
                 ctx.mayThrow = false
@@ -6174,9 +6349,9 @@ class RuntimeModels(
                         "Ljava/lang/Boolean;" -> java.lang.Boolean.compare(i0 != 0L, i1 != 0L)
                         else -> i0.compareTo(i1)
                     }
-                    return emitOne(SymVal.intConst(c.toLong()))
+                    return emitOne(ctx, SymVal.intConst(c.toLong()))
                 }
-                return emitOne(SymVal.INT_UNKNOWN)
+                return emitOne(ctx, SymVal.INT_UNKNOWN)
             }
             if ((dc == "Ljava/lang/Float;" || dc == "Ljava/lang/Double;") && args.isNotEmpty()) {
                 val a0 = args[0]
@@ -6185,42 +6360,42 @@ class RuntimeModels(
                     "floatToIntBits" -> {
                         ctx.mayThrow = false
                         if (bits != null) {
-                            return emitOne(SymVal.intConst(java.lang.Float.floatToIntBits(java.lang.Float.intBitsToFloat(bits.toInt())).toLong(), a0.taint, a0.sourceTags))
+                            return emitOne(ctx, SymVal.intConst(java.lang.Float.floatToIntBits(java.lang.Float.intBitsToFloat(bits.toInt())).toLong(), a0.taint, a0.sourceTags))
                         }
-                        return emitOne(SymVal.INT_UNKNOWN)
+                        return emitOne(ctx, SymVal.INT_UNKNOWN)
                     }
                     "floatToRawIntBits", "intBitsToFloat" -> {
                         ctx.mayThrow = false
-                        if (bits != null) return emitOne(SymVal.intConst(bits.toInt().toLong(), a0.taint, a0.sourceTags))
-                        return emitOne(SymVal.INT_UNKNOWN)
+                        if (bits != null) return emitOne(ctx, SymVal.intConst(bits.toInt().toLong(), a0.taint, a0.sourceTags))
+                        return emitOne(ctx, SymVal.INT_UNKNOWN)
                     }
                     "doubleToLongBits" -> {
                         ctx.mayThrow = false
                         if (bits != null) {
-                            return emitOne(SymVal.intConst(java.lang.Double.doubleToLongBits(java.lang.Double.longBitsToDouble(bits)), a0.taint, a0.sourceTags))
+                            return emitOne(ctx, SymVal.intConst(java.lang.Double.doubleToLongBits(java.lang.Double.longBitsToDouble(bits)), a0.taint, a0.sourceTags))
                         }
-                        return emitOne(SymVal.INT_UNKNOWN)
+                        return emitOne(ctx, SymVal.INT_UNKNOWN)
                     }
                     "doubleToRawLongBits", "longBitsToDouble" -> {
                         ctx.mayThrow = false
-                        if (bits != null) return emitOne(SymVal.intConst(bits, a0.taint, a0.sourceTags))
-                        return emitOne(SymVal.INT_UNKNOWN)
+                        if (bits != null) return emitOne(ctx, SymVal.intConst(bits, a0.taint, a0.sourceTags))
+                        return emitOne(ctx, SymVal.INT_UNKNOWN)
                     }
                     "isNaN" -> {
                         ctx.mayThrow = false
                         if (bits != null) {
                             val nan = if (dc == "Ljava/lang/Float;") java.lang.Float.intBitsToFloat(bits.toInt()).isNaN() else java.lang.Double.longBitsToDouble(bits).isNaN()
-                            return emitOne(SymVal.intConst(if (nan) 1L else 0L))
+                            return emitOne(ctx, SymVal.intConst(if (nan) 1L else 0L))
                         }
-                        return emitOne(SymVal.BOOL_UNKNOWN)
+                        return emitOne(ctx, SymVal.BOOL_UNKNOWN)
                     }
                     "isInfinite" -> {
                         ctx.mayThrow = false
                         if (bits != null) {
                             val inf = if (dc == "Ljava/lang/Float;") java.lang.Float.intBitsToFloat(bits.toInt()).isInfinite() else java.lang.Double.longBitsToDouble(bits).isInfinite()
-                            return emitOne(SymVal.intConst(if (inf) 1L else 0L))
+                            return emitOne(ctx, SymVal.intConst(if (inf) 1L else 0L))
                         }
-                        return emitOne(SymVal.BOOL_UNKNOWN)
+                        return emitOne(ctx, SymVal.BOOL_UNKNOWN)
                     }
                 }
             }
@@ -6255,7 +6430,7 @@ class RuntimeModels(
                 ) {
                     ctx.mayThrow = false
                     val t = a0.taint or (args.getOrNull(1)?.taint ?: 0L)
-                    return emitOne(if (bitRes != null) SymVal.intConst(bitRes, t, a0.sourceTags) else SymVal.INT_UNKNOWN.withTaint(t, a0.sourceTags))
+                    return emitOne(ctx, if (bitRes != null) SymVal.intConst(bitRes, t, a0.sourceTags) else SymVal.INT_UNKNOWN.withTaint(t, a0.sourceTags))
                 }
             }
             if (mn == "compareTo" && args.size >= 2) {
@@ -6267,9 +6442,9 @@ class RuntimeModels(
                         "Ljava/lang/Double;" -> java.lang.Double.compare(java.lang.Double.longBitsToDouble(i0), java.lang.Double.longBitsToDouble(i1))
                         else -> i0.compareTo(i1)
                     }
-                    return emitOne(SymVal.intConst(c.toLong()))
+                    return emitOne(ctx, SymVal.intConst(c.toLong()))
                 }
-                return emitOne(SymVal.INT_UNKNOWN)
+                return emitOne(ctx, SymVal.INT_UNKNOWN)
             }
             if (mn in UNBOX_METHODS && args.isNotEmpty()) {
                 val a0 = args[0]
@@ -6308,10 +6483,10 @@ class RuntimeModels(
                             "D" -> java.lang.Double.doubleToRawLongBits(num)
                             else -> iv
                         }
-                        return emitOne(SymVal.intConst(conv, raw.taint, raw.sourceTags))
+                        return emitOne(ctx, SymVal.intConst(conv, raw.taint, raw.sourceTags))
                     }
                 }
-                return emitOne(raw)
+                return emitOne(ctx, raw)
             }
             if (mn == "toHexString" || mn == "toOctalString" || mn == "toBinaryString") {
                 ctx.mayThrow = false
@@ -6330,7 +6505,7 @@ class RuntimeModels(
                 } else null
                 val t = DomainOps.combinedTaint(v, ctx.heap)
                 val tags = DomainOps.combinedSourceTags(v, ctx.heap)
-                return emitOne(if (s != null) SymVal.strConst(s, t).copy(sourceTags = tags) else SymVal(nullness = Nullness.NON_NULL, taint = t, sourceTags = tags))
+                return emitOne(ctx, if (s != null) SymVal.strConst(s, t).copy(sourceTags = tags) else SymVal(nullness = Nullness.NON_NULL, taint = t, sourceTags = tags))
             }
             if (mn == "toString" && args.isNotEmpty()) {
                 ctx.mayThrow = false
@@ -6352,7 +6527,7 @@ class RuntimeModels(
                 } ?: DomainOps.stringOf(eff, ctx.heap)
                 val out = if (s != null) SymVal.strConst(s, eff.taint).copy(sourceTags = eff.sourceTags)
                 else SymVal(nullness = Nullness.NON_NULL, taint = eff.taint, sourceTags = eff.sourceTags)
-                return emitOne(out.withExtraProvenance(eff.extraKeyTag, eff.extraOwnerClassId))
+                return emitOne(ctx, out.withExtraProvenance(eff.extraKeyTag, eff.extraOwnerClassId))
             }
             if (mn == "parseInt" || mn == "parseLong" || mn == "parseShort" || mn == "parseByte" ||
                 mn == "parseBoolean" || mn == "parseFloat" || mn == "parseDouble"
@@ -6373,9 +6548,18 @@ class RuntimeModels(
                 } else {
                     SymVal(nullness = Nullness.NON_NULL, taint = t, sourceTags = tags)
                 }
-                return emitOne(base.withExtraProvenance(a0?.extraKeyTag, a0?.extraOwnerClassId ?: -1))
+                return emitOne(ctx, base.withExtraProvenance(a0?.extraKeyTag, a0?.extraOwnerClassId ?: -1))
             }
             if (dc == "Ljava/lang/Character;" && isStaticInvoke && args.isNotEmpty()) {
+                modelCharacterStatic(ctx)?.let { return it }
+            }
+        }
+        return null
+    }
+
+    private fun modelCharacterStatic(ctx: CallCtx): ModelOutcome? {
+        val mn = ctx.mn
+        val args = ctx.args
                 val a0 = args[0]
                 val cp = a0.intVal?.toInt()
                 when (mn) {
@@ -6402,40 +6586,40 @@ class RuntimeModels(
                                 "isIdentifierIgnorable" -> Character.isIdentifierIgnorable(cp)
                                 else -> false
                             }
-                            return emitOne(SymVal.intConst(if (b) 1L else 0L, a0.taint, a0.sourceTags))
+                            return emitOne(ctx, SymVal.intConst(if (b) 1L else 0L, a0.taint, a0.sourceTags))
                         }
-                        return emitOne(SymVal.BOOL_UNKNOWN.withTaint(a0.taint, a0.sourceTags))
+                        return emitOne(ctx, SymVal.BOOL_UNKNOWN.withTaint(a0.taint, a0.sourceTags))
                     }
                     "toLowerCase", "toUpperCase" -> {
                         ctx.mayThrow = false
                         if (cp != null) {
                             val converted = if (mn == "toLowerCase") Character.toLowerCase(cp) else Character.toUpperCase(cp)
-                            return emitOne(SymVal.intConst(converted.toLong(), a0.taint, a0.sourceTags))
+                            return emitOne(ctx, SymVal.intConst(converted.toLong(), a0.taint, a0.sourceTags))
                         }
-                        return emitOne(SymVal(nullness = Nullness.NON_NULL, intMin = 0L, intMax = 65535L, taint = a0.taint, sourceTags = a0.sourceTags))
+                        return emitOne(ctx, SymVal(nullness = Nullness.NON_NULL, intMin = 0L, intMax = 65535L, taint = a0.taint, sourceTags = a0.sourceTags))
                     }
                     "charCount" -> {
                         ctx.mayThrow = false
                         if (cp != null) {
-                            return emitOne(SymVal.intConst(Character.charCount(cp).toLong(), a0.taint, a0.sourceTags))
+                            return emitOne(ctx, SymVal.intConst(Character.charCount(cp).toLong(), a0.taint, a0.sourceTags))
                         }
-                        return emitOne(SymVal.intRange(1L, 2L, a0.taint, a0.sourceTags))
+                        return emitOne(ctx, SymVal.intRange(1L, 2L, a0.taint, a0.sourceTags))
                     }
                     "digit" -> {
                         ctx.mayThrow = false
                         val radix = args.getOrNull(1)?.intVal?.toInt()
                         if (cp != null && radix != null) {
-                            return emitOne(SymVal.intConst(Character.digit(cp, radix).toLong(), a0.taint, a0.sourceTags))
+                            return emitOne(ctx, SymVal.intConst(Character.digit(cp, radix).toLong(), a0.taint, a0.sourceTags))
                         }
-                        return emitOne(SymVal.INT_UNKNOWN)
+                        return emitOne(ctx, SymVal.INT_UNKNOWN)
                     }
                     "forDigit" -> {
                         ctx.mayThrow = false
                         val radix = args.getOrNull(1)?.intVal?.toInt()
                         if (cp != null && radix != null) {
-                            return emitOne(SymVal.intConst(Character.forDigit(cp, radix).code.toLong(), a0.taint, a0.sourceTags))
+                            return emitOne(ctx, SymVal.intConst(Character.forDigit(cp, radix).code.toLong(), a0.taint, a0.sourceTags))
                         }
-                        return emitOne(SymVal.NON_NEG_INT)
+                        return emitOne(ctx, SymVal.NON_NEG_INT)
                     }
                     "isISOControl", "isSurrogate", "isHighSurrogate", "isLowSurrogate", "isDefined" -> {
                         ctx.mayThrow = false
@@ -6447,21 +6631,28 @@ class RuntimeModels(
                                 "isLowSurrogate" -> Character.isLowSurrogate(cp.toChar())
                                 else -> Character.isDefined(cp)
                             }
-                            return emitOne(SymVal.intConst(if (b) 1L else 0L, a0.taint, a0.sourceTags))
+                            return emitOne(ctx, SymVal.intConst(if (b) 1L else 0L, a0.taint, a0.sourceTags))
                         }
-                        return emitOne(SymVal.BOOL_UNKNOWN)
+                        return emitOne(ctx, SymVal.BOOL_UNKNOWN)
                     }
                     "toCodePoint" -> {
                         ctx.mayThrow = false
                         val low = args.getOrNull(1)?.intVal?.toInt()
                         if (cp != null && low != null) {
-                            return emitOne(SymVal.intConst(Character.toCodePoint(cp.toChar(), low.toChar()).toLong()))
+                            return emitOne(ctx, SymVal.intConst(Character.toCodePoint(cp.toChar(), low.toChar()).toLong()))
                         }
-                        return emitOne(SymVal.NON_NEG_INT)
+                        return emitOne(ctx, SymVal.NON_NEG_INT)
                     }
                 }
-            }
-        }
+        return null
+    }
+
+    private fun modelMathArraySystem(ctx: CallCtx): ModelOutcome? {
+        val dc = ctx.dc
+        val mn = ctx.mn
+        val params = ctx.params
+        val args = ctx.args
+        val allocSiteId = ctx.allocSiteId
         if ((dc == "Ljava/lang/Math;" || dc == "Ljava/lang/StrictMath;") && args.isNotEmpty()) {
             ctx.mayThrow = false
             val p0 = params.firstOrNull()
@@ -6553,7 +6744,7 @@ class RuntimeModels(
                 } else null
                 else -> null
             }
-            if (res != null) return emitOne(res)
+            if (res != null) return emitOne(ctx, res)
         }
 
         // ==================== 4. Arrays / reflect.Array / System.arraycopy / ByteBuffer / Base64 ====================
@@ -6580,7 +6771,7 @@ class RuntimeModels(
                         flags = ObjFlags.FRESH_LOCAL_NEW
                     )
                 )
-                return emitOne(SymVal.obj(outerId))
+                return emitOne(ctx, SymVal.obj(outerId))
             }
             val numDims = (dimsObj?.arrayLength ?: dimsObj?.arrayElems?.size ?: 2).coerceIn(1, 8)
             var totalProd = 1L
@@ -6623,12 +6814,12 @@ class RuntimeModels(
             }
             ctx.mayThrow = false
             val outerId = buildMultiDim(0)
-            return emitOne(SymVal.obj(outerId))
+            return emitOne(ctx, SymVal.obj(outerId))
         }
         if (dc == "Ljava/lang/System;") {
             if (mn == "currentTimeMillis" || mn == "nanoTime") {
                 ctx.mayThrow = false
-                return emitOne(SymVal(nullness = Nullness.NON_NULL, taint = TaintBits.BYTE_PREDICTABLE_SEED))
+                return emitOne(ctx, SymVal(nullness = Nullness.NON_NULL, taint = TaintBits.BYTE_PREDICTABLE_SEED))
             }
             if (mn == "getProperty" && args.isNotEmpty()) {
                 ctx.mayThrow = false
@@ -6649,7 +6840,7 @@ class RuntimeModels(
                     "http.agent" -> "Dalvik/2.1.0 (Linux; U; Android 14)"
                     else -> null
                 }
-                return emitOne(if (known != null) SymVal.strConst(known) else defVal)
+                return emitOne(ctx, if (known != null) SymVal.strConst(known) else defVal)
             }
             if (mn == "arraycopy" && args.size >= 5) {
                 val src = args[0]
@@ -6743,7 +6934,7 @@ class RuntimeModels(
                 }
                 if (copyProvenSafe) ctx.mayThrow = false
                 ctx.mayThrowArrayOob = !copyProvenSafe && (srcPos == null || dstPos == null || len == null)
-                return emitOne(SymVal.UNKNOWN)
+                return emitOne(ctx, SymVal.UNKNOWN)
             }
         }
         if (dc == "Ljava/lang/Runtime;") {
@@ -6752,19 +6943,19 @@ class RuntimeModels(
                     ctx.mayThrow = false
                     val id = allocSiteId()
                     ctx.heap = ctx.heap.put(id, HeapObj(concreteClassId = source.classIdOf(dc)))
-                    return emitOne(SymVal.obj(id))
+                    return emitOne(ctx, SymVal.obj(id))
                 }
                 "availableProcessors" -> {
                     ctx.mayThrow = false
-                    return emitOne(SymVal.intConst(2L))
+                    return emitOne(ctx, SymVal.intConst(2L))
                 }
                 "gc", "runFinalization" -> {
                     ctx.mayThrow = false
-                    return emitOne(SymVal.UNKNOWN)
+                    return emitOne(ctx, SymVal.UNKNOWN)
                 }
                 "freeMemory", "totalMemory", "maxMemory" -> {
                     ctx.mayThrow = false
-                    return emitOne(SymVal(nullness = Nullness.NON_NULL, intMin = 0L, intMax = Long.MAX_VALUE))
+                    return emitOne(ctx, SymVal(nullness = Nullness.NON_NULL, intMin = 0L, intMax = Long.MAX_VALUE))
                 }
             }
         }
@@ -7099,15 +7290,12 @@ class RuntimeModels(
         else -> SymVal.strConst(k)
     }
 
-    private fun modelList(
-        dc: String,
-        mn: String,
-        params: Array<String>,
-        args: List<SymVal>,
-        ctx: CallCtx,
-        allocSiteId: () -> Int,
-        emitMany: (List<SymVal>) -> ModelOutcome
-    ): ModelOutcome? {
+    private fun modelList(ctx: CallCtx): ModelOutcome? {
+        val dc = ctx.dc
+        val mn = ctx.mn
+        val params = ctx.params
+        val args = ctx.args
+        val allocSiteId = ctx.allocSiteId
         val recv = args.firstOrNull() ?: return null
         val isSet = dc in SET_CLASSES
         if (mn == "<init>") {
@@ -7150,7 +7338,7 @@ class RuntimeModels(
                 }
             }
             ctx.mayThrow = false
-            return emitMany(listOf(SymVal.UNKNOWN))
+            return emitMany(ctx, listOf(SymVal.UNKNOWN))
         }
         if (mn == "addAll") {
             val isIndexed = args.size >= 3 && params.firstOrNull() == "I"
@@ -7198,13 +7386,13 @@ class RuntimeModels(
                     )
                 }
             }
-            return emitMany(listOf(SymVal.intConst(1L)))
+            return emitMany(ctx, listOf(SymVal.intConst(1L)))
         }
         if (mn == "sort") {
             if (recv.objId >= 0) {
                 startListSort(recv.objId, args.getOrNull(1), ctx)?.let { return it }
             }
-            return emitMany(listOf(SymVal.UNKNOWN))
+            return emitMany(ctx, listOf(SymVal.UNKNOWN))
         }
         val listRes: List<SymVal>? = when (mn) {
             "add", "addElement", "addFirst", "addLast", "push", "offer", "offerFirst", "offerLast" -> {
@@ -7260,11 +7448,11 @@ class RuntimeModels(
                 if (recv.isDefNonNull) ctx.mayThrow = false
                 val target = args.getOrNull(1)
                 val obj = if (recv.objId >= 0) ctx.heap[recv.objId] else null
-                if (obj == null || target == null) return emitMany(listOf(SymVal.INT_UNKNOWN))
+                if (obj == null || target == null) return emitMany(ctx, listOf(SymVal.INT_UNKNOWN))
                 var maybeUnknown = obj.listUnknown != null
                 for (elem in obj.listEntries) {
                     when (symValEqualsExact(elem, target, ctx.heap)) {
-                        true -> return emitMany(listOf(SymVal.intConst(1L)))
+                        true -> return emitMany(ctx, listOf(SymVal.intConst(1L)))
                         null -> maybeUnknown = true
                         false -> {}
                     }
@@ -7276,18 +7464,18 @@ class RuntimeModels(
                 if (params.size == 1 && params[0] == "Ljava/lang/Object;") {
                     if (recv.isDefNonNull) ctx.mayThrow = false
                     val target = args.getOrNull(1)
-                    if (obj == null || target == null) return emitMany(listOf(SymVal.INT_UNKNOWN))
+                    if (obj == null || target == null) return emitMany(ctx, listOf(SymVal.INT_UNKNOWN))
                     val matchIdx = obj.listEntries.indexOfFirst { symValEqualsExact(it, target, ctx.heap) == true }
                     if (matchIdx >= 0) {
                         val nextList = ArrayList(obj.listEntries)
                         nextList.removeAt(matchIdx)
                         ctx.heap = ctx.heap.put(recv.objId, obj.copy(listEntries = nextList))
-                        return emitMany(listOf(SymVal.intConst(1L)))
+                        return emitMany(ctx, listOf(SymVal.intConst(1L)))
                     }
                     val anyUnknown = obj.listUnknown != null || obj.listEntries.any { symValEqualsExact(it, target, ctx.heap) == null }
-                    return emitMany(listOf(if (anyUnknown) SymVal.INT_UNKNOWN else SymVal.intConst(0L)))
+                    return emitMany(ctx, listOf(if (anyUnknown) SymVal.INT_UNKNOWN else SymVal.intConst(0L)))
                 }
-                if (obj == null) return emitMany(listOf(SymVal.UNKNOWN))
+                if (obj == null) return emitMany(ctx, listOf(SymVal.UNKNOWN))
                 val idx = if (params.size == 1 && params[0] == "I") args.getOrNull(1)?.intVal?.toInt() else 0
                 if (idx != null && idx in obj.listEntries.indices) {
                     if (recv.isDefNonNull) ctx.mayThrow = false
@@ -7295,7 +7483,7 @@ class RuntimeModels(
                     val nextList = ArrayList(obj.listEntries)
                     nextList.removeAt(idx)
                     ctx.heap = ctx.heap.put(recv.objId, obj.copy(listEntries = nextList))
-                    return emitMany(listOf(elem))
+                    return emitMany(ctx, listOf(elem))
                 }
                 val distinct = LinkedHashSet<SymVal>()
                 distinct.addAll(obj.listEntries)
@@ -7311,14 +7499,14 @@ class RuntimeModels(
                 val isNullOnEmpty = mn == "peek" || mn == "peekFirst" || mn == "peekLast" ||
                     mn == "poll" || mn == "pollFirst" || mn == "pollLast"
                 if (isNullOnEmpty && recv.isDefNonNull) ctx.mayThrow = false
-                if (obj == null) return emitMany(listOf(SymVal.UNKNOWN))
+                if (obj == null) return emitMany(ctx, listOf(SymVal.UNKNOWN))
                 val idx = when {
                     mn == "get" || mn == "elementAt" -> args.getOrNull(1)?.intVal?.toInt()
                     isTail -> obj.listEntries.lastIndex
                     else -> 0
                 }
                 if (obj.listEntries.isEmpty() && obj.listUnknown == null && isNullOnEmpty) {
-                    return emitMany(listOf(SymVal.NULL))
+                    return emitMany(ctx, listOf(SymVal.NULL))
                 }
                 if (idx != null && idx in obj.listEntries.indices) {
                     if (recv.isDefNonNull) ctx.mayThrow = false
@@ -7328,7 +7516,7 @@ class RuntimeModels(
                         nextList.removeAt(idx)
                         ctx.heap = ctx.heap.put(recv.objId, obj.copy(listEntries = nextList))
                     }
-                    return emitMany(listOf(elem))
+                    return emitMany(ctx, listOf(elem))
                 }
                 val distinct = LinkedHashSet<SymVal>()
                 distinct.addAll(obj.listEntries)
@@ -7446,7 +7634,7 @@ class RuntimeModels(
             }
             else -> null
         }
-        return listRes?.let(emitMany)
+        return listRes?.let { emitMany(ctx, it) }
     }
 
     internal fun tryInlineCompare(a: SymVal, b: SymVal, heap: PersistentIntMap<HeapObj>): Int? {
@@ -7558,15 +7746,14 @@ class RuntimeModels(
         listObjId: Int,
         keyVal: SymVal,
         comparatorVal: SymVal?,
-        ctx: CallCtx,
-        emitOne: (SymVal) -> ModelOutcome
+        ctx: CallCtx
     ): ModelOutcome? {
         val obj = ctx.heap[listObjId] ?: return null
         if (obj.listUnknown != null) return null
         val n = obj.listEntries.size
         if (n == 0) {
             ctx.mayThrow = false
-            return emitOne(SymVal.intConst(-1L))
+            return emitOne(ctx, SymVal.intConst(-1L))
         }
         if (comparatorVal == null || comparatorVal.isDefNull) {
             var lo = 0
@@ -7584,13 +7771,13 @@ class RuntimeModels(
                     cmp > 0 -> hi = mid - 1
                     else -> {
                         ctx.mayThrow = false
-                        return emitOne(SymVal.intConst(mid.toLong()))
+                        return emitOne(ctx, SymVal.intConst(mid.toLong()))
                     }
                 }
             }
             if (allInline) {
                 ctx.mayThrow = false
-                return emitOne(SymVal.intConst((-(lo + 1)).toLong()))
+                return emitOne(ctx, SymVal.intConst((-(lo + 1)).toLong()))
             }
         }
         val mid = (n - 1) ushr 1
@@ -7920,34 +8107,34 @@ class RuntimeModels(
         }
     }
 
-    private fun modelReflection(
-        callerMethodId: Int,
-        callerClassId: Int,
-        rootMethodId: Int,
-        rootClassId: Int,
-        instrIdx: Int,
-        dc: String,
-        mn: String,
-        params: Array<String>,
-        retDesc: String,
-        isStatic: Boolean,
-        args: List<SymVal>,
-        ctx: CallCtx,
-        emitSinks: Boolean,
-        allocSiteId: () -> Int
-    ): ModelOutcome? {
-        fun handled(ret: SymVal, mayThrow: Boolean = true, initClassId: Int = -1): ModelOutcome.Handled {
-            emitEvent(ObserverEvent.InvokeEvent(callerMethodId, callerClassId, rootMethodId, rootClassId, instrIdx, dc, mn, params, retDesc, args, ctx.heap, ret, emitSinks))
-            return ModelOutcome.Handled(
-                returnVals = listOf(ret),
-                heap = ctx.heap,
-                statics = ctx.statics,
-                cryptoState = ctx.crypto,
-                mayThrow = mayThrow,
-                registeredProxies = ctx.registeredProxiesOrEmpty,
-                initClassId = initClassId
-            )
+    private fun modelReflection(ctx: CallCtx): ModelOutcome? = when (ctx.dc) {
+        "Ljava/lang/Class;", "Ljava/lang/ClassLoader;",
+        "Ldalvik/system/DexClassLoader;", "Ldalvik/system/PathClassLoader;" -> {
+            modelReflectClassBasic(ctx) ?: modelReflectClassMembers(ctx)
         }
+        "Ljava/lang/reflect/Proxy;", "Ljava/lang/reflect/Method;" -> {
+            modelReflectMethodAndProxy(ctx) ?: modelReflectCtorAndTypes(ctx)
+        }
+        "Ljava/lang/reflect/Field;" -> {
+            modelReflectField(ctx) ?: modelReflectCtorAndTypes(ctx)
+        }
+        else -> modelReflectCtorAndTypes(ctx)
+    }
+
+    private fun modelReflectClassBasic(ctx: CallCtx): ModelOutcome? {
+        val callerMethodId = ctx.callerMethodId
+        val callerClassId = ctx.callerClassId
+        val rootMethodId = ctx.rootMethodId
+        val rootClassId = ctx.rootClassId
+        val instrIdx = ctx.instrIdx
+        val retDesc = ctx.retDesc
+        val emitSinks = ctx.emitSinks
+        val dc = ctx.dc
+        val mn = ctx.mn
+        val params = ctx.params
+        val isStatic = ctx.isStaticInvoke
+        val args = ctx.args
+        val allocSiteId = ctx.allocSiteId
         return when {
             (dc == "Ljava/lang/Class;" && mn == "forName") ||
                 ((dc == "Ljava/lang/ClassLoader;" || dc == "Ldalvik/system/DexClassLoader;" || dc == "Ldalvik/system/PathClassLoader;") && mn == "loadClass") -> {
@@ -7990,7 +8177,7 @@ class RuntimeModels(
                 val shouldInit = dc == "Ljava/lang/Class;" && mn == "forName" &&
                     cid >= 0 && source.isDefinedInDex(cid) &&
                     (params.size == 1 || args.getOrNull(1)?.intVal != 0L)
-                handled(
+                emitReflectHandled(ctx, 
                     SymVal(nullness = Nullness.NON_NULL, strVal = rawName, classId = cid, taint = t, sourceTags = tags),
                     mayThrow = !definitelyFound,
                     initClassId = if (shouldInit) cid else -1
@@ -8004,7 +8191,7 @@ class RuntimeModels(
                     cid >= 0 && isBootClassLoaderOwner(source.classDescriptor(cid)) -> SymVal.NULL
                     else -> SymVal.NON_NULL_UNKNOWN
                 }
-                handled(res, mayThrow = false)
+                emitReflectHandled(ctx, res, mayThrow = false)
             }
             ((dc == "Ljava/lang/ClassLoader;" || dc == "Ldalvik/system/DexClassLoader;" || dc == "Ldalvik/system/PathClassLoader;" || dc == "Ljava/lang/Class;") &&
                 (mn == "getResourceAsStream" || mn == "getResource" || mn == "getResources")) -> {
@@ -8036,7 +8223,7 @@ class RuntimeModels(
                             listEntries = entries
                         )
                     )
-                    return handled(SymVal.obj(enumId), mayThrow = false)
+                    return emitReflectHandled(ctx, SymVal.obj(enumId), mayThrow = false)
                 }
                 if (rawPath != null) {
                     val resolvedPath = if (dc == "Ljava/lang/Class;" && !rawPath.startsWith("/")) {
@@ -8063,10 +8250,10 @@ class RuntimeModels(
                                     taint = TaintBits.BYTE_CONSTANT
                                 )
                             )
-                            return handled(SymVal.obj(id, TaintBits.BYTE_CONSTANT), mayThrow = false)
+                            return emitReflectHandled(ctx, SymVal.obj(id, TaintBits.BYTE_CONSTANT), mayThrow = false)
                         }
                         if (resources.bundledEntryNames.isNotEmpty() && !resources.hasBundledEntry(resolvedPath) && !resources.hasBundledEntry(rawPath)) {
-                            return handled(SymVal.NULL, mayThrow = false)
+                            return emitReflectHandled(ctx, SymVal.NULL, mayThrow = false)
                         }
                     } else {
                         val hitPath = when {
@@ -8085,14 +8272,14 @@ class RuntimeModels(
                                     taint = TaintBits.BYTE_CONSTANT
                                 )
                             )
-                            return handled(SymVal.obj(id, TaintBits.BYTE_CONSTANT).copy(strVal = urlStr), mayThrow = false)
+                            return emitReflectHandled(ctx, SymVal.obj(id, TaintBits.BYTE_CONSTANT).copy(strVal = urlStr), mayThrow = false)
                         }
                         if (resources.bundledEntryNames.isNotEmpty()) {
-                            return handled(SymVal.NULL, mayThrow = false)
+                            return emitReflectHandled(ctx, SymVal.NULL, mayThrow = false)
                         }
                     }
                 }
-                handled(SymVal.UNKNOWN, mayThrow = false)
+                emitReflectHandled(ctx, SymVal.UNKNOWN, mayThrow = false)
             }
             dc == "Ljava/lang/Class;" && (mn == "getName" || mn == "getCanonicalName" || mn == "getSimpleName") -> {
                 val recv = args.firstOrNull()
@@ -8130,7 +8317,7 @@ class RuntimeModels(
                 } else {
                     DomainOps.stringOf(recv, ctx.heap)?.let { if (mn == "getSimpleName") it.substringAfterLast('.').substringAfterLast('$') else it }
                 }
-                handled(if (out != null) SymVal.strConst(out) else SymVal.UNKNOWN, mayThrow = false)
+                emitReflectHandled(ctx, if (out != null) SymVal.strConst(out) else SymVal.UNKNOWN, mayThrow = false)
             }
             dc == "Ljava/lang/Class;" && mn == "toString" -> {
                 val cid = args.firstOrNull()?.classId ?: -1
@@ -8151,7 +8338,7 @@ class RuntimeModels(
                         }
                     }
                 } else null
-                handled(if (out != null) SymVal.strConst(out) else SymVal.UNKNOWN, mayThrow = false)
+                emitReflectHandled(ctx, if (out != null) SymVal.strConst(out) else SymVal.UNKNOWN, mayThrow = false)
             }
             dc == "Ljava/lang/Class;" && (mn == "getAnnotation" || mn == "getDeclaredAnnotation" ||
                 mn == "getAnnotations" || mn == "getDeclaredAnnotations" ||
@@ -8159,27 +8346,27 @@ class RuntimeModels(
                 mn == "isAnnotationPresent") -> {
                 val cid = args.firstOrNull()?.classId ?: -1
                 if (cid >= 0 && source.isDefinedInDex(cid)) {
-                    handled(modelAnnotatedElement(mn, targetClassId = cid, targetMethodId = -1, args = args, ctx = ctx, allocSiteId = allocSiteId), mayThrow = false)
+                    emitReflectHandled(ctx, modelAnnotatedElement(mn, targetClassId = cid, targetMethodId = -1, args = args, ctx = ctx, allocSiteId = allocSiteId), mayThrow = false)
                 } else {
-                    handled(if (mn == "isAnnotationPresent") SymVal.BOOL_UNKNOWN else SymVal.UNKNOWN, mayThrow = false)
+                    emitReflectHandled(ctx, if (mn == "isAnnotationPresent") SymVal.BOOL_UNKNOWN else SymVal.UNKNOWN, mayThrow = false)
                 }
             }
             dc == "Ljava/lang/Class;" && mn == "isArray" -> {
                 val cid = args.firstOrNull()?.classId ?: -1
                 val res = if (cid >= 0) SymVal.intConst(if (source.classDescriptor(cid).startsWith("[")) 1L else 0L) else SymVal.INT_UNKNOWN
-                handled(res)
+                emitReflectHandled(ctx, res)
             }
             dc == "Ljava/lang/Class;" && mn == "isPrimitive" -> {
                 val cid = args.firstOrNull()?.classId ?: -1
                 val res = if (cid >= 0) SymVal.intConst(if (source.classDescriptor(cid).length == 1) 1L else 0L) else SymVal.INT_UNKNOWN
-                handled(res)
+                emitReflectHandled(ctx, res)
             }
             dc == "Ljava/lang/Class;" && mn == "isInterface" -> {
                 val cid = args.firstOrNull()?.classId ?: -1
                 val res = if (cid >= 0 && source.isDefinedInDex(cid)) {
                     SymVal.intConst(if ((source.classMeta(cid).accessFlags and 0x0200) != 0) 1L else 0L)
                 } else SymVal.INT_UNKNOWN
-                handled(res)
+                emitReflectHandled(ctx, res)
             }
             dc == "Ljava/lang/Class;" && mn == "isEnum" -> {
                 val cid = args.firstOrNull()?.classId ?: -1
@@ -8191,7 +8378,7 @@ class RuntimeModels(
                     }
                     SymVal.intConst(if (isE) 1L else 0L)
                 } else SymVal.BOOL_UNKNOWN
-                handled(res, mayThrow = false)
+                emitReflectHandled(ctx, res, mayThrow = false)
             }
             dc == "Ljava/lang/Class;" && mn == "getEnumConstants" -> {
                 val cid = args.firstOrNull()?.classId ?: -1
@@ -8226,9 +8413,9 @@ class RuntimeModels(
                                     flags = ObjFlags.FRESH_LOCAL_NEW
                                 )
                             )
-                            return handled(SymVal.obj(arrId), mayThrow = false)
+                            return emitReflectHandled(ctx, SymVal.obj(arrId), mayThrow = false)
                         }
-                        return handled(SymVal.NULL, mayThrow = false)
+                        return emitReflectHandled(ctx, SymVal.NULL, mayThrow = false)
                     } else if ((source.classMeta(cid).accessFlags and 0x4000) != 0 && source.isSubclassOf(cid, "Ljava/lang/Enum;")) {
                         val arrDesc = "[$desc"
                         val valuesSig = source.internSignature("values", emptyList(), arrDesc)
@@ -8254,7 +8441,7 @@ class RuntimeModels(
                                 if (arrObj != null && arrObj.arrayLength != null) {
                                     val cloneId = allocSiteId()
                                     ctx.heap = ctx.heap.put(cloneId, arrObj.copy(flags = ObjFlags.FRESH_LOCAL_NEW))
-                                    return handled(SymVal.obj(cloneId), mayThrow = false)
+                                    return emitReflectHandled(ctx, SymVal.obj(cloneId), mayThrow = false)
                                 }
                             }
                         }
@@ -8285,16 +8472,16 @@ class RuntimeModels(
                                     flags = ObjFlags.FRESH_LOCAL_NEW
                                 )
                             )
-                            return handled(SymVal.obj(arrId), mayThrow = false)
+                            return emitReflectHandled(ctx, SymVal.obj(arrId), mayThrow = false)
                         }
                         if (source.getClinitMethodId(cid) >= 0) {
-                            return handled(SymVal.UNKNOWN, mayThrow = false, initClassId = cid)
+                            return emitReflectHandled(ctx, SymVal.UNKNOWN, mayThrow = false, initClassId = cid)
                         }
                     } else {
-                        return handled(SymVal.NULL, mayThrow = false)
+                        return emitReflectHandled(ctx, SymVal.NULL, mayThrow = false)
                     }
                 }
-                handled(SymVal.UNKNOWN, mayThrow = false)
+                emitReflectHandled(ctx, SymVal.UNKNOWN, mayThrow = false)
             }
             dc == "Ljava/lang/Class;" && (mn == "isAnonymousClass" || mn == "isLocalClass") -> {
                 val cid = args.firstOrNull()?.classId ?: -1
@@ -8305,7 +8492,7 @@ class RuntimeModels(
                     val isAnon = lastSeg.isNotEmpty() && lastSeg.all { it.isDigit() }
                     SymVal.intConst(if (mn == "isAnonymousClass" && isAnon) 1L else 0L)
                 } else SymVal.INT_UNKNOWN
-                handled(res)
+                emitReflectHandled(ctx, res)
             }
             dc == "Ljava/lang/Class;" && (mn == "getEnclosingClass" || mn == "getDeclaringClass") -> {
                 val cid = args.firstOrNull()?.classId ?: -1
@@ -8315,29 +8502,90 @@ class RuntimeModels(
                     if (idx > 0 && !desc.startsWith("[")) {
                         val encDesc = desc.substring(0, idx) + ";"
                         val encId = source.classIdOf(encDesc)
-                        if (encId >= 0) return handled(SymVal.classConst(encId))
+                        if (encId >= 0) return emitReflectHandled(ctx, SymVal.classConst(encId))
                     }
-                    return handled(SymVal.NULL)
+                    return emitReflectHandled(ctx, SymVal.NULL)
                 }
-                handled(SymVal.UNKNOWN)
+                emitReflectHandled(ctx, SymVal.UNKNOWN)
             }
             dc == "Ljava/lang/Class;" && mn == "getEnclosingMethod" -> {
                 val cid = args.firstOrNull()?.classId ?: -1
                 if (cid >= 0) {
                     val simple = source.classDescriptor(cid).substringAfterLast('/').removeSuffix(";")
                     val lastSeg = simple.substringAfterLast('$', "")
-                    if (lastSeg.isEmpty() || !lastSeg.all { it.isDigit() }) return handled(SymVal.NULL)
+                    if (lastSeg.isEmpty() || !lastSeg.all { it.isDigit() }) return emitReflectHandled(ctx, SymVal.NULL)
                 }
-                handled(SymVal.UNKNOWN)
+                emitReflectHandled(ctx, SymVal.UNKNOWN)
             }
-            dc == "Ljava/lang/Class;" && mn == "getEnclosingConstructor" -> handled(SymVal.NULL)
+            dc == "Ljava/lang/Class;" && mn == "getEnclosingConstructor" -> emitReflectHandled(ctx, SymVal.NULL)
+            else -> modelReflectClassHierarchy(ctx)
+        }
+    }
+
+    private fun modelReflectClassHierarchy(ctx: CallCtx): ModelOutcome? {
+        val dc = ctx.dc
+        val mn = ctx.mn
+        val args = ctx.args
+        val allocSiteId = ctx.allocSiteId
+        return when {
             dc == "Ljava/lang/Class;" && mn == "getSuperclass" -> {
                 val cid = args.firstOrNull()?.classId ?: -1
-                if (cid >= 0 && source.isDefinedInDex(cid)) {
-                    val sup = source.classMeta(cid).superClassId
-                    return handled(if (sup >= 0) SymVal.classConst(sup) else SymVal.NULL, mayThrow = false)
+                if (cid >= 0) {
+                    val desc = source.classDescriptor(cid)
+                    when {
+                        desc == "Ljava/lang/Object;" || desc.length == 1 -> return emitReflectHandled(ctx, SymVal.NULL, mayThrow = false)
+                        desc.startsWith("[") -> return emitReflectHandled(ctx, SymVal.classConst(source.internClassId("Ljava/lang/Object;")), mayThrow = false)
+                        source.isDefinedInDex(cid) -> {
+                            val cm = source.classMeta(cid)
+                            if ((cm.accessFlags and 0x0200) != 0) return emitReflectHandled(ctx, SymVal.NULL, mayThrow = false)
+                            val sup = cm.superClassId
+                            return emitReflectHandled(ctx, if (sup >= 0) SymVal.classConst(sup) else SymVal.NULL, mayThrow = false)
+                        }
+                        else -> {
+                            val supDesc = resolveBootSuperclassDescriptor(desc)
+                            if (supDesc != null) {
+                                return emitReflectHandled(ctx, 
+                                    if (supDesc.isEmpty()) SymVal.NULL else SymVal.classConst(source.internClassId(supDesc)),
+                                    mayThrow = false
+                                )
+                            }
+                        }
+                    }
                 }
-                handled(SymVal.UNKNOWN)
+                emitReflectHandled(ctx, SymVal.UNKNOWN)
+            }
+            dc == "Ljava/lang/Class;" && mn == "getGenericSuperclass" -> {
+                val cid = args.firstOrNull()?.classId ?: -1
+                if (cid >= 0) {
+                    val desc = source.classDescriptor(cid)
+                    when {
+                        desc == "Ljava/lang/Object;" || desc.length == 1 -> return emitReflectHandled(ctx, SymVal.NULL, mayThrow = false)
+                        desc.startsWith("[") -> return emitReflectHandled(ctx, SymVal.classConst(source.internClassId("Ljava/lang/Object;")), mayThrow = false)
+                        source.isDefinedInDex(cid) -> {
+                            val cm = source.classMeta(cid)
+                            if ((cm.accessFlags and 0x0200) != 0) return emitReflectHandled(ctx, SymVal.NULL, mayThrow = false)
+                            val sig = source.classGenericSignature(cid)
+                            if (sig != null) {
+                                val pos = intArrayOf(0)
+                                skipGenericTypeParameters(sig, pos)
+                                val parsed = parseGenericType(sig, pos, ctx, allocSiteId)
+                                if (parsed != null) return emitReflectHandled(ctx, parsed, mayThrow = false)
+                            }
+                            val sup = cm.superClassId
+                            return emitReflectHandled(ctx, if (sup >= 0) SymVal.classConst(sup) else SymVal.NULL, mayThrow = false)
+                        }
+                        else -> {
+                            val supDesc = resolveBootSuperclassDescriptor(desc)
+                            if (supDesc != null) {
+                                return emitReflectHandled(ctx, 
+                                    if (supDesc.isEmpty()) SymVal.NULL else SymVal.classConst(source.internClassId(supDesc)),
+                                    mayThrow = false
+                                )
+                            }
+                        }
+                    }
+                }
+                emitReflectHandled(ctx, SymVal.UNKNOWN)
             }
             dc == "Ljava/lang/Class;" && mn == "getInterfaces" -> {
                 val cid = args.firstOrNull()?.classId ?: -1
@@ -8357,9 +8605,63 @@ class RuntimeModels(
                             flags = ObjFlags.FRESH_LOCAL_NEW
                         )
                     )
-                    return handled(SymVal.obj(arrId), mayThrow = false)
+                    return emitReflectHandled(ctx, SymVal.obj(arrId), mayThrow = false)
                 }
-                handled(SymVal.UNKNOWN)
+                emitReflectHandled(ctx, SymVal.UNKNOWN)
+            }
+            dc == "Ljava/lang/Class;" && mn == "getGenericInterfaces" -> {
+                val cid = args.firstOrNull()?.classId ?: -1
+                if (cid >= 0) {
+                    val desc = source.classDescriptor(cid)
+                    if (desc.length == 1) {
+                        val arrId = allocSiteId()
+                        ctx.heap = ctx.heap.put(
+                            arrId,
+                            HeapObj(
+                                concreteClassId = source.internClassId("[Ljava/lang/reflect/Type;"),
+                                arrayElems = PersistentIntMap.empty(),
+                                arrayLength = 0,
+                                flags = ObjFlags.FRESH_LOCAL_NEW
+                            )
+                        )
+                        return emitReflectHandled(ctx, SymVal.obj(arrId), mayThrow = false)
+                    }
+                    if (source.isDefinedInDex(cid)) {
+                        val sig = source.classGenericSignature(cid)
+                        val ifaceSyms = ArrayList<SymVal>()
+                        if (sig != null) {
+                            val pos = intArrayOf(0)
+                            skipGenericTypeParameters(sig, pos)
+                            // Skip SuperclassSignature
+                            parseGenericType(sig, pos, ctx, allocSiteId)
+                            while (pos[0] < sig.length) {
+                                val prev = pos[0]
+                                val ifaceSym = parseGenericType(sig, pos, ctx, allocSiteId) ?: break
+                                ifaceSyms.add(ifaceSym)
+                                if (pos[0] <= prev) break
+                            }
+                        }
+                        if (ifaceSyms.isEmpty()) {
+                            for (iid in source.classMeta(cid).interfaceIds) {
+                                ifaceSyms.add(SymVal.classConst(iid))
+                            }
+                        }
+                        var elems = PersistentIntMap.empty<SymVal>()
+                        for (k in ifaceSyms.indices) elems = elems.put(k, ifaceSyms[k])
+                        val arrId = allocSiteId()
+                        ctx.heap = ctx.heap.put(
+                            arrId,
+                            HeapObj(
+                                concreteClassId = source.internClassId("[Ljava/lang/reflect/Type;"),
+                                arrayElems = elems,
+                                arrayLength = ifaceSyms.size,
+                                flags = ObjFlags.FRESH_LOCAL_NEW
+                            )
+                        )
+                        return emitReflectHandled(ctx, SymVal.obj(arrId), mayThrow = false)
+                    }
+                }
+                emitReflectHandled(ctx, SymVal.UNKNOWN)
             }
             dc == "Ljava/lang/Class;" && mn == "getTypeParameters" -> {
                 val cid = args.firstOrNull()?.classId ?: -1
@@ -8374,19 +8676,19 @@ class RuntimeModels(
                             flags = ObjFlags.FRESH_LOCAL_NEW
                         )
                     )
-                    return handled(SymVal.obj(arrId), mayThrow = false)
+                    return emitReflectHandled(ctx, SymVal.obj(arrId), mayThrow = false)
                 }
-                handled(SymVal.UNKNOWN)
+                emitReflectHandled(ctx, SymVal.UNKNOWN)
             }
             dc == "Ljava/lang/Class;" && mn == "getComponentType" -> {
                 val cid = args.firstOrNull()?.classId ?: -1
                 if (cid >= 0) {
                     val desc = source.classDescriptor(cid)
-                    if (!desc.startsWith("[")) return handled(SymVal.NULL)
+                    if (!desc.startsWith("[")) return emitReflectHandled(ctx, SymVal.NULL)
                     val compCid = source.classIdOf(desc.substring(1))
-                    if (compCid >= 0) return handled(SymVal.classConst(compCid))
+                    if (compCid >= 0) return emitReflectHandled(ctx, SymVal.classConst(compCid))
                 }
-                handled(SymVal.UNKNOWN)
+                emitReflectHandled(ctx, SymVal.UNKNOWN)
             }
             dc == "Ljava/lang/Class;" && mn == "isAssignableFrom" -> {
                 val recvCid = args.firstOrNull()?.classId ?: -1
@@ -8394,7 +8696,7 @@ class RuntimeModels(
                 val res = if (recvCid >= 0 && otherCid >= 0) {
                     SymVal.intConst(if (source.isSubclassOfId(otherCid, recvCid)) 1L else 0L)
                 } else SymVal.INT_UNKNOWN
-                handled(res)
+                emitReflectHandled(ctx, res)
             }
             dc == "Ljava/lang/Class;" && mn == "isInstance" -> {
                 val recvCid = args.firstOrNull()?.classId ?: -1
@@ -8408,7 +8710,7 @@ class RuntimeModels(
                     }
                     else -> SymVal.INT_UNKNOWN
                 }
-                handled(res)
+                emitReflectHandled(ctx, res)
             }
             dc == "Ljava/lang/Class;" && mn == "newInstance" -> {
                 val recv = args.firstOrNull()
@@ -8437,17 +8739,27 @@ class RuntimeModels(
                             overrideReturnVal = SymVal.obj(id)
                         )
                     }
-                    return handled(SymVal.obj(id), mayThrow = false)
+                    return emitReflectHandled(ctx, SymVal.obj(id), mayThrow = false)
                 }
                 val rawName = DomainOps.stringOf(recv, ctx.heap)
                 if (rawName != null) {
                     val id = allocSiteId()
                     val desc = DexBytecodeSource.javaToSmali(rawName)
                     ctx.heap = ctx.heap.put(id, HeapObj(concreteClassId = source.classIdOf(desc), stringContent = desc))
-                    return handled(SymVal.obj(id))
+                    return emitReflectHandled(ctx, SymVal.obj(id))
                 }
-                handled(SymVal.UNKNOWN)
+                emitReflectHandled(ctx, SymVal.UNKNOWN)
             }
+            else -> null
+        }
+    }
+
+    private fun modelReflectClassMembers(ctx: CallCtx): ModelOutcome? {
+        val dc = ctx.dc
+        val mn = ctx.mn
+        val args = ctx.args
+        val allocSiteId = ctx.allocSiteId
+        return when {
             dc == "Ljava/lang/Class;" && (mn == "getMethod" || mn == "getDeclaredMethod") -> {
                 val recv = args.firstOrNull()
                 val targetCid = recv?.classId?.takeIf { it >= 0 }
@@ -8559,7 +8871,7 @@ class RuntimeModels(
                 if (paramTypesArg != null) fields["\$paramTypes"] = paramTypesArg
                 if (paramCount != null) fields["\$paramCount"] = SymVal.intConst(paramCount.toLong())
                 ctx.heap = ctx.heap.put(id, HeapObj(source.classIdOf("Ljava/lang/reflect/Method;"), fields = fields, taint = t))
-                handled(SymVal.obj(id, t), mayThrow = foundMid < 0 && foundBootMethod == null)
+                emitReflectHandled(ctx, SymVal.obj(id, t), mayThrow = foundMid < 0 && foundBootMethod == null)
             }
             dc == "Ljava/lang/Class;" && (mn == "getMethods" || mn == "getDeclaredMethods") -> {
                 val recv = args.firstOrNull()
@@ -8611,11 +8923,239 @@ class RuntimeModels(
                             flags = ObjFlags.FRESH_LOCAL_NEW
                         )
                     )
-                    handled(SymVal.obj(arrId), mayThrow = false)
+                    emitReflectHandled(ctx, SymVal.obj(arrId), mayThrow = false)
                 } else {
-                    handled(SymVal.UNKNOWN)
+                    emitReflectHandled(ctx, SymVal.UNKNOWN)
                 }
             }
+            dc == "Ljava/lang/Class;" && (mn == "getField" || mn == "getDeclaredField") -> {
+                val recv = args.firstOrNull()
+                val fName = DomainOps.stringOf(args.getOrNull(1), ctx.heap)
+                val id = allocSiteId()
+                val fields = HashMap<String, SymVal>()
+                if (recv != null) fields["\$cls"] = recv
+                if (fName != null) fields["\$name"] = SymVal.strConst(fName)
+                val recvDesc = when {
+                    recv != null && recv.classId >= 0 -> source.classDescriptor(recv.classId)
+                    recv?.strVal != null -> DexBytecodeSource.javaToSmali(recv.strVal)
+                    else -> null
+                }
+                var definitelyExists = recvDesc == "Landroid/os/Build\$VERSION;" && fName == "SDK_INT"
+                if (recvDesc == "Lsun/misc/Unsafe;" && fName == "theUnsafe") {
+                    val uCid = source.internClassId("Lsun/misc/Unsafe;")
+                    fields["\$type"] = SymVal.classConst(uCid)
+                    fields["\$modifiers"] = SymVal.intConst(0x1AL) // private static final
+                    definitelyExists = true
+                } else if (recv != null && recv.classId >= 0 && fName != null && source.isDefinedInDex(recv.classId)) {
+                    var curCid = recv.classId
+                    val publicOnly = mn == "getField"
+                    var hasBootSuper = false
+                    val visited = HashSet<Int>()
+                    var found = false
+                    while (curCid >= 0 && visited.add(curCid)) {
+                        if (!source.isDefinedInDex(curCid)) {
+                            if (source.classDescriptor(curCid) != "Ljava/lang/Object;") hasBootSuper = true
+                            break
+                        }
+                        val meta = source.classMeta(curCid)
+                        for (fid in meta.fieldIds) {
+                            val fm = source.fieldMeta(fid)
+                            if (fm.name == fName && (!publicOnly || (fm.accessFlags and 0x0001) != 0)) {
+                                fields["\$cls"] = SymVal.classConst(curCid)
+                                fields["\$type"] = SymVal.classConst(source.internClassId(fm.typeDescriptor))
+                                val mods = if (fm.accessFlags != 0) fm.accessFlags else {
+                                    (if (fm.isStatic) 0x8 else 0) or (if (fm.isFinal) 0x10 else 0)
+                                }
+                                fields["\$modifiers"] = SymVal.intConst(mods.toLong())
+                                definitelyExists = true
+                                found = true
+                                break
+                            }
+                        }
+                        if (found || !publicOnly) break
+                        // Check superinterfaces for public fields too (JLS §8.3)
+                        for (ifaceCid in meta.interfaceIds) {
+                            if (source.isDefinedInDex(ifaceCid)) {
+                                for (fid in source.classMeta(ifaceCid).fieldIds) {
+                                    val fm = source.fieldMeta(fid)
+                                    if (fm.name == fName && (fm.accessFlags and 0x0001) != 0) {
+                                        fields["\$cls"] = SymVal.classConst(ifaceCid)
+                                        fields["\$type"] = SymVal.classConst(source.internClassId(fm.typeDescriptor))
+                                        fields["\$modifiers"] = SymVal.intConst(fm.accessFlags.toLong())
+                                        definitelyExists = true
+                                        found = true
+                                        break
+                                    }
+                                }
+                                if (found) break
+                            }
+                        }
+                        if (found) break
+                        curCid = meta.superClassId
+                    }
+                    if (!found && !hasBootSuper) {
+                        return ModelOutcome.Throws(
+                            exceptionClassId = source.internClassId("Ljava/lang/NoSuchFieldException;"),
+                            heap = ctx.heap,
+                            statics = ctx.statics,
+                            cryptoState = ctx.crypto,
+                            message = "$fName in ${source.classDescriptor(recv.classId)}"
+                        )
+                    }
+                }
+                ctx.heap = ctx.heap.put(id, HeapObj(source.internClassId("Ljava/lang/reflect/Field;"), fields = fields))
+                emitReflectHandled(ctx, SymVal.obj(id), mayThrow = !definitelyExists)
+            }
+            dc == "Ljava/lang/Class;" && (mn == "getFields" || mn == "getDeclaredFields") -> {
+                val recv = args.firstOrNull()
+                val recvDesc = when {
+                    recv != null && recv.classId >= 0 -> source.classDescriptor(recv.classId)
+                    recv?.strVal != null -> DexBytecodeSource.javaToSmali(recv.strVal)
+                    else -> null
+                }
+                val fieldClsId = source.internClassId("Ljava/lang/reflect/Field;")
+                val arrClsId = source.internClassId("[Ljava/lang/reflect/Field;")
+                val fieldVals = ArrayList<SymVal>()
+                if (recvDesc == "Lsun/misc/Unsafe;" || recvDesc == "Ljdk/internal/misc/Unsafe;") {
+                    if (mn == "getDeclaredFields") {
+                        val uCid = source.internClassId(recvDesc)
+                        val fidObj = allocSiteId()
+                        ctx.heap = ctx.heap.put(
+                            fidObj,
+                            HeapObj(
+                                concreteClassId = fieldClsId,
+                                fields = mapOf(
+                                    "\$cls" to SymVal.classConst(uCid),
+                                    "\$name" to SymVal.strConst("theUnsafe"),
+                                    "\$type" to SymVal.classConst(uCid),
+                                    "\$modifiers" to SymVal.intConst(0x1AL)
+                                )
+                            )
+                        )
+                        fieldVals.add(SymVal.obj(fidObj))
+                    }
+                } else if (recv != null && recv.classId >= 0 && source.isDefinedInDex(recv.classId)) {
+                    val onlyPublic = mn == "getFields"
+                    val meta = source.classMeta(recv.classId)
+                    for (fid in meta.fieldIds) {
+                        val fm = source.fieldMeta(fid)
+                        val mods = if (fm.accessFlags != 0) fm.accessFlags else {
+                            (if (fm.isStatic) 0x8 else 0) or (if (fm.isFinal) 0x10 else 0)
+                        }
+                        if (onlyPublic && (mods and 0x1) == 0) continue
+                        val fidObj = allocSiteId()
+                        ctx.heap = ctx.heap.put(
+                            fidObj,
+                            HeapObj(
+                                concreteClassId = fieldClsId,
+                                fields = mapOf(
+                                    "\$cls" to recv,
+                                    "\$name" to SymVal.strConst(fm.name),
+                                    "\$type" to SymVal.classConst(source.internClassId(fm.typeDescriptor)),
+                                    "\$modifiers" to SymVal.intConst(mods.toLong())
+                                )
+                            )
+                        )
+                        fieldVals.add(SymVal.obj(fidObj))
+                    }
+                }
+                val arrId = allocSiteId()
+                var elems = PersistentIntMap.empty<SymVal>()
+                for (i in fieldVals.indices) elems = elems.put(i, fieldVals[i])
+                ctx.heap = ctx.heap.put(
+                    arrId,
+                    HeapObj(
+                        concreteClassId = arrClsId,
+                        arrayElems = elems,
+                        arrayLength = fieldVals.size,
+                        flags = ObjFlags.FRESH_LOCAL_NEW
+                    )
+                )
+                emitReflectHandled(ctx, SymVal.obj(arrId), mayThrow = false)
+            }
+            dc == "Ljava/lang/Class;" && (mn == "getConstructor" || mn == "getDeclaredConstructor") -> {
+                val recv = args.firstOrNull()
+                val paramTypesArg = args.getOrNull(1)
+                val pTypesObj = paramTypesArg?.let { if (it.objId >= 0) ctx.heap[it.objId] else null }
+                val expectedCount = pTypesObj?.arrayLength ?: pTypesObj?.arrayElems?.size
+                val requestedDescs: List<String>? = if (pTypesObj != null && expectedCount != null) {
+                    val list = ArrayList<String>(expectedCount)
+                    var allKnown = true
+                    for (k in 0 until expectedCount) {
+                        val pcid = pTypesObj.arrayElems[k]?.classId ?: -1
+                        if (pcid >= 0) list.add(source.classDescriptor(pcid)) else { allKnown = false; break }
+                    }
+                    if (allKnown) list else null
+                } else if (paramTypesArg == null || paramTypesArg.isDefNull) {
+                    emptyList()
+                } else null
+                val cid = recv?.classId?.takeIf { it >= 0 }
+                    ?: recv?.strVal?.let { source.classIdOf(DexBytecodeSource.javaToSmali(it)) }?.takeIf { it >= 0 }
+                var foundMid = -1
+                if (cid != null && source.isDefinedInDex(cid)) {
+                    val inits = source.findMethodsByName(cid, "<init>")
+                    for (mid in inits) {
+                        val mm = source.methodMeta(mid)
+                        if (mn == "getConstructor" && !mm.isPublic) continue
+                        if (requestedDescs != null) {
+                            if (mm.paramDescriptors.size == requestedDescs.size &&
+                                mm.paramDescriptors.indices.all { mm.paramDescriptors[it] == requestedDescs[it] }
+                            ) {
+                                foundMid = mid
+                                break
+                            }
+                        } else if (expectedCount == null || mm.paramDescriptors.size == expectedCount) {
+                            foundMid = mid
+                            break
+                        }
+                    }
+                    if (foundMid < 0 && requestedDescs != null) {
+                        return ModelOutcome.Throws(
+                            exceptionClassId = source.internClassId("Ljava/lang/NoSuchMethodException;"),
+                            heap = ctx.heap,
+                            statics = ctx.statics,
+                            cryptoState = ctx.crypto
+                        )
+                    }
+                } else if (cid != null && requestedDescs != null) {
+                    val clsDesc = source.classDescriptor(cid)
+                    if (clsDesc == "Ljava/lang/reflect/Method;" || clsDesc == "Ljava/lang/reflect/Field;" ||
+                        clsDesc == "Ljava/lang/Class;" || clsDesc == "Ljava/lang/reflect/Constructor;"
+                    ) {
+                        return ModelOutcome.Throws(
+                            exceptionClassId = source.internClassId("Ljava/lang/NoSuchMethodException;"),
+                            heap = ctx.heap,
+                            statics = ctx.statics,
+                            cryptoState = ctx.crypto
+                        )
+                    }
+                }
+                val id = allocSiteId()
+                val fields = HashMap<String, SymVal>()
+                if (recv != null) fields["\$cls"] = recv
+                if (expectedCount != null) fields["\$paramCount"] = SymVal.intConst(expectedCount.toLong())
+                if (foundMid >= 0) fields["\$methodId"] = SymVal.intConst(foundMid.toLong())
+                ctx.heap = ctx.heap.put(id, HeapObj(source.internClassId("Ljava/lang/reflect/Constructor;"), fields = fields))
+                emitReflectHandled(ctx, SymVal.obj(id), mayThrow = foundMid < 0)
+            }
+            else -> null
+        }
+    }
+
+    private fun modelReflectMethodAndProxy(ctx: CallCtx): ModelOutcome? {
+        val callerMethodId = ctx.callerMethodId
+        val callerClassId = ctx.callerClassId
+        val rootMethodId = ctx.rootMethodId
+        val rootClassId = ctx.rootClassId
+        val instrIdx = ctx.instrIdx
+        val retDesc = ctx.retDesc
+        val dc = ctx.dc
+        val mn = ctx.mn
+        val params = ctx.params
+        val args = ctx.args
+        val emitSinks = ctx.emitSinks
+        val allocSiteId = ctx.allocSiteId
+        return when {
             dc == "Ljava/lang/reflect/Proxy;" && mn == "newProxyInstance" && args.size >= 3 -> {
                 val ifacesArr = args[1].objId.takeIf { it >= 0 }?.let { ctx.heap[it] }
                 val firstIfaceCid = ifacesArr?.arrayElems?.get(0)?.classId?.takeIf { it >= 0 }
@@ -8657,15 +9197,15 @@ class RuntimeModels(
                         }
                     }
                 }
-                handled(SymVal.obj(proxyId), mayThrow = false)
+                emitReflectHandled(ctx, SymVal.obj(proxyId), mayThrow = false)
             }
             dc == "Ljava/lang/reflect/Method;" && mn == "getDeclaringClass" -> {
                 val mObj = args.firstOrNull()?.let { if (it.objId >= 0) ctx.heap[it.objId] else null }
-                handled(mObj?.fields?.get("\$cls") ?: SymVal.UNKNOWN, mayThrow = false)
+                emitReflectHandled(ctx, mObj?.fields?.get("\$cls") ?: SymVal.UNKNOWN, mayThrow = false)
             }
             dc == "Ljava/lang/reflect/Method;" && mn == "getName" -> {
                 val mObj = args.firstOrNull()?.let { if (it.objId >= 0) ctx.heap[it.objId] else null }
-                handled(mObj?.fields?.get("\$name") ?: SymVal.UNKNOWN, mayThrow = false)
+                emitReflectHandled(ctx, mObj?.fields?.get("\$name") ?: SymVal.UNKNOWN, mayThrow = false)
             }
             dc == "Ljava/lang/reflect/Method;" && mn == "isDefault" -> {
                 val mid = args.firstOrNull()?.objId?.takeIf { it >= 0 }?.let { ctx.heap[it]?.fields?.get("\$methodId")?.intVal?.toInt() }
@@ -8673,18 +9213,18 @@ class RuntimeModels(
                     val mm = source.methodMeta(mid)
                     val isIface = (source.classMeta(mm.definingClassId).accessFlags and 0x0200) != 0
                     val isDef = isIface && mm.isPublic && !mm.isAbstract && !mm.isStatic
-                    handled(SymVal.intConst(if (isDef) 1L else 0L), mayThrow = false)
+                    emitReflectHandled(ctx, SymVal.intConst(if (isDef) 1L else 0L), mayThrow = false)
                 } else {
-                    handled(SymVal.BOOL_UNKNOWN, mayThrow = false)
+                    emitReflectHandled(ctx, SymVal.BOOL_UNKNOWN, mayThrow = false)
                 }
             }
             dc == "Ljava/lang/reflect/Method;" && mn == "getModifiers" -> {
                 val mObj = args.firstOrNull()?.let { if (it.objId >= 0) ctx.heap[it.objId] else null }
                 val mid = mObj?.fields?.get("\$methodId")?.intVal?.toInt()
                 if (mid != null && mid >= 0) {
-                    handled(SymVal.intConst((source.methodMeta(mid).accessFlags and 0xFFFF).toLong()), mayThrow = false)
+                    emitReflectHandled(ctx, SymVal.intConst((source.methodMeta(mid).accessFlags and 0xFFFF).toLong()), mayThrow = false)
                 } else {
-                    handled(mObj?.fields?.get("\$bootModifiers") ?: SymVal.INT_UNKNOWN, mayThrow = false)
+                    emitReflectHandled(ctx, mObj?.fields?.get("\$bootModifiers") ?: SymVal.INT_UNKNOWN, mayThrow = false)
                 }
             }
             dc == "Ljava/lang/reflect/Method;" && (mn == "getReturnType" || mn == "getGenericReturnType") -> {
@@ -8694,13 +9234,13 @@ class RuntimeModels(
                         val genSig = source.methodGenericSignature(mid)
                         if (genSig != null) {
                             val parsed = parseMethodGenericSignature(genSig, ctx, allocSiteId)?.second
-                            if (parsed != null) return handled(parsed, mayThrow = false)
+                            if (parsed != null) return emitReflectHandled(ctx, parsed, mayThrow = false)
                         }
                     }
                     val retType = source.methodMeta(mid).returnDescriptor
-                    handled(SymVal.classConst(source.internClassId(retType)), mayThrow = false)
+                    emitReflectHandled(ctx, SymVal.classConst(source.internClassId(retType)), mayThrow = false)
                 } else {
-                    handled(SymVal.UNKNOWN, mayThrow = false)
+                    emitReflectHandled(ctx, SymVal.UNKNOWN, mayThrow = false)
                 }
             }
             dc == "Ljava/lang/reflect/Method;" && (mn == "getParameterTypes" || mn == "getGenericParameterTypes") -> {
@@ -8723,13 +9263,13 @@ class RuntimeModels(
                                     flags = ObjFlags.FRESH_LOCAL_NEW
                                 )
                             )
-                            return handled(SymVal.obj(arrId), mayThrow = false)
+                            return emitReflectHandled(ctx, SymVal.obj(arrId), mayThrow = false)
                         }
                     }
                 }
                 val stored = mObj?.fields?.get("\$paramTypes")
                 if (stored != null) {
-                    handled(stored, mayThrow = false)
+                    emitReflectHandled(ctx, stored, mayThrow = false)
                 } else if (mid != null && mid >= 0) {
                     val pDescs = source.methodMeta(mid).paramDescriptors
                     var elems = PersistentIntMap.empty<SymVal>()
@@ -8746,9 +9286,9 @@ class RuntimeModels(
                             flags = ObjFlags.FRESH_LOCAL_NEW
                         )
                     )
-                    handled(SymVal.obj(arrId), mayThrow = false)
+                    emitReflectHandled(ctx, SymVal.obj(arrId), mayThrow = false)
                 } else {
-                    handled(SymVal.UNKNOWN, mayThrow = false)
+                    emitReflectHandled(ctx, SymVal.UNKNOWN, mayThrow = false)
                 }
             }
             (dc == "Ljava/lang/reflect/Method;" || dc == "Ljava/lang/reflect/Constructor;") &&
@@ -8770,9 +9310,9 @@ class RuntimeModels(
                             flags = ObjFlags.FRESH_LOCAL_NEW
                         )
                     )
-                    handled(SymVal.obj(arrId), mayThrow = false)
+                    emitReflectHandled(ctx, SymVal.obj(arrId), mayThrow = false)
                 } else {
-                    handled(SymVal.UNKNOWN, mayThrow = false)
+                    emitReflectHandled(ctx, SymVal.UNKNOWN, mayThrow = false)
                 }
             }
             (dc == "Ljava/lang/reflect/Method;" || dc == "Ljava/lang/reflect/AccessibleObject;" ||
@@ -8785,15 +9325,15 @@ class RuntimeModels(
                 val rObj = args.firstOrNull()?.objId?.takeIf { it >= 0 }?.let { ctx.heap[it] }
                 val mid = rObj?.fields?.get("\$methodId")?.intVal?.toInt()
                 if (mid != null && mid >= 0) {
-                    handled(modelAnnotatedElement(mn, targetClassId = -1, targetMethodId = mid, args = args, ctx = ctx, allocSiteId = allocSiteId), mayThrow = false)
+                    emitReflectHandled(ctx, modelAnnotatedElement(mn, targetClassId = -1, targetMethodId = mid, args = args, ctx = ctx, allocSiteId = allocSiteId), mayThrow = false)
                 } else {
                     val fClsCid = rObj?.fields?.get("\$cls")?.classId ?: -1
                     val fName = rObj?.fields?.get("\$name")?.strVal
                     if (fClsCid >= 0 && fName != null && source.isDefinedInDex(fClsCid)) {
                         val fAnnos = source.fieldAnnotations(fClsCid, fName)
-                        handled(modelAnnotatedElement(mn, targetClassId = -1, targetMethodId = -1, args = args, ctx = ctx, allocSiteId = allocSiteId, overrideDirectAnnos = fAnnos), mayThrow = false)
+                        emitReflectHandled(ctx, modelAnnotatedElement(mn, targetClassId = -1, targetMethodId = -1, args = args, ctx = ctx, allocSiteId = allocSiteId, overrideDirectAnnos = fAnnos), mayThrow = false)
                     } else {
-                        handled(if (mn == "isAnnotationPresent") SymVal.BOOL_UNKNOWN else SymVal.UNKNOWN, mayThrow = false)
+                        emitReflectHandled(ctx, if (mn == "isAnnotationPresent") SymVal.BOOL_UNKNOWN else SymVal.UNKNOWN, mayThrow = false)
                     }
                 }
             }
@@ -8830,9 +9370,9 @@ class RuntimeModels(
                             flags = ObjFlags.FRESH_LOCAL_NEW
                         )
                     )
-                    handled(SymVal.obj(outerId), mayThrow = false)
+                    emitReflectHandled(ctx, SymVal.obj(outerId), mayThrow = false)
                 } else {
-                    handled(SymVal.UNKNOWN, mayThrow = false)
+                    emitReflectHandled(ctx, SymVal.UNKNOWN, mayThrow = false)
                 }
             }
             dc == "Ljava/lang/reflect/Method;" && mn == "invoke" -> {
@@ -8952,160 +9492,47 @@ class RuntimeModels(
                     }
                     if (bootRes != null) return bootRes
                 }
-                handled(SymVal.UNKNOWN)
+                emitReflectHandled(ctx, SymVal.UNKNOWN)
             }
-            dc == "Ljava/lang/Class;" && (mn == "getField" || mn == "getDeclaredField") -> {
-                val recv = args.firstOrNull()
-                val fName = DomainOps.stringOf(args.getOrNull(1), ctx.heap)
-                val id = allocSiteId()
-                val fields = HashMap<String, SymVal>()
-                if (recv != null) fields["\$cls"] = recv
-                if (fName != null) fields["\$name"] = SymVal.strConst(fName)
-                val recvDesc = when {
-                    recv != null && recv.classId >= 0 -> source.classDescriptor(recv.classId)
-                    recv?.strVal != null -> DexBytecodeSource.javaToSmali(recv.strVal)
-                    else -> null
-                }
-                var definitelyExists = recvDesc == "Landroid/os/Build\$VERSION;" && fName == "SDK_INT"
-                if (recvDesc == "Lsun/misc/Unsafe;" && fName == "theUnsafe") {
-                    val uCid = source.internClassId("Lsun/misc/Unsafe;")
-                    fields["\$type"] = SymVal.classConst(uCid)
-                    fields["\$modifiers"] = SymVal.intConst(0x1AL) // private static final
-                    definitelyExists = true
-                } else if (recv != null && recv.classId >= 0 && fName != null && source.isDefinedInDex(recv.classId)) {
-                    var curCid = recv.classId
-                    val publicOnly = mn == "getField"
-                    var hasBootSuper = false
-                    val visited = HashSet<Int>()
-                    var found = false
-                    while (curCid >= 0 && visited.add(curCid)) {
-                        if (!source.isDefinedInDex(curCid)) {
-                            if (source.classDescriptor(curCid) != "Ljava/lang/Object;") hasBootSuper = true
-                            break
-                        }
-                        val meta = source.classMeta(curCid)
-                        for (fid in meta.fieldIds) {
-                            val fm = source.fieldMeta(fid)
-                            if (fm.name == fName && (!publicOnly || (fm.accessFlags and 0x0001) != 0)) {
-                                fields["\$cls"] = SymVal.classConst(curCid)
-                                fields["\$type"] = SymVal.classConst(source.internClassId(fm.typeDescriptor))
-                                val mods = if (fm.accessFlags != 0) fm.accessFlags else {
-                                    (if (fm.isStatic) 0x8 else 0) or (if (fm.isFinal) 0x10 else 0)
-                                }
-                                fields["\$modifiers"] = SymVal.intConst(mods.toLong())
-                                definitelyExists = true
-                                found = true
-                                break
-                            }
-                        }
-                        if (found || !publicOnly) break
-                        // Check superinterfaces for public fields too (JLS §8.3)
-                        for (ifaceCid in meta.interfaceIds) {
-                            if (source.isDefinedInDex(ifaceCid)) {
-                                for (fid in source.classMeta(ifaceCid).fieldIds) {
-                                    val fm = source.fieldMeta(fid)
-                                    if (fm.name == fName && (fm.accessFlags and 0x0001) != 0) {
-                                        fields["\$cls"] = SymVal.classConst(ifaceCid)
-                                        fields["\$type"] = SymVal.classConst(source.internClassId(fm.typeDescriptor))
-                                        fields["\$modifiers"] = SymVal.intConst(fm.accessFlags.toLong())
-                                        definitelyExists = true
-                                        found = true
-                                        break
-                                    }
-                                }
-                                if (found) break
-                            }
-                        }
-                        if (found) break
-                        curCid = meta.superClassId
-                    }
-                    if (!found && !hasBootSuper) {
-                        return ModelOutcome.Throws(
-                            exceptionClassId = source.internClassId("Ljava/lang/NoSuchFieldException;"),
-                            heap = ctx.heap,
-                            statics = ctx.statics,
-                            cryptoState = ctx.crypto,
-                            message = "$fName in ${source.classDescriptor(recv.classId)}"
-                        )
+            else -> null
+        }
+    }
+
+    private fun modelReflectField(ctx: CallCtx): ModelOutcome? {
+        val dc = ctx.dc
+        val mn = ctx.mn
+        val args = ctx.args
+        val allocSiteId = ctx.allocSiteId
+        return when {
+            (dc == "Ljava/lang/reflect/Method;" || dc == "Ljava/lang/reflect/AccessibleObject;" ||
+                dc == "Ljava/lang/reflect/Field;" || dc == "Ljava/lang/reflect/Constructor;" ||
+                dc == "Ljava/lang/reflect/Executable;") &&
+                (mn == "getAnnotations" || mn == "getDeclaredAnnotations" ||
+                    mn == "getAnnotation" || mn == "getDeclaredAnnotation" ||
+                    mn == "getAnnotationsByType" || mn == "getDeclaredAnnotationsByType" ||
+                    mn == "isAnnotationPresent") -> {
+                val rObj = args.firstOrNull()?.objId?.takeIf { it >= 0 }?.let { ctx.heap[it] }
+                val mid = rObj?.fields?.get("\$methodId")?.intVal?.toInt()
+                if (mid != null && mid >= 0) {
+                    emitReflectHandled(ctx, modelAnnotatedElement(mn, targetClassId = -1, targetMethodId = mid, args = args, ctx = ctx, allocSiteId = allocSiteId), mayThrow = false)
+                } else {
+                    val fClsCid = rObj?.fields?.get("\$cls")?.classId ?: -1
+                    val fName = rObj?.fields?.get("\$name")?.strVal
+                    if (fClsCid >= 0 && fName != null && source.isDefinedInDex(fClsCid)) {
+                        val fAnnos = source.fieldAnnotations(fClsCid, fName)
+                        emitReflectHandled(ctx, modelAnnotatedElement(mn, targetClassId = -1, targetMethodId = -1, args = args, ctx = ctx, allocSiteId = allocSiteId, overrideDirectAnnos = fAnnos), mayThrow = false)
+                    } else {
+                        emitReflectHandled(ctx, if (mn == "isAnnotationPresent") SymVal.BOOL_UNKNOWN else SymVal.UNKNOWN, mayThrow = false)
                     }
                 }
-                ctx.heap = ctx.heap.put(id, HeapObj(source.internClassId("Ljava/lang/reflect/Field;"), fields = fields))
-                handled(SymVal.obj(id), mayThrow = !definitelyExists)
-            }
-            dc == "Ljava/lang/Class;" && (mn == "getFields" || mn == "getDeclaredFields") -> {
-                val recv = args.firstOrNull()
-                val recvDesc = when {
-                    recv != null && recv.classId >= 0 -> source.classDescriptor(recv.classId)
-                    recv?.strVal != null -> DexBytecodeSource.javaToSmali(recv.strVal)
-                    else -> null
-                }
-                val fieldClsId = source.internClassId("Ljava/lang/reflect/Field;")
-                val arrClsId = source.internClassId("[Ljava/lang/reflect/Field;")
-                val fieldVals = ArrayList<SymVal>()
-                if (recvDesc == "Lsun/misc/Unsafe;" || recvDesc == "Ljdk/internal/misc/Unsafe;") {
-                    if (mn == "getDeclaredFields") {
-                        val uCid = source.internClassId(recvDesc)
-                        val fidObj = allocSiteId()
-                        ctx.heap = ctx.heap.put(
-                            fidObj,
-                            HeapObj(
-                                concreteClassId = fieldClsId,
-                                fields = mapOf(
-                                    "\$cls" to SymVal.classConst(uCid),
-                                    "\$name" to SymVal.strConst("theUnsafe"),
-                                    "\$type" to SymVal.classConst(uCid),
-                                    "\$modifiers" to SymVal.intConst(0x1AL)
-                                )
-                            )
-                        )
-                        fieldVals.add(SymVal.obj(fidObj))
-                    }
-                } else if (recv != null && recv.classId >= 0 && source.isDefinedInDex(recv.classId)) {
-                    val onlyPublic = mn == "getFields"
-                    val meta = source.classMeta(recv.classId)
-                    for (fid in meta.fieldIds) {
-                        val fm = source.fieldMeta(fid)
-                        val mods = if (fm.accessFlags != 0) fm.accessFlags else {
-                            (if (fm.isStatic) 0x8 else 0) or (if (fm.isFinal) 0x10 else 0)
-                        }
-                        if (onlyPublic && (mods and 0x1) == 0) continue
-                        val fidObj = allocSiteId()
-                        ctx.heap = ctx.heap.put(
-                            fidObj,
-                            HeapObj(
-                                concreteClassId = fieldClsId,
-                                fields = mapOf(
-                                    "\$cls" to recv,
-                                    "\$name" to SymVal.strConst(fm.name),
-                                    "\$type" to SymVal.classConst(source.internClassId(fm.typeDescriptor)),
-                                    "\$modifiers" to SymVal.intConst(mods.toLong())
-                                )
-                            )
-                        )
-                        fieldVals.add(SymVal.obj(fidObj))
-                    }
-                }
-                val arrId = allocSiteId()
-                var elems = PersistentIntMap.empty<SymVal>()
-                for (i in fieldVals.indices) elems = elems.put(i, fieldVals[i])
-                ctx.heap = ctx.heap.put(
-                    arrId,
-                    HeapObj(
-                        concreteClassId = arrClsId,
-                        arrayElems = elems,
-                        arrayLength = fieldVals.size,
-                        flags = ObjFlags.FRESH_LOCAL_NEW
-                    )
-                )
-                handled(SymVal.obj(arrId), mayThrow = false)
             }
             dc == "Ljava/lang/reflect/Field;" && mn == "getModifiers" -> {
                 val fObj = args.firstOrNull()?.let { if (it.objId >= 0) ctx.heap[it.objId] else null }
-                handled(fObj?.fields?.get("\$modifiers") ?: SymVal.INT_UNKNOWN, mayThrow = false)
+                emitReflectHandled(ctx, fObj?.fields?.get("\$modifiers") ?: SymVal.INT_UNKNOWN, mayThrow = false)
             }
             dc == "Ljava/lang/reflect/Field;" && mn == "getType" -> {
                 val fObj = args.firstOrNull()?.let { if (it.objId >= 0) ctx.heap[it.objId] else null }
-                handled(fObj?.fields?.get("\$type") ?: SymVal.UNKNOWN, mayThrow = false)
+                emitReflectHandled(ctx, fObj?.fields?.get("\$type") ?: SymVal.UNKNOWN, mayThrow = false)
             }
             dc == "Ljava/lang/reflect/Field;" && mn == "getGenericType" -> {
                 val fObj = args.firstOrNull()?.let { if (it.objId >= 0) ctx.heap[it.objId] else null }
@@ -9115,18 +9542,18 @@ class RuntimeModels(
                     val genSig = source.fieldGenericSignature(clsCid, fName)
                     if (genSig != null) {
                         val parsed = parseGenericType(genSig, intArrayOf(0), ctx, allocSiteId)
-                        if (parsed != null) return handled(parsed, mayThrow = false)
+                        if (parsed != null) return emitReflectHandled(ctx, parsed, mayThrow = false)
                     }
                 }
-                handled(fObj?.fields?.get("\$type") ?: SymVal.UNKNOWN, mayThrow = false)
+                emitReflectHandled(ctx, fObj?.fields?.get("\$type") ?: SymVal.UNKNOWN, mayThrow = false)
             }
             dc == "Ljava/lang/reflect/Field;" && mn == "getName" -> {
                 val fObj = args.firstOrNull()?.let { if (it.objId >= 0) ctx.heap[it.objId] else null }
-                handled(fObj?.fields?.get("\$name") ?: SymVal.UNKNOWN, mayThrow = false)
+                emitReflectHandled(ctx, fObj?.fields?.get("\$name") ?: SymVal.UNKNOWN, mayThrow = false)
             }
             dc == "Ljava/lang/reflect/Field;" && mn == "getDeclaringClass" -> {
                 val fObj = args.firstOrNull()?.let { if (it.objId >= 0) ctx.heap[it.objId] else null }
-                handled(fObj?.fields?.get("\$cls") ?: SymVal.UNKNOWN, mayThrow = false)
+                emitReflectHandled(ctx, fObj?.fields?.get("\$cls") ?: SymVal.UNKNOWN, mayThrow = false)
             }
             dc == "Ljava/lang/reflect/Field;" && (mn == "get" || mn == "getInt" || mn == "getLong" || mn == "getFloat" ||
                 mn == "getDouble" || mn == "getBoolean" || mn == "getByte" || mn == "getShort" || mn == "getChar") -> {
@@ -9174,9 +9601,9 @@ class RuntimeModels(
                 if (fName != null) {
                     if (!isStaticField && targetObj != null) {
                         val foundVal = targetObj.fields[fName]
-                        if (foundVal != null) return handled(adaptGetVal(foundVal), mayThrow = false)
+                        if (foundVal != null) return emitReflectHandled(ctx, adaptGetVal(foundVal), mayThrow = false)
                         val defaultVal = if (fTypeDesc != null && fTypeDesc.length == 1) SymVal.intConst(0L) else SymVal.NULL
-                        return handled(adaptGetVal(defaultVal), mayThrow = false)
+                        return emitReflectHandled(ctx, adaptGetVal(defaultVal), mayThrow = false)
                     } else {
                         val clsField = fObj.fields["\$cls"]
                         val clsCid = clsField?.classId ?: -1
@@ -9188,11 +9615,11 @@ class RuntimeModels(
                         if ((clsDesc == "Lsun/misc/Unsafe;" || clsDesc == "Ljdk/internal/misc/Unsafe;") && fName == "theUnsafe") {
                             val uId = allocSiteId()
                             ctx.heap = ctx.heap.put(uId, HeapObj(concreteClassId = source.internClassId(clsDesc)))
-                            return handled(SymVal.obj(uId), mayThrow = false)
+                            return emitReflectHandled(ctx, SymVal.obj(uId), mayThrow = false)
                         }
                         if (clsDesc == "Landroid/os/Build\$VERSION;" && fName == "SDK_INT") {
                             val sdkVal = SymVal.intConst(maxOf(34, resources.manifest.targetSdkVersion).toLong())
-                            if (mn == "getInt") return handled(sdkVal, mayThrow = false)
+                            if (mn == "getInt") return emitReflectHandled(ctx, sdkVal, mayThrow = false)
                             val boxId = allocSiteId()
                             ctx.heap = ctx.heap.put(
                                 boxId,
@@ -9201,7 +9628,7 @@ class RuntimeModels(
                                     fields = mapOf("\$val" to sdkVal)
                                 )
                             )
-                            return handled(SymVal.obj(boxId), mayThrow = false)
+                            return emitReflectHandled(ctx, SymVal.obj(boxId), mayThrow = false)
                         }
                         if (clsCid >= 0 && source.isDefinedInDex(clsCid)) {
                             val meta = source.classMeta(clsCid)
@@ -9216,13 +9643,13 @@ class RuntimeModels(
                                             else -> null
                                         }
                                     } ?: if (fm.typeDescriptor.length == 1) SymVal.intConst(0L) else SymVal.NULL
-                                    return handled(adaptGetVal(sv), mayThrow = false, initClassId = clsCid)
+                                    return emitReflectHandled(ctx, adaptGetVal(sv), mayThrow = false, initClassId = clsCid)
                                 }
                             }
                         }
                     }
                 }
-                handled(SymVal.UNKNOWN)
+                emitReflectHandled(ctx, SymVal.UNKNOWN)
             }
             dc == "Ljava/lang/reflect/Field;" && (mn == "set" || mn == "setInt" || mn == "setLong" || mn == "setFloat" ||
                 mn == "setDouble" || mn == "setBoolean" || mn == "setByte" || mn == "setShort" || mn == "setChar") -> {
@@ -9299,7 +9726,7 @@ class RuntimeModels(
                 if (fName != null) {
                     if (!isStaticField && target != null && target.objId >= 0) {
                         ctx.updateObj(target.objId) { it.copy(fields = it.fields + (fName to newVal)) }
-                        return handled(SymVal.UNKNOWN, mayThrow = false)
+                        return emitReflectHandled(ctx, SymVal.UNKNOWN, mayThrow = false)
                     } else if (isStaticField) {
                         val clsCid = fObj.fields["\$cls"]?.classId ?: -1
                         if (clsCid >= 0 && source.isDefinedInDex(clsCid)) {
@@ -9307,94 +9734,86 @@ class RuntimeModels(
                                 val fm = source.fieldMeta(fid)
                                 if (fm.isStatic && fm.name == fName) {
                                     ctx.statics = ctx.statics.put(fid, newVal)
-                                    return handled(SymVal.UNKNOWN, mayThrow = false, initClassId = clsCid)
+                                    return emitReflectHandled(ctx, SymVal.UNKNOWN, mayThrow = false, initClassId = clsCid)
                                 }
                             }
                         }
                     }
                 }
-                handled(SymVal.UNKNOWN)
+                emitReflectHandled(ctx, SymVal.UNKNOWN)
             }
-            dc == "Ljava/lang/Class;" && (mn == "getConstructor" || mn == "getDeclaredConstructor") -> {
-                val recv = args.firstOrNull()
-                val paramTypesArg = args.getOrNull(1)
-                val pTypesObj = paramTypesArg?.let { if (it.objId >= 0) ctx.heap[it.objId] else null }
-                val expectedCount = pTypesObj?.arrayLength ?: pTypesObj?.arrayElems?.size
-                val requestedDescs: List<String>? = if (pTypesObj != null && expectedCount != null) {
-                    val list = ArrayList<String>(expectedCount)
-                    var allKnown = true
-                    for (k in 0 until expectedCount) {
-                        val pcid = pTypesObj.arrayElems[k]?.classId ?: -1
-                        if (pcid >= 0) list.add(source.classDescriptor(pcid)) else { allKnown = false; break }
+            else -> null
+        }
+    }
+
+    private fun modelReflectCtorAndTypes(ctx: CallCtx): ModelOutcome? {
+        val dc = ctx.dc
+        val mn = ctx.mn
+        val params = ctx.params
+        val args = ctx.args
+        val allocSiteId = ctx.allocSiteId
+        return when {
+            (dc == "Ljava/lang/reflect/Method;" || dc == "Ljava/lang/reflect/Constructor;") &&
+                (mn == "getExceptionTypes" || mn == "getGenericExceptionTypes") -> {
+                val mid = args.firstOrNull()?.objId?.takeIf { it >= 0 }?.let { ctx.heap[it]?.fields?.get("\$methodId")?.intVal?.toInt() }
+                if (mid != null && mid >= 0) {
+                    val throwsDescs = source.methodThrowsDescriptors(mid)
+                    var elems = PersistentIntMap.empty<SymVal>()
+                    for (k in throwsDescs.indices) {
+                        elems = elems.put(k, SymVal.classConst(source.internClassId(throwsDescs[k])))
                     }
-                    if (allKnown) list else null
-                } else if (paramTypesArg == null || paramTypesArg.isDefNull) {
-                    emptyList()
-                } else null
-                val cid = recv?.classId?.takeIf { it >= 0 }
-                    ?: recv?.strVal?.let { source.classIdOf(DexBytecodeSource.javaToSmali(it)) }?.takeIf { it >= 0 }
-                var foundMid = -1
-                if (cid != null && source.isDefinedInDex(cid)) {
-                    val inits = source.findMethodsByName(cid, "<init>")
-                    for (mid in inits) {
-                        val mm = source.methodMeta(mid)
-                        if (mn == "getConstructor" && !mm.isPublic) continue
-                        if (requestedDescs != null) {
-                            if (mm.paramDescriptors.size == requestedDescs.size &&
-                                mm.paramDescriptors.indices.all { mm.paramDescriptors[it] == requestedDescs[it] }
-                            ) {
-                                foundMid = mid
-                                break
-                            }
-                        } else if (expectedCount == null || mm.paramDescriptors.size == expectedCount) {
-                            foundMid = mid
-                            break
-                        }
-                    }
-                    if (foundMid < 0 && requestedDescs != null) {
-                        return ModelOutcome.Throws(
-                            exceptionClassId = source.internClassId("Ljava/lang/NoSuchMethodException;"),
-                            heap = ctx.heap,
-                            statics = ctx.statics,
-                            cryptoState = ctx.crypto
+                    val arrId = allocSiteId()
+                    ctx.heap = ctx.heap.put(
+                        arrId,
+                        HeapObj(
+                            concreteClassId = source.internClassId("[Ljava/lang/Class;"),
+                            arrayElems = elems,
+                            arrayLength = throwsDescs.size,
+                            flags = ObjFlags.FRESH_LOCAL_NEW
                         )
-                    }
-                } else if (cid != null && requestedDescs != null) {
-                    val clsDesc = source.classDescriptor(cid)
-                    if (clsDesc == "Ljava/lang/reflect/Method;" || clsDesc == "Ljava/lang/reflect/Field;" ||
-                        clsDesc == "Ljava/lang/Class;" || clsDesc == "Ljava/lang/reflect/Constructor;"
-                    ) {
-                        return ModelOutcome.Throws(
-                            exceptionClassId = source.internClassId("Ljava/lang/NoSuchMethodException;"),
-                            heap = ctx.heap,
-                            statics = ctx.statics,
-                            cryptoState = ctx.crypto
-                        )
+                    )
+                    emitReflectHandled(ctx, SymVal.obj(arrId), mayThrow = false)
+                } else {
+                    emitReflectHandled(ctx, SymVal.UNKNOWN, mayThrow = false)
+                }
+            }
+            (dc == "Ljava/lang/reflect/Method;" || dc == "Ljava/lang/reflect/AccessibleObject;" ||
+                dc == "Ljava/lang/reflect/Field;" || dc == "Ljava/lang/reflect/Constructor;" ||
+                dc == "Ljava/lang/reflect/Executable;") &&
+                (mn == "getAnnotations" || mn == "getDeclaredAnnotations" ||
+                    mn == "getAnnotation" || mn == "getDeclaredAnnotation" ||
+                    mn == "getAnnotationsByType" || mn == "getDeclaredAnnotationsByType" ||
+                    mn == "isAnnotationPresent") -> {
+                val rObj = args.firstOrNull()?.objId?.takeIf { it >= 0 }?.let { ctx.heap[it] }
+                val mid = rObj?.fields?.get("\$methodId")?.intVal?.toInt()
+                if (mid != null && mid >= 0) {
+                    emitReflectHandled(ctx, modelAnnotatedElement(mn, targetClassId = -1, targetMethodId = mid, args = args, ctx = ctx, allocSiteId = allocSiteId), mayThrow = false)
+                } else {
+                    val fClsCid = rObj?.fields?.get("\$cls")?.classId ?: -1
+                    val fName = rObj?.fields?.get("\$name")?.strVal
+                    if (fClsCid >= 0 && fName != null && source.isDefinedInDex(fClsCid)) {
+                        val fAnnos = source.fieldAnnotations(fClsCid, fName)
+                        emitReflectHandled(ctx, modelAnnotatedElement(mn, targetClassId = -1, targetMethodId = -1, args = args, ctx = ctx, allocSiteId = allocSiteId, overrideDirectAnnos = fAnnos), mayThrow = false)
+                    } else {
+                        emitReflectHandled(ctx, if (mn == "isAnnotationPresent") SymVal.BOOL_UNKNOWN else SymVal.UNKNOWN, mayThrow = false)
                     }
                 }
-                val id = allocSiteId()
-                val fields = HashMap<String, SymVal>()
-                if (recv != null) fields["\$cls"] = recv
-                if (expectedCount != null) fields["\$paramCount"] = SymVal.intConst(expectedCount.toLong())
-                if (foundMid >= 0) fields["\$methodId"] = SymVal.intConst(foundMid.toLong())
-                ctx.heap = ctx.heap.put(id, HeapObj(source.internClassId("Ljava/lang/reflect/Constructor;"), fields = fields))
-                handled(SymVal.obj(id), mayThrow = foundMid < 0)
             }
             dc == "Ljava/lang/reflect/Constructor;" && mn == "getName" -> {
                 val cObj = args.firstOrNull()?.let { if (it.objId >= 0) ctx.heap[it.objId] else null }
                 val cid = cObj?.fields?.get("\$cls")?.classId ?: -1
                 if (cid >= 0) {
-                    handled(SymVal.strConst(DexBytecodeSource.smaliToJava(source.classDescriptor(cid))), mayThrow = false)
+                    emitReflectHandled(ctx, SymVal.strConst(DexBytecodeSource.smaliToJava(source.classDescriptor(cid))), mayThrow = false)
                 } else {
-                    handled(SymVal.UNKNOWN, mayThrow = false)
+                    emitReflectHandled(ctx, SymVal.UNKNOWN, mayThrow = false)
                 }
             }
             dc == "Ljava/lang/reflect/Constructor;" && mn == "getModifiers" -> {
                 val mid = args.firstOrNull()?.objId?.takeIf { it >= 0 }?.let { ctx.heap[it]?.fields?.get("\$methodId")?.intVal?.toInt() }
                 if (mid != null && mid >= 0) {
-                    handled(SymVal.intConst((source.methodMeta(mid).accessFlags and 0xFFFF).toLong()), mayThrow = false)
+                    emitReflectHandled(ctx, SymVal.intConst((source.methodMeta(mid).accessFlags and 0xFFFF).toLong()), mayThrow = false)
                 } else {
-                    handled(SymVal.INT_UNKNOWN, mayThrow = false)
+                    emitReflectHandled(ctx, SymVal.INT_UNKNOWN, mayThrow = false)
                 }
             }
             dc == "Ljava/lang/reflect/Constructor;" && (mn == "getParameterTypes" || mn == "getGenericParameterTypes") -> {
@@ -9417,7 +9836,7 @@ class RuntimeModels(
                                         flags = ObjFlags.FRESH_LOCAL_NEW
                                     )
                                 )
-                                return handled(SymVal.obj(arrId), mayThrow = false)
+                                return emitReflectHandled(ctx, SymVal.obj(arrId), mayThrow = false)
                             }
                         }
                     }
@@ -9434,9 +9853,9 @@ class RuntimeModels(
                             flags = ObjFlags.FRESH_LOCAL_NEW
                         )
                     )
-                    handled(SymVal.obj(arrId), mayThrow = false)
+                    emitReflectHandled(ctx, SymVal.obj(arrId), mayThrow = false)
                 } else {
-                    handled(SymVal.UNKNOWN, mayThrow = false)
+                    emitReflectHandled(ctx, SymVal.UNKNOWN, mayThrow = false)
                 }
             }
             dc == "Ljava/lang/reflect/Constructor;" && mn == "newInstance" -> {
@@ -9480,9 +9899,9 @@ class RuntimeModels(
                             wrapInInvocationTargetException = true
                         )
                     }
-                    return handled(SymVal.obj(id), mayThrow = false)
+                    return emitReflectHandled(ctx, SymVal.obj(id), mayThrow = false)
                 }
-                handled(SymVal.UNKNOWN)
+                emitReflectHandled(ctx, SymVal.UNKNOWN)
             }
             dc == "Ljava/lang/reflect/Modifier;" -> {
                 val modVal = args.firstOrNull()?.intVal?.toInt()
@@ -9503,7 +9922,7 @@ class RuntimeModels(
                 }
                 if (mask != 0) {
                     val out = if (modVal != null) SymVal.intConst(if ((modVal and mask) != 0) 1L else 0L) else SymVal.BOOL_UNKNOWN
-                    handled(out, mayThrow = false)
+                    emitReflectHandled(ctx, out, mayThrow = false)
                 } else null
             }
             dc == "Ljava/lang/reflect/AccessibleObject;" || dc == "Ljava/lang/reflect/Method;" ||
@@ -9516,26 +9935,26 @@ class RuntimeModels(
                         if (r != null && r.objId >= 0) {
                             ctx.updateObj(r.objId) { it.copy(fields = it.fields + ("\$accessible" to SymVal.intConst(if (flag != 0L) 1L else 0L))) }
                         }
-                        handled(SymVal.UNKNOWN, mayThrow = false)
+                        emitReflectHandled(ctx, SymVal.UNKNOWN, mayThrow = false)
                     }
                     "isAccessible" -> {
                         val flag = rObj?.fields?.get("\$accessible")?.intVal ?: 0L
-                        handled(SymVal.intConst(if (flag != 0L) 1L else 0L), mayThrow = false)
+                        emitReflectHandled(ctx, SymVal.intConst(if (flag != 0L) 1L else 0L), mayThrow = false)
                     }
                     "hashCode" -> {
                         val clsCid = rObj?.fields?.get("\$cls")?.classId ?: -1
                         val name = rObj?.fields?.get("\$name")?.strVal
                         if (clsCid >= 0 && name != null) {
                             val h = DexBytecodeSource.smaliToJava(source.classDescriptor(clsCid)).hashCode() xor name.hashCode()
-                            handled(SymVal.intConst(h.toLong()), mayThrow = false)
-                        } else handled(SymVal.INT_UNKNOWN, mayThrow = false)
+                            emitReflectHandled(ctx, SymVal.intConst(h.toLong()), mayThrow = false)
+                        } else emitReflectHandled(ctx, SymVal.INT_UNKNOWN, mayThrow = false)
                     }
                     "equals" -> {
                         val o = args.getOrNull(1)
                         if (o == null || o.isDefNull) {
-                            handled(SymVal.intConst(0L), mayThrow = false)
+                            emitReflectHandled(ctx, SymVal.intConst(0L), mayThrow = false)
                         } else if (r != null && r.objId >= 0 && o.objId == r.objId) {
-                            handled(SymVal.intConst(1L), mayThrow = false)
+                            emitReflectHandled(ctx, SymVal.intConst(1L), mayThrow = false)
                         } else {
                             val oObj = if (o.objId >= 0) ctx.heap[o.objId] else null
                             if (rObj != null && oObj != null && rObj.concreteClassId == oObj.concreteClassId) {
@@ -9550,15 +9969,15 @@ class RuntimeModels(
                                     val on = oObj.fields["\$name"]?.strVal
                                     if (rc != null && oc != null && rn != null && on != null) rc == oc && rn == on else null
                                 }
-                                handled(if (eq != null) SymVal.intConst(if (eq) 1L else 0L) else SymVal.BOOL_UNKNOWN, mayThrow = false)
+                                emitReflectHandled(ctx, if (eq != null) SymVal.intConst(if (eq) 1L else 0L) else SymVal.BOOL_UNKNOWN, mayThrow = false)
                             } else if (rObj != null && oObj != null && rObj.concreteClassId >= 0 && oObj.concreteClassId >= 0) {
-                                handled(SymVal.intConst(0L), mayThrow = false)
-                            } else handled(SymVal.BOOL_UNKNOWN, mayThrow = false)
+                                emitReflectHandled(ctx, SymVal.intConst(0L), mayThrow = false)
+                            } else emitReflectHandled(ctx, SymVal.BOOL_UNKNOWN, mayThrow = false)
                         }
                     }
                     "toString" -> {
                         val formatted = formatReflectMemberToString(dc, rObj)
-                        handled(if (formatted != null) SymVal.strConst(formatted) else SymVal.UNKNOWN, mayThrow = false)
+                        emitReflectHandled(ctx, if (formatted != null) SymVal.strConst(formatted) else SymVal.UNKNOWN, mayThrow = false)
                     }
                     else -> null
                 }
@@ -9569,24 +9988,53 @@ class RuntimeModels(
                 val r = args.firstOrNull()
                 val rObj = r?.let { if (it.objId >= 0) ctx.heap[it.objId] else null }
                 when (mn) {
-                    "getRawType" -> handled(rObj?.fields?.get("\$rawType") ?: SymVal.UNKNOWN, mayThrow = false)
-                    "getActualTypeArguments" -> handled(rObj?.fields?.get("\$typeArgs") ?: SymVal.UNKNOWN, mayThrow = false)
-                    "getOwnerType" -> handled(rObj?.fields?.get("\$ownerType") ?: SymVal.NULL, mayThrow = false)
-                    "getGenericComponentType" -> handled(rObj?.fields?.get("\$componentType") ?: SymVal.UNKNOWN, mayThrow = false)
-                    "getName" -> handled(rObj?.fields?.get("\$name") ?: SymVal.UNKNOWN, mayThrow = false)
+                    "getRawType" -> emitReflectHandled(ctx, rObj?.fields?.get("\$rawType") ?: SymVal.UNKNOWN, mayThrow = false)
+                    "getActualTypeArguments" -> emitReflectHandled(ctx, rObj?.fields?.get("\$typeArgs") ?: SymVal.UNKNOWN, mayThrow = false)
+                    "getOwnerType" -> emitReflectHandled(ctx, rObj?.fields?.get("\$ownerType") ?: SymVal.NULL, mayThrow = false)
+                    "getGenericComponentType" -> emitReflectHandled(ctx, rObj?.fields?.get("\$componentType") ?: SymVal.UNKNOWN, mayThrow = false)
+                    "getUpperBounds", "getBounds" -> {
+                        val b = rObj?.fields?.get("\$upperBound") ?: SymVal.classConst(source.internClassId("Ljava/lang/Object;"))
+                        val arrId = allocSiteId()
+                        ctx.heap = ctx.heap.put(
+                            arrId,
+                            HeapObj(
+                                concreteClassId = source.internClassId("[Ljava/lang/reflect/Type;"),
+                                arrayElems = PersistentIntMap.empty<SymVal>().put(0, b),
+                                arrayLength = 1,
+                                flags = ObjFlags.FRESH_LOCAL_NEW
+                            )
+                        )
+                        emitReflectHandled(ctx, SymVal.obj(arrId), mayThrow = false)
+                    }
+                    "getLowerBounds" -> {
+                        val b = rObj?.fields?.get("\$lowerBound")
+                        val arrId = allocSiteId()
+                        val elems = if (b != null) PersistentIntMap.empty<SymVal>().put(0, b) else PersistentIntMap.empty()
+                        ctx.heap = ctx.heap.put(
+                            arrId,
+                            HeapObj(
+                                concreteClassId = source.internClassId("[Ljava/lang/reflect/Type;"),
+                                arrayElems = elems,
+                                arrayLength = if (b != null) 1 else 0,
+                                flags = ObjFlags.FRESH_LOCAL_NEW
+                            )
+                        )
+                        emitReflectHandled(ctx, SymVal.obj(arrId), mayThrow = false)
+                    }
+                    "getName" -> emitReflectHandled(ctx, rObj?.fields?.get("\$name") ?: SymVal.UNKNOWN, mayThrow = false)
                     "getTypeName", "toString" -> {
                         val s = rObj?.fields?.get("\$typeToString")?.strVal
                             ?: if (r != null && r.classId >= 0) {
                                 if (mn == "getTypeName") formatReflectTypeName(source.classDescriptor(r.classId))
                                 else formatClassToString(r.classId)
                             } else null
-                        handled(if (s != null) SymVal.strConst(s) else SymVal.UNKNOWN, mayThrow = false)
+                        emitReflectHandled(ctx, if (s != null) SymVal.strConst(s) else SymVal.UNKNOWN, mayThrow = false)
                     }
                     "hashCode" -> {
                         val tk = rObj?.fields?.get("\$typeKey")?.strVal
-                        if (tk != null) handled(SymVal.intConst(tk.hashCode().toLong()), mayThrow = false)
-                        else if (r != null && r.classId >= 0) handled(SymVal.intConst(source.classDescriptor(r.classId).hashCode().toLong()), mayThrow = false)
-                        else handled(SymVal.INT_UNKNOWN, mayThrow = false)
+                        if (tk != null) emitReflectHandled(ctx, SymVal.intConst(tk.hashCode().toLong()), mayThrow = false)
+                        else if (r != null && r.classId >= 0) emitReflectHandled(ctx, SymVal.intConst(source.classDescriptor(r.classId).hashCode().toLong()), mayThrow = false)
+                        else emitReflectHandled(ctx, SymVal.INT_UNKNOWN, mayThrow = false)
                     }
                     "equals" -> {
                         val o = args.getOrNull(1)
@@ -9600,7 +10048,7 @@ class RuntimeModels(
                             r != null && r.classId >= 0 && o.classId >= 0 -> r.classId == o.classId
                             else -> null
                         }
-                        handled(if (eq != null) SymVal.intConst(if (eq) 1L else 0L) else SymVal.BOOL_UNKNOWN, mayThrow = false)
+                        emitReflectHandled(ctx, if (eq != null) SymVal.intConst(if (eq) 1L else 0L) else SymVal.BOOL_UNKNOWN, mayThrow = false)
                     }
                     else -> null
                 }
@@ -9789,17 +10237,7 @@ class RuntimeModels(
     ): Pair<List<SymVal>, SymVal?>? {
         val pos = intArrayOf(0)
         // Skip optional formal type parameters <...>
-        if (pos[0] < sig.length && sig[pos[0]] == '<') {
-            var depth = 0
-            while (pos[0] < sig.length) {
-                val c = sig[pos[0]++]
-                if (c == '<') depth++
-                else if (c == '>') {
-                    depth--
-                    if (depth == 0) break
-                }
-            }
-        }
+        skipGenericTypeParameters(sig, pos)
         if (pos[0] >= sig.length || sig[pos[0]] != '(') return null
         pos[0]++
         val paramsOut = ArrayList<SymVal>()
@@ -9811,6 +10249,34 @@ class RuntimeModels(
         pos[0]++
         val retType = if (pos[0] < sig.length) parseGenericType(sig, pos, ctx, allocSiteId) else null
         return paramsOut to retType
+    }
+
+    private fun skipGenericTypeParameters(sig: String, pos: IntArray) {
+        if (pos[0] < sig.length && sig[pos[0]] == '<') {
+            var depth = 0
+            while (pos[0] < sig.length) {
+                val c = sig[pos[0]++]
+                if (c == '<') depth++
+                else if (c == '>') {
+                    depth--
+                    if (depth == 0) break
+                }
+            }
+        }
+    }
+
+    private fun resolveBootSuperclassDescriptor(desc: String): String? {
+        if (!desc.startsWith("L") || !desc.endsWith(";")) return null
+        val jn = desc.substring(1, desc.length - 1).replace('/', '.')
+        val cls = try {
+            Class.forName(jn, false, RuntimeModels::class.java.classLoader)
+        } catch (_: ClassNotFoundException) {
+            return null
+        } catch (_: LinkageError) {
+            return null
+        }
+        val sup = cls.superclass ?: return ""
+        return "L${sup.name.replace('.', '/')};"
     }
 
     private fun typeSymValDisplayName(v: SymVal, heap: PersistentIntMap<HeapObj>): String {
@@ -9909,7 +10375,8 @@ class RuntimeModels(
                                             concreteClassId = source.internClassId("Ljava/lang/reflect/WildcardType;"),
                                             fields = mapOf(
                                                 "\$typeToString" to SymVal.strConst("?"),
-                                                "\$typeKey" to SymVal.strConst("W:*")
+                                                "\$typeKey" to SymVal.strConst("W:*"),
+                                                "\$upperBound" to SymVal.classConst(source.internClassId("Ljava/lang/Object;"))
                                             )
                                         )
                                     )
@@ -9922,14 +10389,25 @@ class RuntimeModels(
                                     val bKey = typeSymValKey(bound, ctx.heap)
                                     val wid = allocSiteId()
                                     val label = if (wc == '+') "? extends $bStr" else "? super $bStr"
+                                    val wFields = if (wc == '+') {
+                                        mapOf(
+                                            "\$typeToString" to SymVal.strConst(label),
+                                            "\$typeKey" to SymVal.strConst("W:$wc$bKey"),
+                                            "\$upperBound" to bound
+                                        )
+                                    } else {
+                                        mapOf(
+                                            "\$typeToString" to SymVal.strConst(label),
+                                            "\$typeKey" to SymVal.strConst("W:$wc$bKey"),
+                                            "\$upperBound" to SymVal.classConst(source.internClassId("Ljava/lang/Object;")),
+                                            "\$lowerBound" to bound
+                                        )
+                                    }
                                     ctx.heap = ctx.heap.put(
                                         wid,
                                         HeapObj(
                                             concreteClassId = source.internClassId("Ljava/lang/reflect/WildcardType;"),
-                                            fields = mapOf(
-                                                "\$typeToString" to SymVal.strConst(label),
-                                                "\$typeKey" to SymVal.strConst("W:$wc$bKey")
-                                            )
+                                            fields = wFields
                                         )
                                     )
                                     SymVal.obj(wid)
@@ -10012,13 +10490,10 @@ class RuntimeModels(
         return SymVal.obj(id)
     }
 
-    private fun modelUnsafe(
-        mn: String,
-        args: List<SymVal>,
-        ctx: CallCtx,
-        allocSiteId: () -> Int,
-        emitOne: (SymVal) -> ModelOutcome
-    ): ModelOutcome? {
+    private fun modelUnsafe(ctx: CallCtx): ModelOutcome? {
+        val mn = ctx.mn
+        val args = ctx.args
+        val allocSiteId = ctx.allocSiteId
         fun readAt(objId: Int, offset: Long, isIntOrLong: Boolean): SymVal {
             val obj = ctx.heap[objId] ?: return if (isIntOrLong) SymVal.INT_UNKNOWN else SymVal.UNKNOWN
             val desc = source.classDescriptor(obj.concreteClassId)
@@ -10081,7 +10556,7 @@ class RuntimeModels(
             "getUnsafe" -> {
                 val id = allocSiteId()
                 ctx.heap = ctx.heap.put(id, HeapObj(concreteClassId = source.internClassId("Lsun/misc/Unsafe;")))
-                emitOne(SymVal.obj(id))
+                emitOne(ctx, SymVal.obj(id))
             }
             "objectFieldOffset" -> {
                 val fObj = args.getOrNull(1)?.let { if (it.objId >= 0) ctx.heap[it.objId] else null }
@@ -10094,49 +10569,49 @@ class RuntimeModels(
                     if (fName != null) unsafeFieldNameByOffset[assigned] = fName
                     assigned
                 }
-                emitOne(SymVal.intConst(off))
+                emitOne(ctx, SymVal.intConst(off))
             }
-            "arrayBaseOffset" -> emitOne(SymVal.intConst(16L))
-            "arrayIndexScale" -> emitOne(SymVal.intConst(4L))
-            "addressSize" -> emitOne(SymVal.intConst(8L))
-            "pageSize" -> emitOne(SymVal.intConst(4096L))
+            "arrayBaseOffset" -> emitOne(ctx, SymVal.intConst(16L))
+            "arrayIndexScale" -> emitOne(ctx, SymVal.intConst(4L))
+            "addressSize" -> emitOne(ctx, SymVal.intConst(8L))
+            "pageSize" -> emitOne(ctx, SymVal.intConst(4096L))
             "getObject", "getObjectVolatile", "getReference", "getReferenceVolatile" -> {
                 val targetOid = args.getOrNull(1)?.objId ?: -1
                 val off = args.getOrNull(2)?.intVal
-                emitOne(if (targetOid >= 0 && off != null) readAt(targetOid, off, isIntOrLong = false) else SymVal.UNKNOWN)
+                emitOne(ctx, if (targetOid >= 0 && off != null) readAt(targetOid, off, isIntOrLong = false) else SymVal.UNKNOWN)
             }
             "getInt", "getIntVolatile", "getLong", "getLongVolatile" -> {
                 val targetOid = args.getOrNull(1)?.objId ?: -1
                 val off = args.getOrNull(2)?.intVal
-                emitOne(if (targetOid >= 0 && off != null) readAt(targetOid, off, isIntOrLong = true) else SymVal.INT_UNKNOWN)
+                emitOne(ctx, if (targetOid >= 0 && off != null) readAt(targetOid, off, isIntOrLong = true) else SymVal.INT_UNKNOWN)
             }
             "putObject", "putObjectVolatile", "putOrderedObject", "putReference", "putReferenceVolatile", "putReferenceRelease" -> {
                 val targetOid = args.getOrNull(1)?.objId ?: -1
                 val off = args.getOrNull(2)?.intVal
                 val newVal = args.getOrNull(3) ?: SymVal.UNKNOWN
                 if (targetOid >= 0 && off != null) writeAt(targetOid, off, newVal)
-                emitOne(SymVal.UNKNOWN)
+                emitOne(ctx, SymVal.UNKNOWN)
             }
             "putInt", "putIntVolatile", "putOrderedInt", "putLong", "putLongVolatile", "putOrderedLong" -> {
                 val targetOid = args.getOrNull(1)?.objId ?: -1
                 val off = args.getOrNull(2)?.intVal
                 val newVal = args.getOrNull(3) ?: SymVal.INT_UNKNOWN
                 if (targetOid >= 0 && off != null) writeAt(targetOid, off, newVal)
-                emitOne(SymVal.UNKNOWN)
+                emitOne(ctx, SymVal.UNKNOWN)
             }
             "compareAndSwapObject", "compareAndSetObject", "compareAndSetReference" -> {
                 val targetOid = args.getOrNull(1)?.objId ?: -1
                 val off = args.getOrNull(2)?.intVal
                 val expect = args.getOrNull(3) ?: SymVal.UNKNOWN
                 val update = args.getOrNull(4) ?: SymVal.UNKNOWN
-                emitOne(if (targetOid >= 0 && off != null) casAt(targetOid, off, expect, update, isIntOrLong = false) else SymVal.BOOL_UNKNOWN)
+                emitOne(ctx, if (targetOid >= 0 && off != null) casAt(targetOid, off, expect, update, isIntOrLong = false) else SymVal.BOOL_UNKNOWN)
             }
             "compareAndSwapInt", "compareAndSetInt", "compareAndSwapLong", "compareAndSetLong" -> {
                 val targetOid = args.getOrNull(1)?.objId ?: -1
                 val off = args.getOrNull(2)?.intVal
                 val expect = args.getOrNull(3) ?: SymVal.INT_UNKNOWN
                 val update = args.getOrNull(4) ?: SymVal.INT_UNKNOWN
-                emitOne(if (targetOid >= 0 && off != null) casAt(targetOid, off, expect, update, isIntOrLong = true) else SymVal.BOOL_UNKNOWN)
+                emitOne(ctx, if (targetOid >= 0 && off != null) casAt(targetOid, off, expect, update, isIntOrLong = true) else SymVal.BOOL_UNKNOWN)
             }
             "getAndAddInt", "getAndAddLong" -> {
                 val targetOid = args.getOrNull(1)?.objId ?: -1
@@ -10146,8 +10621,8 @@ class RuntimeModels(
                     val prev = readAt(targetOid, off, isIntOrLong = true)
                     val next = if (prev.intVal != null && delta != null) SymVal.intConst(prev.intVal + delta) else SymVal.INT_UNKNOWN
                     writeAt(targetOid, off, next)
-                    emitOne(prev)
-                } else emitOne(SymVal.INT_UNKNOWN)
+                    emitOne(ctx, prev)
+                } else emitOne(ctx, SymVal.INT_UNKNOWN)
             }
             "getAndSetObject", "getAndSetReference", "getAndSetInt", "getAndSetLong" -> {
                 val targetOid = args.getOrNull(1)?.objId ?: -1
@@ -10157,28 +10632,26 @@ class RuntimeModels(
                 if (targetOid >= 0 && off != null) {
                     val prev = readAt(targetOid, off, isIntOrLong = isNum)
                     writeAt(targetOid, off, newVal)
-                    emitOne(prev)
-                } else emitOne(if (isNum) SymVal.INT_UNKNOWN else SymVal.UNKNOWN)
+                    emitOne(ctx, prev)
+                } else emitOne(ctx, if (isNum) SymVal.INT_UNKNOWN else SymVal.UNKNOWN)
             }
-            "park", "unpark", "loadFence", "storeFence", "fullFence", "ensureClassInitialized" -> emitOne(SymVal.UNKNOWN)
+            "park", "unpark", "loadFence", "storeFence", "fullFence", "ensureClassInitialized" -> emitOne(ctx, SymVal.UNKNOWN)
             else -> null
         }
     }
 
-    private fun modelMethodHandles(
-        dc: String,
-        mn: String,
-        params: Array<String>,
-        args: List<SymVal>,
-        ctx: CallCtx,
-        allocSiteId: () -> Int,
-        emitOne: (SymVal) -> ModelOutcome
-    ): ModelOutcome? = when {
+    private fun modelMethodHandles(ctx: CallCtx): ModelOutcome? {
+        val dc = ctx.dc
+        val mn = ctx.mn
+        val params = ctx.params
+        val args = ctx.args
+        val allocSiteId = ctx.allocSiteId
+        return when {
         dc == "Ljava/lang/invoke/MethodHandles;" && (mn == "publicLookup" || mn == "lookup") -> {
             ctx.mayThrow = false
             val id = allocSiteId()
             ctx.heap = ctx.heap.put(id, HeapObj(concreteClassId = source.internClassId("Ljava/lang/invoke/MethodHandles\$Lookup;")))
-            emitOne(SymVal.obj(id))
+            emitOne(ctx, SymVal.obj(id))
         }
         dc == "Ljava/lang/invoke/MethodType;" && mn == "methodType" && args.isNotEmpty() -> {
             ctx.mayThrow = false
@@ -10220,26 +10693,26 @@ class RuntimeModels(
                     listEntries = pTypes
                 )
             )
-            emitOne(SymVal.obj(id))
+            emitOne(ctx, SymVal.obj(id))
         }
         dc == "Ljava/lang/invoke/MethodType;" && (mn == "returnType" || mn == "parameterCount" || mn == "parameterType") -> {
             val mtObj = args.firstOrNull()?.objId?.takeIf { it >= 0 }?.let { ctx.heap[it] }
             when (mn) {
                 "returnType" -> {
                     ctx.mayThrow = false
-                    emitOne(mtObj?.fields?.get("\$retType") ?: SymVal.UNKNOWN)
+                    emitOne(ctx, mtObj?.fields?.get("\$retType") ?: SymVal.UNKNOWN)
                 }
                 "parameterCount" -> {
                     ctx.mayThrow = false
-                    emitOne(if (mtObj != null) SymVal.intConst(mtObj.listEntries.size.toLong()) else SymVal.NON_NEG_INT)
+                    emitOne(ctx, if (mtObj != null) SymVal.intConst(mtObj.listEntries.size.toLong()) else SymVal.NON_NEG_INT)
                 }
                 else -> {
                     val idx = args.getOrNull(1)?.intVal?.toInt()
                     if (mtObj != null && idx != null && idx in mtObj.listEntries.indices) {
                         ctx.mayThrow = false
-                        emitOne(mtObj.listEntries[idx])
+                        emitOne(ctx, mtObj.listEntries[idx])
                     } else {
-                        emitOne(SymVal.UNKNOWN)
+                        emitOne(ctx, SymVal.UNKNOWN)
                     }
                 }
             }
@@ -10270,9 +10743,10 @@ class RuntimeModels(
                     )
                 )
             )
-            emitOne(SymVal.obj(id))
+            emitOne(ctx, SymVal.obj(id))
         }
         else -> null
+    }
     }
 
     private fun modelAnnotatedElement(
@@ -10930,12 +11404,27 @@ class RuntimeModels(
                 if (s != null) {
                     SymVal.strConst(s, t).copy(sourceTags = tags)
                 } else {
-                    SymVal(
-                        nullness = Nullness.NON_NULL,
-                        exactClassId = source.classIdOf("Ljava/lang/String;"),
-                        taint = t,
-                        sourceTags = tags
-                    )
+                    val tmpl = DomainOps.stringOrTemplateOf(recv, ctx.heap)
+                    if (tmpl != null) {
+                        val strId = allocSiteId()
+                        ctx.heap = ctx.heap.put(
+                            strId,
+                            HeapObj(
+                                concreteClassId = source.classIdOf("Ljava/lang/String;"),
+                                fields = mapOf("\$template" to SymVal.strConst(tmpl)),
+                                taint = t,
+                                sourceTags = tags
+                            )
+                        )
+                        SymVal.obj(strId, t).copy(sourceTags = tags)
+                    } else {
+                        SymVal(
+                            nullness = Nullness.NON_NULL,
+                            exactClassId = source.classIdOf("Ljava/lang/String;"),
+                            taint = t,
+                            sourceTags = tags
+                        )
+                    }
                 }
             } else {
                 val qKey = if (mn == "getQueryParameter" || mn == "getBooleanQueryParameter") DomainOps.stringOf(args.getOrNull(1), ctx.heap) else null
@@ -10947,9 +11436,21 @@ class RuntimeModels(
             val recv = args.firstOrNull()
             val id = allocSiteId()
             val s = DomainOps.stringOf(recv, ctx.heap)
+            val tmpl = if (s == null) DomainOps.stringOrTemplateOf(recv, ctx.heap) else null
             val t = DomainOps.combinedTaint(recv, ctx.heap)
-            ctx.heap = ctx.heap.put(id, HeapObj(source.classIdOf("Landroid/net/Uri\$Builder;"), stringContent = s, taint = t))
-            SymVal.obj(id, t)
+            val tags = DomainOps.combinedSourceTags(recv, ctx.heap)
+            val fields = if (tmpl != null) mapOf("\$template" to SymVal.strConst(tmpl)) else emptyMap()
+            ctx.heap = ctx.heap.put(
+                id,
+                HeapObj(
+                    concreteClassId = source.classIdOf("Landroid/net/Uri\$Builder;"),
+                    fields = fields,
+                    stringContent = s,
+                    taint = t,
+                    sourceTags = tags
+                )
+            )
+            SymVal.obj(id, t).copy(sourceTags = tags)
         }
         dc == "Landroid/net/Uri\$Builder;" -> {
             val recv = args.firstOrNull() ?: return null
@@ -10959,28 +11460,41 @@ class RuntimeModels(
                 "fragment", "encodedFragment", "opaquePart", "encodedOpaquePart" -> {
                     val arg1 = args.getOrNull(1)
                     val seg = DomainOps.stringOf(arg1, ctx.heap)
+                    val segTmpl = seg ?: DomainOps.stringOrTemplateOf(arg1, ctx.heap) ?: "{*}"
                     val t = DomainOps.combinedTaint(arg1, ctx.heap)
                     val tags = DomainOps.combinedSourceTags(arg1, ctx.heap)
-                    if (seg != null || t != 0L || tags.isNotEmpty()) {
-                        ctx.updateOrCreateObj(recv.objId, source.classIdOf(dc)) { obj ->
-                            val cur = obj.stringContent
-                            val nextStr = if (seg != null) {
-                                val base = cur ?: ""
-                                when (mn) {
-                                    "scheme" -> "$seg://"
-                                    "authority", "encodedAuthority", "host" ->
-                                        if (base.endsWith("://")) "$base$seg" else "$base//$seg"
-                                    "query", "encodedQuery" -> if (base.isEmpty()) "?$seg" else "$base?$seg"
-                                    "fragment", "encodedFragment" -> if (base.isEmpty()) "#$seg" else "$base#$seg"
-                                    else -> if (base.isEmpty()) seg else "${base.trimEnd('/')}/${seg.trimStart('/')}"
-                                }
-                            } else {
-                                null
-                            }
+                    ctx.updateOrCreateObj(recv.objId, source.classIdOf(dc)) { obj ->
+                        val exactBase = obj.stringContent
+                        val tmplBase = exactBase ?: obj.fields["\$template"]?.strVal
+                        fun combineUriPart(base: String, part: String): String = when (mn) {
+                            "scheme" -> "$part://"
+                            "authority", "encodedAuthority", "host" ->
+                                if (base.endsWith("://")) "$base$part" else "$base//$part"
+                            "query", "encodedQuery" -> if (base.isEmpty()) "?$part" else "$base?$part"
+                            "fragment", "encodedFragment" -> if (base.isEmpty()) "#$part" else "$base#$part"
+                            else -> if (base.isEmpty()) part else "${base.trimEnd('/')}/${part.trimStart('/')}"
+                        }
+                        if (seg != null && (exactBase != null || tmplBase == null)) {
+                            val nextStr = combineUriPart(exactBase ?: "", seg)
                             obj.copy(
                                 stringContent = nextStr,
+                                fields = if (obj.fields.containsKey("\$template")) obj.fields - "\$template" else obj.fields,
                                 taint = obj.taint or t,
-                                sourceTags = obj.sourceTags + tags
+                                sourceTags = if (tags.isEmpty()) obj.sourceTags else obj.sourceTags + tags
+                            )
+                        } else if (tmplBase != null || segTmpl != "{*}") {
+                            val nextTmpl = combineUriPart(tmplBase ?: "", segTmpl)
+                            obj.copy(
+                                stringContent = null,
+                                fields = obj.fields + ("\$template" to SymVal.strConst(nextTmpl)),
+                                taint = obj.taint or t,
+                                sourceTags = if (tags.isEmpty()) obj.sourceTags else obj.sourceTags + tags
+                            )
+                        } else {
+                            obj.copy(
+                                stringContent = null,
+                                taint = obj.taint or t,
+                                sourceTags = if (tags.isEmpty()) obj.sourceTags else obj.sourceTags + tags
                             )
                         }
                     }
@@ -10993,9 +11507,47 @@ class RuntimeModels(
                 "appendQueryParameter" -> {
                     val a1 = args.getOrNull(1)
                     val a2 = args.getOrNull(2)
+                    val qk = DomainOps.stringOf(a1, ctx.heap)
+                    val qvExact = DomainOps.stringOf(a2, ctx.heap)
+                    val qvTmpl = qvExact ?: DomainOps.stringOrTemplateOf(a2, ctx.heap) ?: "{*}"
                     val t = DomainOps.combinedTaint(a1, ctx.heap) or DomainOps.combinedTaint(a2, ctx.heap)
                     val tags = DomainOps.combinedSourceTags(a1, ctx.heap) + DomainOps.combinedSourceTags(a2, ctx.heap)
-                    ctx.updateObj(recv.objId) { it.copy(taint = it.taint or t, sourceTags = it.sourceTags + tags) }
+                    ctx.updateOrCreateObj(recv.objId, source.classIdOf(dc)) { obj ->
+                        if (qk.isNullOrBlank()) {
+                            obj.copy(
+                                taint = obj.taint or t,
+                                sourceTags = if (tags.isEmpty()) obj.sourceTags else obj.sourceTags + tags
+                            )
+                        } else {
+                            val exactBase = obj.stringContent
+                            val tmplBase = exactBase ?: obj.fields["\$template"]?.strVal
+                            if (exactBase != null && qvExact != null) {
+                                val sep = if ('?' in exactBase) '&' else '?'
+                                obj.copy(
+                                    stringContent = "$exactBase$sep$qk=$qvExact",
+                                    taint = obj.taint or t,
+                                    sourceTags = if (tags.isEmpty()) obj.sourceTags else obj.sourceTags + tags
+                                )
+                            } else if (tmplBase != null) {
+                                val sep = if ('?' in tmplBase) '&' else '?'
+                                obj.copy(
+                                    stringContent = null,
+                                    fields = obj.fields + ("\$template" to SymVal.strConst("$tmplBase$sep$qk=$qvTmpl")),
+                                    taint = obj.taint or t,
+                                    sourceTags = if (tags.isEmpty()) obj.sourceTags else obj.sourceTags + tags
+                                )
+                            } else {
+                                val prevPending = obj.fields["\$pendingQuery"]?.strVal
+                                val pairStr = "$qk=$qvTmpl"
+                                val nextPending = if (prevPending.isNullOrEmpty()) pairStr else "$prevPending&$pairStr"
+                                obj.copy(
+                                    fields = obj.fields + ("\$pendingQuery" to SymVal.strConst(nextPending)),
+                                    taint = obj.taint or t,
+                                    sourceTags = if (tags.isEmpty()) obj.sourceTags else obj.sourceTags + tags
+                                )
+                            }
+                        }
+                    }
                     if (t != 0L || tags.isNotEmpty()) {
                         recv.copy(taint = recv.taint or t, sourceTags = recv.sourceTags + tags)
                     } else {
@@ -11007,8 +11559,38 @@ class RuntimeModels(
                     val id = allocSiteId()
                     val t = (obj?.taint ?: 0L) or recv.taint
                     val tags = obj?.sourceTags.orEmpty() + recv.sourceTags
-                    ctx.heap = ctx.heap.put(id, HeapObj(source.classIdOf("Landroid/net/Uri;"), stringContent = obj?.stringContent, taint = t, sourceTags = tags))
-                    SymVal.obj(id, t).copy(strVal = obj?.stringContent, sourceTags = tags)
+                    val pendingQ = obj?.fields?.get("\$pendingQuery")?.strVal
+                    val rawExact = obj?.stringContent
+                    val rawTmpl = obj?.fields?.get("\$template")?.strVal
+                    val finalExact: String?
+                    val finalTmpl: String?
+                    if (pendingQ.isNullOrEmpty()) {
+                        finalExact = rawExact
+                        finalTmpl = if (rawExact == null) rawTmpl else null
+                    } else if (rawExact != null && "{*}" !in pendingQ) {
+                        val sep = if ('?' in rawExact) '&' else '?'
+                        finalExact = "$rawExact$sep$pendingQ"
+                        finalTmpl = null
+                    } else {
+                        val base = rawExact ?: rawTmpl
+                        finalExact = null
+                        finalTmpl = if (base != null) {
+                            val sep = if ('?' in base) '&' else '?'
+                            "$base$sep$pendingQ"
+                        } else null
+                    }
+                    val uriFields = if (finalExact == null && finalTmpl != null) mapOf("\$template" to SymVal.strConst(finalTmpl)) else emptyMap()
+                    ctx.heap = ctx.heap.put(
+                        id,
+                        HeapObj(
+                            concreteClassId = source.classIdOf("Landroid/net/Uri;"),
+                            fields = uriFields,
+                            stringContent = finalExact,
+                            taint = t,
+                            sourceTags = tags
+                        )
+                    )
+                    SymVal.obj(id, t).copy(strVal = finalExact, sourceTags = tags)
                 }
                 else -> null
             }
@@ -12152,6 +12734,22 @@ class RuntimeModels(
                 }
                 else -> null
             }
+            else -> modelSslAndPrng(callerMethodId, callerClassId, dc, mn, args, ctx, emitSinks, allocSiteId)
+        }
+    }
+
+    private fun modelSslAndPrng(
+        callerMethodId: Int,
+        callerClassId: Int,
+        dc: String,
+        mn: String,
+        args: List<SymVal>,
+        ctx: CallCtx,
+        emitSinks: Boolean,
+        allocSiteId: () -> Int
+    ): SymVal? {
+        val mName = source.methodMeta(callerMethodId).name
+        return when (dc) {
             "Ljavax/net/ssl/X509TrustManager;", "Ljavax/net/ssl/X509ExtendedTrustManager;" -> when (mn) {
                 "getAcceptedIssuers" -> {
                     ctx.mayThrow = false
@@ -12390,6 +12988,22 @@ class RuntimeModels(
                 } else null
                 else -> null
             }
+            else -> modelSslSessionAndPrng(callerMethodId, callerClassId, dc, mn, args, ctx, emitSinks, allocSiteId)
+        }
+    }
+
+    private fun modelSslSessionAndPrng(
+        callerMethodId: Int,
+        callerClassId: Int,
+        dc: String,
+        mn: String,
+        args: List<SymVal>,
+        ctx: CallCtx,
+        emitSinks: Boolean,
+        allocSiteId: () -> Int
+    ): SymVal? {
+        val mName = source.methodMeta(callerMethodId).name
+        return when (dc) {
             "Ljavax/net/ssl/SSLSession;" -> when (mn) {
                 "getCipherSuite" -> {
                     ctx.mayThrow = false

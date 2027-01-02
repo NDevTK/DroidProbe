@@ -2005,6 +2005,118 @@ class UnifiedEngineUnitTest {
         assertEquals(null, outObj!!.arrayLength)
         assertNotNull("Symbolic Arrays.copyOf must preserve non-null arrayUnknown", outObj.arrayUnknown)
     }
+
+    @Test
+    fun `RuntimeModels resolves Class generic superclass and interfaces and propagates Uri Builder templates and queries`() {
+        val apk = File("src/test/resources/testapp.apk")
+        assertTrue(apk.exists())
+        val manifest = ManifestAnalysis("com.droidprobe.testapp", emptyList(), emptyList(), emptyList(), emptyList(), emptyList())
+        val source = DexBytecodeSource.loadFromApks(listOf(apk.absolutePath))
+        val resources = ApkResourceContext.build(listOf(apk.absolutePath), manifest, source)
+        val channels = ChannelStore()
+        val models = RuntimeModels(source, resources, channels) {}
+
+        val callerCid = source.dexClassIds.first()
+        val callerMid = source.classMeta(callerCid).methodIds.first()
+        var nextId = 1200
+        val alloc = { nextId++ }
+
+        // 1. Class.getGenericSuperclass on Object & primitive must return null
+        val objCid = source.internClassId("Ljava/lang/Object;")
+        val objSuper = models.modelBootclasspathSpecific(
+            callerMid, callerCid, callerMid, callerCid, 0,
+            "Ljava/lang/Class;", "getGenericSuperclass", emptyArray(), "Ljava/lang/reflect/Type;",
+            false, listOf(SymVal.classConst(objCid)), PersistentIntMap.empty(), PersistentIntMap.empty(),
+            PathCryptoState.EMPTY, false, alloc
+        ) as ModelOutcome.Handled
+        assertTrue("Object.class.getGenericSuperclass() must be null", objSuper.returnVals.first().isDefNull)
+
+        // 2. Find a DEX class whose generic signature has a parameterized superclass (e.g. <...>)
+        val paramSuperCid = source.dexClassIds.firstOrNull { cid ->
+            val cm = source.classMeta(cid)
+            if ((cm.accessFlags and 0x0200) != 0) return@firstOrNull false
+            val sig = source.classGenericSignature(cid) ?: return@firstOrNull false
+            var p = 0
+            if (sig.startsWith("<")) {
+                var depth = 0
+                while (p < sig.length) {
+                    val ch = sig[p++]
+                    if (ch == '<') depth++ else if (ch == '>') { depth--; if (depth == 0) break }
+                }
+            }
+            val semi = sig.indexOf(';', p)
+            val lt = sig.indexOf('<', p)
+            lt in p until semi
+        }
+        assertNotNull("Expected at least one DEX class with parameterized generic superclass in testapp.apk", paramSuperCid)
+        val genSuper = models.modelBootclasspathSpecific(
+            callerMid, callerCid, callerMid, callerCid, 1,
+            "Ljava/lang/Class;", "getGenericSuperclass", emptyArray(), "Ljava/lang/reflect/Type;",
+            false, listOf(SymVal.classConst(paramSuperCid!!)), PersistentIntMap.empty(), PersistentIntMap.empty(),
+            PathCryptoState.EMPTY, false, alloc
+        ) as ModelOutcome.Handled
+        val ptVal = genSuper.returnVals.first()
+        assertTrue("Expected ParameterizedType heap object, got $ptVal", ptVal.objId >= 0)
+        val ptObj = genSuper.heap[ptVal.objId]
+        assertNotNull(ptObj)
+        assertEquals("Ljava/lang/reflect/ParameterizedType;", source.classDescriptor(ptObj!!.concreteClassId))
+        val argsRes = models.modelBootclasspathSpecific(
+            callerMid, callerCid, callerMid, callerCid, 2,
+            "Ljava/lang/reflect/ParameterizedType;", "getActualTypeArguments", emptyArray(), "[Ljava/lang/reflect/Type;",
+            false, listOf(ptVal), genSuper.heap, PersistentIntMap.empty(),
+            PathCryptoState.EMPTY, false, alloc
+        ) as ModelOutcome.Handled
+        val typeArgsArr = argsRes.heap[argsRes.returnVals.first().objId]
+        assertTrue("ParameterizedType must expose >= 1 actual type argument", (typeArgsArr?.arrayLength ?: 0) >= 1)
+
+        // 3. Uri.parse -> buildUpon -> appendPath(symbolic) -> appendQueryParameter(k, v) -> build -> toString
+        val parsed = models.modelBootclasspathSpecific(
+            callerMid, callerCid, callerMid, callerCid, 3,
+            "Landroid/net/Uri;", "parse", arrayOf("Ljava/lang/String;"), "Landroid/net/Uri;",
+            true, listOf(SymVal.strConst("https://api.example.com/v1/items")),
+            PersistentIntMap.empty(), PersistentIntMap.empty(), PathCryptoState.EMPTY, false, alloc
+        ) as ModelOutcome.Handled
+        val builder = models.modelBootclasspathSpecific(
+            callerMid, callerCid, callerMid, callerCid, 4,
+            "Landroid/net/Uri;", "buildUpon", emptyArray(), "Landroid/net/Uri\$Builder;",
+            false, listOf(parsed.returnVals.first()),
+            parsed.heap, PersistentIntMap.empty(), PathCryptoState.EMPTY, false, alloc
+        ) as ModelOutcome.Handled
+        val afterPath = models.modelBootclasspathSpecific(
+            callerMid, callerCid, callerMid, callerCid, 5,
+            "Landroid/net/Uri\$Builder;", "appendPath", arrayOf("Ljava/lang/String;"), "Landroid/net/Uri\$Builder;",
+            false, listOf(builder.returnVals.first(), SymVal.UNKNOWN),
+            builder.heap, PersistentIntMap.empty(), PathCryptoState.EMPTY, false, alloc
+        ) as ModelOutcome.Handled
+        val afterQ1 = models.modelBootclasspathSpecific(
+            callerMid, callerCid, callerMid, callerCid, 6,
+            "Landroid/net/Uri\$Builder;", "appendQueryParameter", arrayOf("Ljava/lang/String;", "Ljava/lang/String;"), "Landroid/net/Uri\$Builder;",
+            false, listOf(afterPath.returnVals.first(), SymVal.strConst("limit"), SymVal.strConst("20")),
+            afterPath.heap, PersistentIntMap.empty(), PathCryptoState.EMPTY, false, alloc
+        ) as ModelOutcome.Handled
+        val afterQ2 = models.modelBootclasspathSpecific(
+            callerMid, callerCid, callerMid, callerCid, 7,
+            "Landroid/net/Uri\$Builder;", "appendQueryParameter", arrayOf("Ljava/lang/String;", "Ljava/lang/String;"), "Landroid/net/Uri\$Builder;",
+            false, listOf(afterQ1.returnVals.first(), SymVal.strConst("q"), SymVal.UNKNOWN),
+            afterQ1.heap, PersistentIntMap.empty(), PathCryptoState.EMPTY, false, alloc
+        ) as ModelOutcome.Handled
+        val built = models.modelBootclasspathSpecific(
+            callerMid, callerCid, callerMid, callerCid, 8,
+            "Landroid/net/Uri\$Builder;", "build", emptyArray(), "Landroid/net/Uri;",
+            false, listOf(afterQ2.returnVals.first()),
+            afterQ2.heap, PersistentIntMap.empty(), PathCryptoState.EMPTY, false, alloc
+        ) as ModelOutcome.Handled
+        val asStr = models.modelBootclasspathSpecific(
+            callerMid, callerCid, callerMid, callerCid, 9,
+            "Landroid/net/Uri;", "toString", emptyArray(), "Ljava/lang/String;",
+            false, listOf(built.returnVals.first()),
+            built.heap, PersistentIntMap.empty(), PathCryptoState.EMPTY, false, alloc
+        ) as ModelOutcome.Handled
+        assertEquals(
+            "https://api.example.com/v1/items/{*}?limit=20&q={*}",
+            DomainOps.stringOrTemplateOf(asStr.returnVals.first(), asStr.heap)
+        )
+    }
 }
 
 

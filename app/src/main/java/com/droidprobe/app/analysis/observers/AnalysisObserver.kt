@@ -440,5 +440,8 @@ sealed interface ObserverEvent {
 }
 
 interface AnalysisObserver {
+    /** True if this observer inspects internal non-bootclasspath DEX-to-DEX STATIC/DIRECT calls. */
+    val observesInternalDexInvokes: Boolean get() = false
+
     fun onEvent(event: ObserverEvent)
 }
